@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Channels · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/channel-buffer.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="22-channels">
+<main class="topic">
+<header>
+  <p class="kicker">Part 4, topic 22</p>
+  <h1>Channels</h1>
+  <p class="lede">A channel is a typed pipe between goroutines. It passes values, and at the same time makes the two sides wait for each other. A Go saying: "Don't communicate by sharing memory; share memory by communicating."</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <pre><code class="language-go">ch := make(chan Order)      // unbuffered
+jobs := make(chan Job, 100) // buffered, capacity 100
+
+ch &lt;- order  // send
+o := &lt;-ch    // receive
+o, ok := &lt;-ch // ok == false: closed and empty
+close(ch)    // no more sends</code></pre>
+
+  <h3>When a channel makes you wait</h3>
+  <p>An <em>unbuffered</em> channel has no storage: a send waits for a receiver. A <em>buffered</em> channel has room for <em>n</em> values. Waiting like this is called <strong>blocking</strong>.</p>
+  <aside class="hook"><p>An unbuffered channel is handing a parcel from hand to hand: both people must be there at the same moment. A buffered channel is a letterbox with room for N parcels: you can drop one in and leave, until the box is full.</p><p><b>Remember:</b> No room, no send; nothing inside, no receive.</p></aside>
+  <table>
+    <tr><th>Operation</th><th>Unbuffered</th><th>Buffered (room for n)</th><th>Closed</th><th>nil channel</th></tr>
+    <tr><td>Send</td><td>waits until a receiver takes it</td><td>waits only when full</td><td><strong>panics</strong></td><td>waits forever</td></tr>
+    <tr><td>Receive</td><td>waits until a sender sends</td><td>waits only when empty</td><td>gets any values left in the buffer, then the zero value and <code>ok=false</code> straight away</td><td>waits forever</td></tr>
+    <tr><td>Close</td><td colspan="2">wakes every waiting receiver</td><td><strong>panics</strong></td><td><strong>panics</strong></td></tr>
+  </table>
+
+  <h3>Rules of thumb</h3>
+  <ul>
+    <li><strong>The sender closes</strong>, never the receiver. And only close when receivers need to know there's no more data (for example, to end a <code>range</code> loop). A channel doesn't need closing to be cleaned up by the garbage collector.</li>
+    <li><strong>Unbuffered = the two sides meet.</strong> The sender knows the value was received. <strong>Buffered = the two sides are loosely connected</strong>: it soaks up bursts. Pick buffer sizes on purpose (often 0, 1, or the number of workers), not "big to be safe".</li>
+    <li><strong>Direction types</strong> document and enforce who does what: <code>func produce(out chan&lt;- Job)</code> can only send, and <code>func consume(in &lt;-chan Job)</code> can only receive.</li>
+    <li><code>chan struct{}</code> carries no data. Use it just for signals. <code>close(done)</code> tells every waiting goroutine at once.</li>
+  </ul>
+  <aside class="hook"><p>Closing a channel is the shop putting up a "closed" sign. Customers still inside get served (values already in the channel come out), but nobody new may come in: a send on a closed channel panics.</p><p><b>Remember:</b> Only the sender closes, and only once.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> There's nothing exactly like it. The closest picture is an async queue, where <code>await queue.put(x)</code> waits for space and <code>await queue.get()</code> waits for an item. Unlike event emitters, a Go send can't be "lost": either someone receives it, or the sender stays stuck. That's also how goroutine leaks happen (Topic 27).</aside>
+
+  <h3>Channels vs mutexes</h3>
+  <p>Use channels to <strong>hand data over</strong> from one goroutine to another, or to coordinate steps (queues, pipelines, signals). Use a mutex to <strong>protect shared data</strong> that many goroutines read and change (a cache, a counter). Using channels to imitate a lock usually makes code harder to follow, not safer.</p>
+</section>
+
+<section id="animation">
+  <h2>Animation: unbuffered, buffered, closed</h2>
+  <div class="anim" data-anim="channel-buffer" aria-label="Animation of unbuffered hand-off, buffered queue filling and blocking, closing and receiving from a closed channel"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>An email queue with a size limit</h3>
+    <p>After checkout, a service must send a confirmation email, an invoice PDF and a message to the warehouse. Doing that inside the HTTP request made checkout slow and fragile. Now the handler puts a <code>Job</code> on a buffered channel, and three worker goroutines, started when the program boots, <code>range</code> over it. When the buffer is full, the handler uses a <code>select</code> with <code>default</code> to save the job in the database instead, so the customer never waits.</p>
+    <p>On shutdown, <code>main</code> stops accepting requests, closes the jobs channel, and waits for the workers to finish what's left. A single <code>close(done)</code> also tells the metrics sender, the cache cleaner and the queue checker to stop together.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Unbuffered: both sides meet</h3>
+  <figure class="code" data-src="22-channels/unbuffered/main.go"><pre><code class="language-go">// An unbuffered channel is a hand-off: the send blocks until a receiver takes
+// the value, so the two goroutines synchronize at that moment.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	ch := make(chan string) // unbuffered: capacity 0
+	ack := make(chan bool)
+
+	go func() {
+		order := &lt;-ch // blocks until main sends
+		fmt.Println(&#34;worker received:&#34;, order)
+		ack &lt;- true // hand control back
+	}()
+
+	fmt.Println(&#34;main sending&#34;)
+	ch &lt;- &#34;order #1001&#34; // blocks until the worker receives
+	&lt;-ack               // wait for the worker to finish printing
+	fmt.Println(&#34;main: hand-off complete&#34;)
+
+	// Values can also be results flowing back
+	squares := make(chan int)
+	go func() {
+		for i := 1; i &lt;= 3; i++ {
+			squares &lt;- i * i
+		}
+	}()
+	fmt.Println(&lt;-squares, &lt;-squares, &lt;-squares) // always 1 4 9: one sender, in order
+}
+</code></pre><pre class="output" data-run="22-channels/unbuffered">main sending
+worker received: order #1001
+main: hand-off complete
+1 4 9</pre></figure>
+
+  <h3>Buffered: a queue that pushes back when full</h3>
+  <figure class="code" data-src="22-channels/buffered/main.go"><pre><code class="language-go">// A buffered channel is a queue: sends block only when it is full,
+// receives block only when it is empty.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	jobs := make(chan string, 3) // capacity 3
+
+	jobs &lt;- &#34;resize img-1&#34; // none of these block: there is room
+	jobs &lt;- &#34;resize img-2&#34;
+	jobs &lt;- &#34;resize img-3&#34;
+	fmt.Println(&#34;len:&#34;, len(jobs), &#34;cap:&#34;, cap(jobs))
+
+	// A non-blocking send with select/default shows the queue is full
+	select {
+	case jobs &lt;- &#34;resize img-4&#34;:
+		fmt.Println(&#34;queued img-4&#34;)
+	default:
+		fmt.Println(&#34;queue full: reject or apply backpressure&#34;)
+	}
+
+	fmt.Println(&#34;took:&#34;, &lt;-jobs) // FIFO order
+	jobs &lt;- &#34;resize img-4&#34;       // room again
+	for range 3 {
+		fmt.Println(&#34;took:&#34;, &lt;-jobs)
+	}
+}
+</code></pre><pre class="output" data-run="22-channels/buffered">len: 3 cap: 3
+queue full: reject or apply backpressure
+took: resize img-1
+took: resize img-2
+took: resize img-3
+took: resize img-4</pre></figure>
+
+  <h3>Closing, <code>range</code> and comma-ok</h3>
+  <figure class="code" data-src="22-channels/closing/main.go"><pre><code class="language-go">// The sender closes a channel to say &#34;no more values&#34;. Receivers use range
+// or the comma-ok form to notice.
+package main
+
+import &#34;fmt&#34;
+
+func produce(n int) &lt;-chan int { // returns a receive-only channel
+	out := make(chan int)
+	go func() {
+		defer close(out) // the sender (and only the sender) closes
+		for i := 1; i &lt;= n; i++ {
+			out &lt;- i * 100
+		}
+	}()
+	return out
+}
+
+func main() {
+	total := 0
+	for v := range produce(4) { // the loop ends when the channel is closed and drained
+		total += v
+	}
+	fmt.Println(&#34;total:&#34;, total)
+
+	ch := make(chan int, 1)
+	ch &lt;- 42
+	close(ch)
+	v, ok := &lt;-ch
+	fmt.Println(v, ok) // buffered value still delivered after close
+	v, ok = &lt;-ch
+	fmt.Println(v, ok) // closed and empty: zero value, ok == false
+
+	defer func() { fmt.Println(&#34;recovered:&#34;, recover()) }()
+	ch &lt;- 1 // sending on a closed channel panics
+}
+</code></pre><pre class="output" data-run="22-channels/closing">total: 1000
+42 true
+0 false
+recovered: send on closed channel</pre></figure>
+
+  <h3>A job queue with workers and a results channel</h3>
+  <p>Notice the second goroutine. It waits for the workers, then closes <code>results</code>. Without it, the <code>range results</code> loop would wait forever.</p>
+  <figure class="code" data-src="22-channels/jobqueue/main.go"><pre><code class="language-go">// A job queue: a buffered channel feeds a fixed number of email workers,
+// and results come back on another channel.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;slices&#34;
+	&#34;strings&#34;
+	&#34;sync&#34;
+)
+
+type Job struct {
+	ID int
+	To string
+}
+
+type Result struct {
+	JobID  int
+	Worker int
+	Err    string
+}
+
+func worker(id int, jobs &lt;-chan Job, results chan&lt;- Result, wg *sync.WaitGroup) {
+	defer wg.Done()
+	for j := range jobs { // keeps taking jobs until the channel is closed
+		r := Result{JobID: j.ID, Worker: id}
+		if !strings.Contains(j.To, &#34;@&#34;) {
+			r.Err = &#34;invalid address&#34;
+		}
+		results &lt;- r
+	}
+}
+
+func main() {
+	jobs := make(chan Job, 10)
+	results := make(chan Result, 10)
+
+	var wg sync.WaitGroup
+	for w := 1; w &lt;= 3; w++ { // 3 workers share one queue
+		wg.Add(1)
+		go worker(w, jobs, results, &amp;wg)
+	}
+
+	for i, to := range []string{&#34;asha@x.io&#34;, &#34;ravi@x.io&#34;, &#34;broken&#34;, &#34;meera@x.io&#34;, &#34;dev@x.io&#34;} {
+		jobs &lt;- Job{ID: i + 1, To: to}
+	}
+	close(jobs) // no more jobs: workers&#39; range loops end
+
+	go func() {
+		wg.Wait()      // when all workers are done...
+		close(results) // ...close results so the loop below ends
+	}()
+
+	var lines []string
+	for r := range results {
+		status := &#34;sent&#34;
+		if r.Err != &#34;&#34; {
+			status = &#34;failed: &#34; + r.Err
+		}
+		lines = append(lines, fmt.Sprintf(&#34;job %d %s&#34;, r.JobID, status)) // which worker varies: not printed
+	}
+	slices.Sort(lines)
+	fmt.Println(strings.Join(lines, &#34;\n&#34;))
+}
+</code></pre><pre class="output" data-run="22-channels/jobqueue">job 1 sent
+job 2 sent
+job 3 failed: invalid address
+job 4 sent
+job 5 sent</pre></figure>
+
+  <h3>Telling everyone "stop" with <code>close</code></h3>
+  <figure class="code" data-src="22-channels/broadcast/main.go"><pre><code class="language-go">// Closing a channel wakes up every receiver at once: a &#34;done&#34; broadcast.
+// chan struct{} carries no data, only the signal.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;slices&#34;
+	&#34;sync&#34;
+)
+
+func main() {
+	done := make(chan struct{})
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		stopped []string
+	)
+	for _, name := range []string{&#34;metrics-flusher&#34;, &#34;cache-janitor&#34;, &#34;queue-poller&#34;} {
+		wg.Go(func() {
+			&lt;-done // every goroutine blocks here...
+			mu.Lock()
+			stopped = append(stopped, name)
+			mu.Unlock()
+		})
+	}
+
+	close(done) // ...and one close releases all of them
+	wg.Wait()
+
+	slices.Sort(stopped)
+	fmt.Println(&#34;stopped:&#34;, stopped)
+}
+</code></pre><pre class="output" data-run="22-channels/broadcast">stopped: [cache-janitor metrics-flusher queue-poller]</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Closing from the receiver, or closing twice</strong><p>Both cause panics: a sender hits "send on closed channel", or the second close panics. With several senders, use a WaitGroup, and let one goroutine close the channel after all senders finish.</p></div>
+  <div class="gotcha"><strong>Forgetting to close before <code>range</code></strong><p><code>for v := range ch</code> only ends when <code>ch</code> is closed. If nobody closes it, the loop waits forever: a deadlock, or a leaked goroutine.</p></div>
+  <div class="gotcha"><strong>Stuck senders leak goroutines</strong><p>If a receiver gives up (a timeout, an early return), a sender on an unbuffered channel stays stuck forever. Give result channels a buffer of 1, or use <code>select</code> with <code>ctx.Done()</code>.</p></div>
+  <div class="gotcha"><strong>Huge buffers hide problems</strong><p><code>make(chan Job, 100000)</code> delays the moment the queue pushes back until memory runs out, and loses everything if the program crashes. Buffers smooth out bursts. Queues that must survive a crash belong in Redis, Kafka or a database.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>One goroutine per email is fine for ten emails, but not for ten thousand: the email provider would refuse most of them. A worker pool fixes that. A fixed number of workers take jobs from one channel, so checkout hands a receipt over and moves on, and the provider never sees more than a few emails at once.</p>
+  <ol class="build-files">
+    <li>Create <code>receipt/pool.go</code>. <code>Close</code> closes the channel, which ends every worker's <code>range</code> loop once the queue is empty. Topic 23 adds one method:
+      <figure class="code" data-in="shop/part-04/receipt/pool.go"><pre><code class="language-go">package receipt
+
+import (
+	&quot;context&quot;
+	&quot;log/slog&quot;
+	&quot;sync&quot;
+
+	&quot;github.com/you/dukaan/internal/safe&quot;
+)
+
+// Pool sends receipts in the background with a fixed number of workers.
+// Checkout hands a job over and carries on; the customer never waits for
+// the email. The number of workers caps how hard the email provider is
+// hit, however many orders arrive at once.
+type Pool struct {
+	m    Mailer
+	jobs chan Job
+	wg   sync.WaitGroup
+}
+
+// NewPool starts `workers` goroutines. Up to `queue` jobs can wait.
+func NewPool(m Mailer, workers, queue int) *Pool {
+	p := &amp;Pool{m: m, jobs: make(chan Job, queue)}
+	for range workers {
+		p.wg.Go(p.work)
+	}
+	return p
+}
+
+// Submit queues a receipt. If the queue is full, it waits for room.
+func (p *Pool) Submit(j Job) {
+	p.jobs &lt;- j
+}
+
+// Close stops taking jobs, lets the workers finish the queue, and waits
+// for them to exit. Don&#x27;t call Submit after Close: sending on a closed
+// channel panics.
+func (p *Pool) Close() {
+	close(p.jobs) // the sender closes; each worker&#x27;s range loop then ends
+	p.wg.Wait()
+}
+
+func (p *Pool) work() {
+	for j := range p.jobs {
+		err := safe.Do(func() error { // one bad email can&#x27;t kill the worker
+			return p.m.Send(context.Background(), j.To, j.Subject(), j.Body())
+		})
+		if err != nil {
+			slog.Error(&quot;receipt not sent&quot;, &quot;order&quot;, j.Order.ID, &quot;err&quot;, err)
+		}
+	}
+}
+</code></pre></figure></li>
+    <li>Add <code>receipt/pool_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-04/receipt/pool_test.go"><pre><code class="language-go">package receipt_test
+
+import (
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/receipt&#34;
+	&#34;github.com/you/dukaan/receipt/fakemail&#34;
+)
+
+func TestPoolSendsEveryJob(t *testing.T) {
+	m := &amp;fakemail.Mailer{}
+	p := receipt.NewPool(m, 3, 10)
+	for _, j := range jobs(25) {
+		p.Submit(j)
+	}
+	p.Close() // waits until every job is done
+	if got := len(m.Sent()); got != 25 {
+		t.Errorf(&#34;sent %d, want 25&#34;, got)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-04/receipt" data-test-run="TestPoolSendsEveryJob">=== RUN   TestPoolSendsEveryJob
+--- PASS: TestPoolSendsEveryJob
+PASS
+ok  	github.com/you/dukaan/receipt</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-04</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is a channel?</summary><div class="answer">
+    <p><b>Short answer:</b> a typed pipe that goroutines use to pass values to each other; sending and receiving also make them wait for each other.</p>
+    <p>A typed conduit for sending values between goroutines, created with <code>make(chan T)</code> or <code>make(chan T, n)</code>. Sends and receives block according to the buffer state, so channels both transfer data and synchronize goroutines. They're safe for concurrent use without extra locking.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between buffered and unbuffered channels?</summary><div class="answer">
+    <p><b>Short answer:</b> an unbuffered channel makes the sender wait until a receiver takes the value; a buffered one lets the sender continue until the buffer is full.</p>
+    <p>An unbuffered channel has capacity 0: a send blocks until a receiver takes the value, so it's a synchronous hand-off. A buffered channel has capacity n: sends succeed immediately while there's free space and block when it's full, and receives block only when it's empty. Unbuffered channels guarantee the receiver got the value; buffered channels decouple producer and consumer speed.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What happens when you receive from a closed channel?</summary><div class="answer">
+    <p><b>Short answer:</b> you get any values still in the buffer, then the zero value at once, with <code>ok</code> set to false.</p>
+    <p>Any values still in the buffer are delivered first. After that, receives return immediately with the zero value of the element type. The comma-ok form <code>v, ok := &lt;-ch</code> gives <code>ok == false</code> so you can tell, and <code>for range ch</code> exits. Receiving from a closed channel never blocks.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Who should close a channel, and is closing required?</summary><div class="answer">
+    <p><b>Short answer:</b> the sender closes it, and only when receivers need to know there's no more data; closing isn't needed for cleanup.</p>
+    <p>The sender closes, because only the sender knows there will be no more values, and closing while another goroutine might still send causes a panic. Closing isn't required for garbage collection. It's a signal, needed only when receivers must learn that the stream ended (to finish a <code>range</code>, or for a broadcast). With multiple senders, a coordinator closes after all of them finish.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What happens when you send to or close a closed channel, or use a nil channel?</summary><div class="answer">
+    <p><b>Short answer:</b> sending to or closing a closed channel panics, closing a nil channel panics, and sending or receiving on a nil channel waits forever.</p>
+    <p>Sending on a closed channel panics, and so does closing an already-closed or a nil channel. Sending to or receiving from a nil channel blocks forever. That sounds useless, but it's handy in <code>select</code>, where setting a channel variable to nil disables that case (Topic 23).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What are directional channel types for?</summary><div class="answer">
+    <p><b>Short answer:</b> to say, and have the compiler enforce, that a function may only send (<code>chan&lt;-</code>) or only receive (<code>&lt;-chan</code>).</p>
+    <p><code>chan&lt;- T</code> is send-only and <code>&lt;-chan T</code> is receive-only. A bidirectional channel converts to either implicitly when passed to a function. They document intent and let the compiler reject misuse, like a consumer accidentally sending or closing. A common pattern: a function creates a channel, starts a goroutine that sends and closes it, and returns it as <code>&lt;-chan T</code>, so callers can only read.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>When would you use a channel vs a mutex?</summary><div class="answer">
+    <p><b>Short answer:</b> a channel to hand data over or coordinate steps; a mutex to protect shared data that many goroutines read and change.</p>
+    <p>Channels suit passing ownership of data between goroutines, pipelines, work queues, signalling completion or cancellation, and limiting concurrency. Mutexes suit protecting shared state accessed by many goroutines, such as a map cache, counters or a connection registry, where you just need exclusive access for a short critical section. A mutex is usually simpler and faster for guarding state, and channels for coordinating independent activities. The Go wiki says: use whichever is most expressive and simple.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you know when all workers are done if they all send to one results channel?</summary><div class="answer">
+    <p><b>Short answer:</b> let a separate goroutine wait on a WaitGroup for all workers, then close the results channel.</p>
+    <p>Workers can't close <code>results</code> themselves, since the first to finish would close it while others still send. Use a WaitGroup: each worker calls <code>Done</code>, and a separate goroutine runs <code>wg.Wait()</code> and then <code>close(results)</code>. The consumer simply ranges over <code>results</code>. Alternatively the consumer receives exactly N results if the count is known.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you signal many goroutines to stop at once?</summary><div class="answer">
+    <p><b>Short answer:</b> close a <code>done</code> channel (or cancel a context): every goroutine waiting on it wakes up at once.</p>
+    <p>Close a shared <code>chan struct{}</code>: every goroutine blocked on, or selecting on, <code>&lt;-done</code> wakes up, because a closed channel is always ready to receive. A send would wake only one receiver. In modern code this is usually a <code>context.Context</code>, whose <code>Done()</code> channel is closed on cancellation (Topic 25).</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How are channels implemented?</summary><div class="answer">
+    <p><b>Short answer:</b> as a struct holding a ring buffer, two queues of waiting goroutines, and a lock.</p>
+    <p>A channel is a pointer to an <code>hchan</code> struct: a lock, a circular buffer (for buffered channels) with send and receive indexes, element size and type, a closed flag, and two queues of waiting goroutines (<code>sudog</code>s) for blocked senders and receivers. A send locks the channel. If a receiver is waiting, the value is copied directly to it and it's woken (no buffer involved); otherwise the value goes into the buffer if there's room; otherwise the sender parks itself on the send queue. Receives mirror this. That's why channels cost more than a mutex: there's a lock plus possible goroutine park and unpark, typically tens to hundreds of nanoseconds.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What memory-model guarantees do channels give?</summary><div class="answer">
+    <p><b>Short answer:</b> a send happens before the matching receive finishes, so anything written before the send is visible after the receive.</p>
+    <p>The Go memory model says a send happens-before the corresponding receive completes. A close happens-before a receive that returns because the channel is closed. For unbuffered channels, a receive happens-before the send completes. For a buffered channel of capacity C, the k-th receive happens-before the (k+C)-th send completes, which is what makes a buffered channel work as a counting semaphore. So writes made before sending a value are visible to the goroutine that receives it, with no extra synchronization.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you choose a buffer size?</summary><div class="answer">
+    <p><b>Short answer:</b> start at 0 or 1, use the number of workers for a job queue, and only go bigger for a measured reason.</p>
+    <p>Start with 0 (unbuffered) for synchronization semantics. Use 1 for "result channels" so a goroutine can always deliver its single result and exit even if the receiver stopped waiting, which prevents leaks. Use n when you can name what the n represents: the number of workers, a known batch size, a semaphore limit. Large buffers hide backpressure, add latency and memory use, and lose data on crash. Measure with load tests, and remember that durability needs an external queue.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Unbuffered channels make sender and receiver meet (a hand-off). Buffered channels queue values, and only make you wait when full or empty.</li>
+    <li>The sender closes. Receiving from a closed channel gives the zero value with <code>ok=false</code>, and <code>range</code> ends.</li>
+    <li>Sending on or closing a closed channel panics. A nil channel waits forever.</li>
+    <li>Use direction types, <code>chan struct{}</code> for signals, and <code>close</code> to tell everyone at once.</li>
+    <li>Channels hand data over and coordinate steps; mutexes protect shared data.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex37">A channel pipeline</a></p>
+</section>
+</main>
+</body>
+</html>

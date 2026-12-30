@@ -1,0 +1,724 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cheatsheet · Go Field Manual</title>
+<meta name="description" content="A one-page Go reference: syntax, idioms, concurrency, testing, backend and production snippets, all taken from code that compiles.">
+<link rel="stylesheet" href="assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="assets/js/nav-data.js"></script>
+<script defer src="assets/js/search-index.js"></script>
+<script defer src="assets/js/highlight.js"></script>
+<script defer src="assets/js/search.js"></script>
+<script defer src="assets/js/core.js"></script>
+</head>
+<body data-page="cheatsheet">
+<main class="cheatsheet">
+  <header class="cs-head">
+    <h1>Go cheatsheet</h1>
+    <p class="lede">The whole guide on one page: the syntax, idioms and commands you reach for most, each linked to the topic that explains it. Every Go snippet here is taken from code that compiles and runs in the guide's test suite. It prints on paper, too.</p>
+    <nav class="cs-jump" aria-label="Jump to a part">
+      <ul>
+      <li><a href="#part-0">Part 0 <span>Start Here</span></a></li>
+      <li><a href="#part-1">Part 1 <span>Basics</span></a></li>
+      <li><a href="#part-1b">Part 1B <span>Everyday Basics</span></a></li>
+      <li><a href="#part-2">Part 2 <span>Types &amp; Design</span></a></li>
+      <li><a href="#part-3">Part 3 <span>Errors</span></a></li>
+      <li><a href="#part-4">Part 4 <span>Concurrency</span></a></li>
+      <li><a href="#part-5">Part 5 <span>Under the Hood</span></a></li>
+      <li><a href="#part-6">Part 6 <span>Testing &amp; Quality</span></a></li>
+      <li><a href="#part-7">Part 7 <span>Backend Engineering</span></a></li>
+      <li><a href="#part-8">Part 8 <span>Production</span></a></li>
+      <li><a href="#part-9">Part 9 <span>Tools &amp; DevOps</span></a></li>
+      <li><a href="#part-10">Part 10 <span>Interview Prep</span></a></li>
+        <li><a href="#versions">Go versions</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <section class="cs-part" id="part-0">
+    <h2>Part 0 <span>Start Here</span></h2>
+    <div class="cs-grid">
+      <article class="cs-block">
+        <h3>Hello, world</h3>
+        <pre><code class="language-go">package main
+
+import "fmt"
+
+func main() {
+	fmt.Println("Hello, Go!")
+}</code></pre>
+        <p><code>package main</code> plus <code>func main()</code> make a program. <a href="topics/01-setup.html">Topic 1</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Everyday commands</h3>
+        <pre><code class="language-sh">go mod init example.com/app   # start a module
+go run .                       # build and run
+go build -o app .              # produce a binary
+go test ./...                  # run all tests
+go vet ./... &amp;&amp; gofmt -l .     # check and format</code></pre>
+        <p>One toolchain does all of it. <a href="topics/01-setup.html">Topic 1</a>, <a href="topics/02-program-structure.html">Topic 2</a></p>
+      </article>
+    </div>
+  </section>
+  <section class="cs-part" id="part-1">
+    <h2>Part 1 <span>Basics</span></h2>
+    <div class="cs-grid">
+      <article class="cs-block">
+        <h3>Variables and constants</h3>
+        <pre><code class="language-go">var count int        // zero value: 0
+name := "gopher"     // type inferred: string
+const MaxRetries = 3 // untyped constant
+x, y := 1, 2
+x, y = y, x // swap</code></pre>
+        <p>Every type has a zero value; <code>:=</code> only inside functions. <a href="topics/03-variables.html">Topic 3</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Conversions</h3>
+        <pre><code class="language-go">f := float64(count) / 2 // explicit conversions only
+n, err := strconv.Atoi("42")
+s := strconv.Itoa(n)</code></pre>
+        <p>No implicit numeric conversion. Strings and numbers go through <code>strconv</code>. <a href="topics/04-types.html">Topic 4</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Loops and switch</h3>
+        <pre><code class="language-go">for i := range 3 { // 0, 1, 2
+	sum += i
+}</code></pre><pre><code class="language-go">for sum &lt; 10 { // a while loop
+	sum++
+}</code></pre><pre><code class="language-go">switch {
+case sum &gt; 5:
+	sum = 5
+default:
+	sum = 0
+}</code></pre>
+        <p><code>for</code> is the only loop. <code>switch</code> cases don't fall through. <a href="topics/06-control-flow.html">Topic 6</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>if with a short statement</h3>
+        <pre><code class="language-go">if v, ok := os.LookupEnv("PORT"); ok { // v and ok exist only in the if
+	fmt.Println("port", v)
+}</code></pre>
+        <p>The comma-ok form shows up with maps, type assertions and channels too. <a href="topics/06-control-flow.html">Topic 6</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Functions and closures</h3>
+        <pre><code class="language-go">func divmod(a, b int) (q, r int) { return a / b, a % b }</code></pre><pre><code class="language-go">func total(nums ...int) int {
+	t := 0
+	for _, n := range nums {
+		t += n
+	}
+	return t
+}</code></pre><pre><code class="language-go">func counter() func() int {
+	c := 0
+	return func() int { c++; return c }
+}</code></pre>
+        <p>Multiple results, variadic parameters, closures that keep state. <a href="topics/07-functions.html">Topic 7</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>defer</h3>
+        <pre><code class="language-go">func readConfig(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close() // runs when the function returns
+	return io.ReadAll(f)
+}</code></pre>
+        <p>Deferred calls run in reverse order when the function returns. <a href="topics/08-defer.html">Topic 8</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Slices</h3>
+        <pre><code class="language-go">nums := make([]int, 0, 10) // len 0, cap 10
+nums = append(nums, 3, 1, 2)
+part := nums[1:3] // shares the array
+dup := slices.Clone(nums)
+slices.Sort(dup)
+i := slices.Index(nums, 2)</code></pre>
+        <p>Slices can share one underlying array: clone before appending from a shared base. <a href="topics/09-slices.html">Topic 9</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Maps</h3>
+        <pre><code class="language-go">ages := map[string]int{"asha": 31}
+ages["ravi"] = 28
+age, ok := ages["zoe"] // 0, false
+delete(ages, "ravi")
+for _, k := range slices.Sorted(maps.Keys(ages)) {
+	fmt.Println(k, ages[k])
+}</code></pre>
+        <p>Looping over a map gives a random order: sort the keys when order matters. <a href="topics/10-maps.html">Topic 10</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Strings, bytes and runes</h3>
+        <pre><code class="language-go">s := "héllo"
+fmt.Println(len(s), utf8.RuneCountInString(s)) // 6 bytes, 5 runes
+for i, r := range s {
+	_, _ = i, r // byte offset, rune
+}
+var b strings.Builder
+b.WriteString("go")
+b.WriteByte('!')
+parts := strings.Split("a,b,c", ",")
+up := strings.ToUpper(strings.TrimSpace("  hi "))</code></pre>
+        <p><code>len</code> counts bytes; <code>range</code> gives runes (characters). <a href="topics/11-strings.html">Topic 11</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Pointers</h3>
+        <pre><code class="language-go">n := 1
+p := &amp;n // p points to n
+*p = 2  // n is now 2
+q := new(int)</code></pre>
+        <p>No pointer arithmetic. Pointers let functions change the caller's values and avoid copies. <a href="topics/12-pointers.html">Topic 12</a></p>
+      </article>
+    </div>
+  </section>
+  <section class="cs-part" id="part-1b">
+    <h2>Part 1B <span>Everyday Basics</span></h2>
+    <div class="cs-grid">
+      <article class="cs-block">
+        <h3>Printing with fmt verbs</h3>
+        <pre><code class="language-go">fmt.Printf("%v | %+v | %T\n", p, p, p)
+fmt.Printf("%q %x %08.3f\n", "hi", 255, 3.14159)
+fmt.Printf("|%-6s|%5d|\n", "id", 42) // left / right aligned</code></pre>
+        <p><code>%v</code> value, <code>%+v</code> with field names, <code>%T</code> type, <code>%q</code> quoted. <code>go vet</code> checks verbs against arguments. <a href="topics/56-input-formatting.html">Topic 56</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Reading input line by line</h3>
+        <pre><code class="language-go">sc := bufio.NewScanner(os.Stdin)
+for sc.Scan() {
+	lines = append(lines, sc.Text())
+}
+return lines, sc.Err()</code></pre>
+        <p>Lines over 64 KB need <code>sc.Buffer</code>. Use <code>bufio.ScanWords</code> to read tokens. <a href="topics/56-input-formatting.html">Topic 56</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Time layouts and durations</h3>
+        <pre><code class="language-go">t, err := time.Parse(time.DateOnly, "2026-12-29")
+s := t.Format("02 Jan 2006 15:04") // layout = the reference time
+due := t.Add(90 * time.Minute)
+nextMonth := t.AddDate(0, 1, 0)</code></pre>
+        <p>Layouts are written with Mon Jan 2 15:04:05 2006. Store UTC; convert with <code>t.In(loc)</code> for display. <a href="topics/57-time.html">Topic 57</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Recursion</h3>
+        <pre><code class="language-go">func depth(n *TreeNode) int {
+	if n == nil {
+		return 0 // base case first
+	}
+	return 1 + max(depth(n.Left), depth(n.Right))
+}</code></pre>
+        <p>Each call must get closer to the base case (the one that stops). For very deep input, use your own stack instead. <a href="topics/58-recursion.html">Topic 58</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>strconv and regexp</h3>
+        <pre><code class="language-go">n, err := strconv.ParseInt("ff", 16, 64) // base 16, int64</code></pre><pre><code class="language-go">var orderID = regexp.MustCompile(`ORD-(\d+)`) // compile once</code></pre><pre><code class="language-go">m := orderID.FindStringSubmatch(text) // nil if no match</code></pre>
+        <p><code>string(65)</code> is "A": use <code>strconv.Itoa</code>. Go's regexp (RE2) always runs in linear time, but has no lookaround. <a href="topics/59-text-processing.html">Topic 59</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Sorting by several keys</h3>
+        <pre><code class="language-go">slices.SortFunc(players, func(a, b Player) int {
+	return cmp.Or(
+		cmp.Compare(b.Score, a.Score), // high score first
+		cmp.Compare(a.Name, b.Name),   // then A to Z
+	)
+})</code></pre>
+        <p><code>cmp.Or</code> returns the first non-zero comparison. <code>SortStableFunc</code> keeps ties in order. <a href="topics/60-sort-math-rand.html">Topic 60</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Random numbers</h3>
+        <pre><code class="language-go">roll := rand.IntN(6) + 1         // math/rand/v2: 1..6
+r := rand.New(rand.NewPCG(1, 2)) // seeded: same every run
+token := crand.Text()            // crypto/rand: for secrets</code></pre>
+        <p><code>math/rand</code> is predictable: never use it for tokens or passwords. <a href="topics/60-sort-math-rand.html">Topic 60</a></p>
+      </article>
+    </div>
+  </section>
+
+  <section class="cs-part" id="part-2">
+    <h2>Part 2 <span>Types &amp; Design</span></h2>
+    <div class="cs-grid">
+      <article class="cs-block">
+        <h3>Structs and methods</h3>
+        <pre><code class="language-go">type User struct {
+	ID    int
+	Name  string
+	email string // unexported: package-private
+}
+
+func (u User) Greeting() string { return "Hi, " + u.Name } // value receiver: reads
+func (u *User) Rename(n string) { u.Name = n }             // pointer receiver: modifies</code></pre>
+        <p>Capitalized names are exported. Use pointer receivers to modify. <a href="topics/13-structs-methods.html">Topic 13</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Interfaces</h3>
+        <pre><code class="language-go">type Shape interface {
+	Area() float64
+}
+
+type Rect struct{ W, H float64 }
+
+func (r Rect) Area() float64 { return r.W * r.H } // Rect satisfies Shape implicitly</code></pre><pre><code class="language-go">var sh Shape = Rect{W: 2, H: 3}
+if r, ok := sh.(Rect); ok { // type assertion
+	_ = r.W
+}</code></pre><pre><code class="language-go">switch v := sh.(type) { // type switch
+case Rect:
+	_ = v.H
+}</code></pre>
+        <p>A type satisfies an interface just by having its methods: no <code>implements</code>. Accept interfaces, return structs. <a href="topics/14-interfaces.html">Topic 14</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Embedding</h3>
+        <pre><code class="language-go">type Logger struct{ prefix string }
+
+func (l Logger) Log(msg string) { fmt.Println(l.prefix + msg) }
+
+type Service struct {
+	Logger // embedded: Service gets Log()
+	name   string
+}</code></pre>
+        <p>Composition instead of inheritance: the embedded type's methods become the outer type's methods. <a href="topics/15-embedding.html">Topic 15</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Generics</h3>
+        <pre><code class="language-go">func Map[T, U any](s []T, f func(T) U) []U {
+	out := make([]U, 0, len(s))
+	for _, v := range s {
+		out = append(out, f(v))
+	}
+	return out
+}</code></pre><pre><code class="language-go">func Max[T cmp.Ordered](a, b T) T {
+	if a &gt; b {
+		return a
+	}
+	return b
+}</code></pre>
+        <p>Type parameters with constraints such as <code>any</code>, <code>comparable</code>, <code>cmp.Ordered</code>. <a href="topics/16-generics.html">Topic 16</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Iterators</h3>
+        <pre><code class="language-go">func Countdown(n int) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		for i := n; i &gt; 0; i-- {
+			if !yield(i) {
+				return
+			}
+		}
+	}
+}</code></pre><pre><code class="language-go">for n := range Countdown(3) { // 3, 2, 1
+	_ = n
+}</code></pre>
+        <p>Range over a function (Go 1.23). <code>slices.Values</code>, <code>maps.Keys</code> return iterators. <a href="topics/18-iterators.html">Topic 18</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Modules</h3>
+        <pre><code class="language-sh">go get example.com/lib@v1.2.3   # add or upgrade a dependency
+go mod tidy                     # sync go.mod/go.sum with imports
+go list -m all                  # every module in the build</code></pre>
+        <p><code>go.sum</code> records each dependency's exact contents, so builds come out the same everywhere. <a href="topics/17-packages-modules.html">Topic 17</a></p>
+      </article>
+    </div>
+  </section>
+  <section class="cs-part" id="part-3">
+    <h2>Part 3 <span>Errors</span></h2>
+    <div class="cs-grid">
+      <article class="cs-block">
+        <h3>Wrapping and checking</h3>
+        <pre><code class="language-go">var ErrEmpty = errors.New("empty input")</code></pre><pre><code class="language-go">err := fmt.Errorf("load config: %w", ErrEmpty) // wrap with context
+if errors.Is(err, ErrEmpty) {                  // matches through wrapping
+	t.Log("empty")
+}
+var nf *NotFoundError
+err = fmt.Errorf("get: %w", &amp;NotFoundError{Key: "user"})
+if errors.As(err, &amp;nf) { // extract a typed error
+	t.Log(nf.Key)
+}
+joined := errors.Join(ErrEmpty, io.EOF)</code></pre>
+        <p>Add context with <code>%w</code>; inspect with <code>errors.Is</code>/<code>As</code>, never string matching. <a href="topics/19-errors.html">Topic 19</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Custom error types</h3>
+        <pre><code class="language-go">type NotFoundError struct{ Key string }
+
+func (e *NotFoundError) Error() string { return e.Key + " not found" }</code></pre>
+        <p>Custom error types carry extra data; callers get it out with <code>errors.As</code>. <a href="topics/19-errors.html">Topic 19</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>panic and recover</h3>
+        <pre><code class="language-go">safe := func() (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("recovered: %v", r)
+		}
+	}()
+	panic("boom")
+}</code></pre>
+        <p><code>recover</code> works only inside a deferred function. Panics are for bugs, errors for failures. <a href="topics/20-panic-recover.html">Topic 20</a></p>
+      </article>
+    </div>
+  </section>
+  <section class="cs-part" id="part-4">
+    <h2>Part 4 <span>Concurrency</span></h2>
+    <div class="cs-grid">
+      <article class="cs-block">
+        <h3>Goroutines, WaitGroup, channels</h3>
+        <pre><code class="language-go">var wg sync.WaitGroup
+results := make(chan int, 3)
+for i := range 3 {
+	wg.Go(func() { results &lt;- i * i }) // Go 1.25
+}
+wg.Wait()
+close(results)
+sum := 0
+for r := range results { // until closed and drained
+	sum += r
+}</code></pre>
+        <p><code>wg.Go</code> is Go 1.25. Close a channel to end <code>range</code>. <a href="topics/21-goroutines.html">Topic 21</a>, <a href="topics/22-channels.html">Topic 22</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Timeouts with select and context</h3>
+        <pre><code class="language-go">ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+defer cancel()
+select {
+case v := &lt;-make(chan int):
+	_ = v
+case &lt;-ctx.Done():
+	t.Log(ctx.Err()) // context deadline exceeded
+}</code></pre>
+        <p>Anything that waits should have a way out (a timeout or a cancel). <a href="topics/23-select.html">Topic 23</a>, <a href="topics/25-context.html">Topic 25</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Mutex and atomic</h3>
+        <pre><code class="language-go">type SafeCounter struct {
+	mu sync.Mutex
+	n  map[string]int
+}</code></pre><pre><code class="language-go">func (c *SafeCounter) Inc(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.n[key]++
+}</code></pre><pre><code class="language-go">var hits atomic.Int64
+hits.Add(1)</code></pre>
+        <p>Never copy a struct holding a mutex; <code>go vet</code> catches it. <a href="topics/24-sync.html">Topic 24</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Bounded concurrency</h3>
+        <pre><code class="language-go">sem := make(chan struct{}, 4) // at most 4 at a time
+for range 10 {
+	sem &lt;- struct{}{}
+	wg.Go(func() {
+		defer func() { &lt;-sem }()
+		// do bounded work
+	})
+}
+wg.Wait()</code></pre>
+        <p>A buffered channel works as a semaphore (a limit on how many run at once). Run tests with <code>-race</code>. <a href="topics/26-concurrency-patterns.html">Topic 26</a>, <a href="topics/27-races-leaks.html">Topic 27</a></p>
+      </article>
+    </div>
+  </section>
+  <section class="cs-part" id="part-5">
+    <h2>Part 5 <span>Under the Hood</span></h2>
+    <div class="cs-grid">
+      <article class="cs-block">
+        <h3>Runtime knobs</h3>
+        <pre><code class="language-go">fmt.Println(runtime.GOMAXPROCS(0), runtime.NumGoroutine())
+debug.SetMemoryLimit(512 &lt;&lt; 20) // like GOMEMLIMIT=512MiB</code></pre>
+        <p>GOMAXPROCS follows container CPU limits since Go 1.25. <a href="topics/29-garbage-collector.html">Topic 29</a>, <a href="topics/30-scheduler.html">Topic 30</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>What escapes to the heap</h3>
+        <pre><code class="language-sh">go build -gcflags=-m ./...    # escape analysis decisions
+GODEBUG=gctrace=1 ./app        # one line per GC cycle</code></pre>
+        <p>Returning a pointer to a local variable moves it to the heap; returning a value doesn't. <a href="topics/28-memory.html">Topic 28</a></p>
+      </article>
+    </div>
+  </section>
+  <section class="cs-part" id="part-6">
+    <h2>Part 6 <span>Testing &amp; Quality</span></h2>
+    <div class="cs-grid">
+      <article class="cs-block">
+        <h3>Table-driven test</h3>
+        <pre><code class="language-go">func Add(a, b int) int { return a + b }</code></pre><pre><code class="language-go">func TestAdd(t *testing.T) {
+	tests := []struct {
+		name string
+		a, b int
+		want int
+	}{
+		{"positive", 2, 3, 5},
+		{"negative", -2, -3, -5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Add(tt.a, tt.b); got != tt.want {
+				t.Errorf("Add(%d, %d) = %d, want %d", tt.a, tt.b, got, tt.want)
+			}
+		})
+	}
+}</code></pre>
+        <p>Subtests with <code>t.Run</code> name each case. <a href="topics/31-testing.html">Topic 31</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Benchmark</h3>
+        <pre><code class="language-go">func BenchmarkAdd(b *testing.B) {
+	for b.Loop() { // Go 1.24
+		Add(2, 3)
+	}
+}</code></pre>
+        <p><code>b.Loop</code> is Go 1.24. Run with <code>-bench . -benchmem</code>. <a href="topics/32-benchmarks-profiling.html">Topic 32</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Testing an HTTP handler</h3>
+        <pre><code class="language-go">func TestHandler(t *testing.T) {
+	req := httptest.NewRequest("GET", "/users/42", nil)
+	rec := httptest.NewRecorder()
+	routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"42"`) {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+}</code></pre>
+        <p><code>httptest</code> needs no network. <a href="topics/31-testing.html">Topic 31</a>, <a href="topics/34-http-server.html">Topic 34</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Test and quality commands</h3>
+        <pre><code class="language-sh">go test -race -count=1 ./...       # race detector, no cache
+go test -run TestAdd/negative -v   # one subtest
+go test -cover ./...               # coverage
+go test -fuzz FuzzParse            # fuzzing
+go tool pprof -http=:8080 cpu.out  # profile viewer</code></pre>
+        <p>Add staticcheck or golangci-lint in CI. <a href="topics/31-testing.html">Topic 31</a>, <a href="topics/33-tooling.html">Topic 33</a></p>
+      </article>
+    </div>
+  </section>
+  <section class="cs-part" id="part-7">
+    <h2>Part 7 <span>Backend Engineering</span></h2>
+    <div class="cs-grid">
+      <article class="cs-block">
+        <h3>Routing</h3>
+        <pre><code class="language-go">func routes() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"id": id})
+	})
+	return mux
+}</code></pre>
+        <p>Routes with HTTP methods and <code>{wildcards}</code> are built in since Go 1.22. <a href="topics/34-http-server.html">Topic 34</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Decoding JSON safely</h3>
+        <pre><code class="language-go">func createUser(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Name string `json:"name"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1&lt;&lt;20)
+	if err := json.NewDecoder(r.Body).Decode(&amp;in); err != nil {
+		http.Error(w, "bad JSON", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
+}</code></pre>
+        <p>Cap body size, decode into a struct, validate, then act. <a href="topics/35-json-rest.html">Topic 35</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Middleware</h3>
+        <pre><code class="language-go">func withLogging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		slog.Info("request", "method", r.Method, "path", r.URL.Path, "dur", time.Since(start))
+	})
+}</code></pre>
+        <p>Middleware is a function that takes a handler and returns a new one; chain them. <a href="topics/36-middleware.html">Topic 36</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Database query</h3>
+        <pre><code class="language-go">func userName(ctx context.Context, db *sql.DB, id int) (string, error) {
+	var name string
+	err := db.QueryRowContext(ctx, "SELECT name FROM users WHERE id = $1", id).Scan(&amp;name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", &amp;NotFoundError{Key: "user"}
+	}
+	return name, err
+}</code></pre>
+        <p>Always pass <code>ctx</code>; always use placeholders, never string building. <a href="topics/37-databases.html">Topic 37</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Structured logs and graceful shutdown</h3>
+        <pre><code class="language-go">var logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))</code></pre><pre><code class="language-go">func serve(handler http.Handler) error {
+	srv := &amp;http.Server{Addr: ":8080", Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go srv.ListenAndServe()
+	&lt;-ctx.Done() // wait for Ctrl+C or SIGTERM
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return srv.Shutdown(shutdownCtx) // finish in-flight requests
+}</code></pre>
+        <p>SIGTERM → stop accepting → finish running requests → exit. <a href="topics/39-config-logging.html">Topic 39</a></p>
+      </article>
+      <article class="cs-block cs-links">
+        <h3>More in this part</h3>
+        <ul>
+          <li><a href="topics/38-auth.html">Authentication &amp; authorization</a>: bcrypt or argon2, sessions, JWT</li>
+          <li><a href="topics/40-caching-redis.html">Caching with Redis</a>: cache-aside, TTLs, stampedes</li>
+          <li><a href="topics/41-grpc.html">gRPC &amp; Protocol Buffers</a></li>
+          <li><a href="topics/42-messaging.html">Queues &amp; messaging</a>: idempotent consumers, outbox</li>
+          <li><a href="topics/43-microservice-patterns.html">Microservice patterns</a>: timeouts, retries, circuit breakers</li>
+          <li><a href="topics/44-web-security.html">Web security</a> and <a href="topics/45-capstone.html">the capstone API</a></li>
+        </ul>
+      </article>
+    </div>
+  </section>
+  <section class="cs-part" id="part-8">
+    <h2>Part 8 <span>Production</span></h2>
+    <div class="cs-grid">
+      <article class="cs-block">
+        <h3>Build a release binary</h3>
+        <pre><code class="language-sh">CGO_ENABLED=0 go build -trimpath \
+  -ldflags="-s -w -X main.version=v1.4.0" -o app .
+GOOS=linux GOARCH=amd64 go build -o app-linux .</code></pre>
+        <p>Self-contained, stamped with its version, and buildable for any system from any machine. <a href="topics/46-docker.html">Topic 46</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>A scratch image</h3>
+        <pre><code class="language-dockerfile">FROM scratch
+COPY shortener /shortener
+USER 65534:65534
+ENTRYPOINT ["/shortener"]</code></pre>
+        <p>An empty file system plus one self-contained program: about 9 MB in Topic 46. <a href="topics/46-docker.html">Topic 46</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Which build is running?</h3>
+        <pre><code class="language-go">if info, ok := debug.ReadBuildInfo(); ok {
+	fmt.Println(info.GoVersion, info.Main.Path)
+}</code></pre>
+        <p>Go records the module, its version and the git commit in every program it builds. <a href="topics/46-docker.html">Topic 46</a>, <a href="topics/47-observability.html">Topic 47</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Ship it safely</h3>
+        <pre><code class="language-sh">go mod tidy -diff          # module files in sync
+govulncheck ./...          # known vulnerabilities you call
+GOMEMLIMIT=230MiB ./app    # soft limit under the container's 256Mi</code></pre>
+        <p>CI checks, canary releases, expand/contract migrations; metrics, traces and logs. <a href="topics/48-ci-cd.html">Topic 48</a>, <a href="topics/49-performance.html">Topic 49</a></p>
+      </article>
+    </div>
+  </section>
+  <section class="cs-part" id="part-9">
+    <h2>Part 9 <span>Tools &amp; DevOps</span></h2>
+    <div class="cs-grid">
+      <article class="cs-block">
+        <h3>Flags</h3>
+        <pre><code class="language-go">fs := flag.NewFlagSet("tool", flag.ContinueOnError)
+limit := fs.Int("limit", 10, "max rows")
+fs.Parse([]string{"-limit", "5", "out.csv"})
+fmt.Println(*limit, fs.Args()) // 5 [out.csv]</code></pre>
+        <p>A FlagSet per subcommand; Cobra for big command trees. <a href="topics/50-cli.html">Topic 50</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Reading line by line</h3>
+        <pre><code class="language-go">sc := bufio.NewScanner(strings.NewReader("a\nb\n"))
+lines := 0
+for sc.Scan() {
+	lines++ // sc.Text() is the current line
+}
+if err := sc.Err(); err != nil {
+	t.Fatal(err)
+}</code></pre>
+        <p>Streaming uses the same small amount of memory for any file size. Always check <code>sc.Err()</code>. <a href="topics/51-files-os.html">Topic 51</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Running a program</h3>
+        <pre><code class="language-go">out, err := exec.CommandContext(context.Background(), "go", "version").Output()</code></pre>
+        <p>Arguments as a slice, never a shell string. Exit codes via <code>*exec.ExitError</code>. <a href="topics/51-files-os.html">Topic 51</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Kubernetes probes</h3>
+        <pre><code class="language-yaml">readinessProbe:               # send me traffic?
+  httpGet: { path: /readyz, port: 8080 }
+livenessProbe:                # restart me?
+  httpGet: { path: /healthz, port: 8080 }</code></pre>
+        <p>Readiness may check dependencies; liveness never should. <a href="topics/52-cloud-native.html">Topic 52</a></p>
+      </article>
+    </div>
+  </section>
+  <section class="cs-part" id="part-10">
+    <h2>Part 10 <span>Interview Prep</span></h2>
+    <div class="cs-grid">
+      <article class="cs-block">
+        <h3>Stack, queue, set</h3>
+        <pre><code class="language-go">var stack []int
+stack = append(stack, 1, 2)  // push
+top := stack[len(stack)-1]   // peek
+stack = stack[:len(stack)-1] // pop
+queue := []int{1, 2}
+head, queue := queue[0], queue[1:] // dequeue
+seen := map[string]struct{}{}
+seen["go"] = struct{}{}
+_, ok := seen["go"]</code></pre>
+        <p>Slices and maps cover most data-structure needs. <a href="topics/54-coding-patterns.html">Topic 54</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>Heap</h3>
+        <pre><code class="language-go">h := &amp;IntHeap{5, 1, 3}
+heap.Init(h)
+heap.Push(h, 0)
+smallest := heap.Pop(h).(int)</code></pre><pre><code class="language-go">type IntHeap []int
+
+func (h IntHeap) Len() int           { return len(h) }
+func (h IntHeap) Less(i, j int) bool { return h[i] &lt; h[j] } // min-heap
+func (h IntHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *IntHeap) Push(x any)        { *h = append(*h, x.(int)) }
+func (h *IntHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}</code></pre>
+        <p>Call <code>heap.Push</code>/<code>heap.Pop</code>, not your methods. <a href="topics/54-coding-patterns.html">Topic 54</a></p>
+      </article>
+      <article class="cs-block">
+        <h3>The typed-nil trap</h3>
+        <pre><code class="language-go">func find(ok bool) error {
+	var e *NotFoundError
+	if !ok {
+		e = &amp;NotFoundError{Key: "x"}
+	}
+	return e // BUG: a nil *NotFoundError is a non-nil error; return nil instead
+}</code></pre>
+        <p>An interface is nil only when its type and value are both nil. <a href="topics/55-gotchas.html">Topic 55</a></p>
+      </article>
+      <article class="cs-block cs-links">
+        <h3>Design round checklist</h3>
+        <ol>
+          <li>Requirements and scale</li>
+          <li>Estimates: requests per second, storage, read:write ratio</li>
+          <li>API and data model</li>
+          <li>High-level design, then deep dives</li>
+          <li>Failure modes, trade-offs, monitoring</li>
+        </ol>
+        <p><a href="topics/53-system-design.html">Topic 53</a></p>
+      </article>
+    </div>
+  </section>
+
+  <section class="cs-part" id="versions">
+    <h2>Go version notes</h2>
+    <p>Features this guide uses that need a specific Go version. Each was checked against the toolchain's API files or the language spec, not from memory.</p>
+    <table class="cs-versions">
+      <tr><th>Since</th><th>Feature</th><th>Checked in</th></tr>
+      <tr><td>Go 1.16</td><td><code>embed</code>, <code>io/fs</code> (<code>fs.FS</code>)</td><td>api/go1.16.txt</td></tr>
+      <tr><td>Go 1.18</td><td>Generics (type parameters)</td><td>language spec</td></tr>
+      <tr><td>Go 1.19</td><td><code>GOMEMLIMIT</code> / <code>debug.SetMemoryLimit</code></td><td>api/go1.19.txt</td></tr>
+      <tr><td>Go 1.20</td><td><code>time.DateOnly</code>, <code>time.DateTime</code>, <code>errors.Join</code>, <code>filepath.IsLocal</code>, <code>exec.Cmd.WaitDelay</code></td><td>api/go1.20.txt</td></tr>
+      <tr><td>Go 1.21</td><td><code>log/slog</code>, <code>slices</code>, <code>maps</code>, <code>cmp</code>, built-in <code>min</code>/<code>max</code>/<code>clear</code></td><td>api/go1.21.txt, language spec</td></tr>
+      <tr><td>Go 1.22</td><td><code>math/rand/v2</code>, <code>cmp.Or</code>, per-iteration loop variables, <code>range</code> over integers, method and wildcard patterns in <code>ServeMux</code>, <code>Request.PathValue</code></td><td>language spec, api/go1.22.txt</td></tr>
+      <tr><td>Go 1.23</td><td><code>range</code> over functions, <code>iter</code>, <code>Request.Pattern</code>, <code>os.CopyFS</code></td><td>language spec, api/go1.23.txt</td></tr>
+      <tr><td>Go 1.24</td><td><code>testing.B.Loop</code>, <code>T.Context</code>, <code>os.Root</code>, <code>crypto/rand.Text</code>, <code>slog.DiscardHandler</code>, <code>strings.Lines</code>, <code>strings.SplitSeq</code></td><td>api/go1.24.txt</td></tr>
+      <tr><td>Go 1.25</td><td><code>sync.WaitGroup.Go</code>, <code>testing/synctest</code>, <code>http.CrossOriginProtection</code>, container-aware GOMAXPROCS</td><td>api/go1.25.txt, runtime source</td></tr>
+      <tr><td>Go 1.26</td><td><code>errors.AsType</code></td><td>api/go1.26.txt</td></tr>
+      <tr><td>Go 1.27</td><td><code>encoding/json/v2</code></td><td>api/go1.27.txt</td></tr>
+    </table>
+  </section>
+</main>
+</body>
+</html>

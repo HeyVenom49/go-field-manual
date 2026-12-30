@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Strings, Bytes &amp; Runes · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/utf8-bytes.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="11-strings">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1, topic 11</p>
+  <h1>Strings, Bytes &amp; Runes</h1>
+  <p class="lede">A string is bytes you can't change, a character is a rune, and <code>len</code> counts bytes. Learn to handle every language's letters safely, and to build strings without wasting memory.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>A string is read-only bytes</h3>
+  <p>A Go <code>string</code> is a sequence of bytes that can't be changed (it's <em>immutable</em>). Inside, it's a small header of two parts (pointer, length), like a slice without a capacity. By habit, and always for text written in your source code, the bytes are <strong>UTF-8</strong>: the standard way to store text from every language as bytes. Because strings can't change, copying them or cutting pieces out is cheap: the bytes are shared, never copied.</p>
+
+  <table>
+    <tr><th>Term</th><th>Type</th><th>What it is</th></tr>
+    <tr><td>byte</td><td><code>byte</code> = <code>uint8</code></td><td>One 8-bit piece of the stored string.</td></tr>
+    <tr><td>rune</td><td><code>rune</code> = <code>int32</code></td><td>One Unicode character, such as <code>é</code> or <code>世</code> (its official name is a <em>code point</em>). Written in single quotes: <code>'é'</code>.</td></tr>
+    <tr><td>string</td><td><code>string</code></td><td>Bytes that can't change. <code>len</code> counts bytes.</td></tr>
+  </table>
+
+  <aside class="js-note"><b>In JS →</b> JS strings use UTF-16, so <code>"😀".length</code> is 2. In Go, <code>len("😀")</code> is 4 (its UTF-8 bytes), and <code>utf8.RuneCountInString</code> gives 1. In neither language does length always match what you'd call "characters": some emoji are built from several runes.</aside>
+
+  <h3>The rules that matter</h3>
+  <ul>
+    <li><code>len(s)</code> is the number of <strong>bytes</strong>.</li>
+    <li><code>s[i]</code> is a <strong>byte</strong>. <code>s[i:j]</code> cuts by byte positions.</li>
+    <li><code>for i, r := range s</code> gives the <strong>byte position</strong> and the decoded <strong>rune</strong>. Broken bytes come out as <code>U+FFFD</code> (<code>�</code>).</li>
+    <li><code>[]byte(s)</code> and <code>[]rune(s)</code> make copies. <code>string(b)</code> copies back.</li>
+    <li>Raw strings use backticks: <code>`C:\path` + "\n"</code>. Backslashes are kept as typed, and the string can span several lines. Great for SQL and JSON templates.</li>
+  </ul>
+  <aside class="hook"><p>A string is a row of seats (bytes), and some letters need more than one seat: <code>é</code> takes two. <code>len</code> counts seats, not people.</p><p><b>Remember:</b> <code>len</code> counts bytes; <code>range</code> gives you runes (characters).</p></aside>
+
+  <h3>Building strings</h3>
+  <p>Strings can't change, so <code>s += x</code> in a loop makes a brand-new string and copies everything every time. The work grows with the square of the length (O(n²)). Use <code>strings.Builder</code> (or <code>bytes.Buffer</code>), <code>strings.Join</code>, or <code>fmt.Fprintf(&amp;b, …)</code> instead.</p>
+  <aside class="hook"><p><code>s += x</code> in a loop is rewriting the whole letter every time you add a word. <code>strings.Builder</code> is writing on one long notepad.</p><p><b>Remember:</b> Build strings in a loop with <code>strings.Builder</code>.</p></aside>
+
+  <h3>Packages you'll use</h3>
+  <ul>
+    <li><code>strings</code>: <code>Contains</code>, <code>HasPrefix</code>, <code>Cut</code>, <code>CutPrefix</code>, <code>Split</code>, <code>Fields</code>, <code>Join</code>, <code>TrimSpace</code>, <code>ReplaceAll</code>, <code>ToLower</code>, <code>EqualFold</code>, <code>Builder</code>.</li>
+    <li><code>strconv</code>: numbers and booleans to text and back (<code>Atoi</code>, <code>ParseInt</code>, <code>FormatFloat</code>, <code>Quote</code>).</li>
+    <li><code>unicode/utf8</code>: <code>RuneCountInString</code>, <code>ValidString</code>, <code>DecodeRuneInString</code>.</li>
+    <li><code>bytes</code>: the same functions as <code>strings</code>, but for <code>[]byte</code> (network and file data).</li>
+    <li><code>fmt</code> verbs: <code>%s</code>, <code>%q</code> (in quotes), <code>%v</code>, <code>%+v</code>, <code>%x</code>, <code>%d</code>, <code>%f</code>, <code>%T</code>.</li>
+  </ul>
+</section>
+
+<section id="animation">
+  <h2>Animation: characters vs bytes</h2>
+  <div class="anim" data-anim="utf8-bytes" aria-label="Animation of a string's runes and UTF-8 bytes"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Usernames, display names and a broken Postgres insert</h3>
+    <p>A social app limits display names to 20 characters. The first version did <code>name[:20]</code>. For names like "Zoë", or Hindi and Japanese names, that cut a multi-byte character in half. Postgres rejected the row with <code>invalid byte sequence for encoding "UTF8"</code>, and users saw a 500 error.</p>
+    <p>The fix: check the text with <code>utf8.ValidString</code>, count characters with <code>utf8.RuneCountInString</code>, and cut only between characters by looping over the string with <code>range</code>. The same service builds CSV exports with <code>strings.Builder</code>, reads <code>Authorization: Bearer …</code> headers with <code>strings.CutPrefix</code>, and compares emails ignoring upper/lower case with <code>strings.EqualFold</code>.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Bytes vs runes</h3>
+  <p><code>% x</code> prints each byte in hex, with spaces between.</p>
+  <figure class="code" data-src="11-strings/bytesrunes/main.go"><pre><code class="language-go">// A string is a read-only sequence of bytes, usually UTF-8 text.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;unicode/utf8&#34;
+)
+
+func main() {
+	s := &#34;héllo 世&#34;
+
+	fmt.Println(&#34;len (bytes):&#34;, len(s))                           // 10: é is 2 bytes, 世 is 3
+	fmt.Println(&#34;runes (characters):&#34;, utf8.RuneCountInString(s)) // 7
+
+	fmt.Println(&#34;s[1] is a byte:&#34;, s[1], fmt.Sprintf(&#34;%#x&#34;, s[1])) // not &#39;é&#39;!
+	fmt.Printf(&#34;bytes: % x\n&#34;, []byte(s))
+
+	// range decodes UTF-8: i is the byte offset, r is the rune
+	for i, r := range s {
+		fmt.Printf(&#34;%d:%c &#34;, i, r)
+	}
+	fmt.Println()
+
+	runes := []rune(s) // converts to code points (allocates)
+	fmt.Println(&#34;3rd character:&#34;, string(runes[2]), &#34;| rune value:&#34;, runes[6])
+
+	// s[0] = &#39;H&#39; // compile error: cannot assign to s[0] (strings are immutable)
+	b := []byte(s) // a mutable copy
+	b[0] = &#39;H&#39;
+	fmt.Println(string(b), &#34;| original unchanged:&#34;, s)
+}
+</code></pre><pre class="output" data-run="11-strings/bytesrunes">len (bytes): 10
+runes (characters): 7
+s[1] is a byte: 195 0xc3
+bytes: 68 c3 a9 6c 6c 6f 20 e4 b8 96
+0:h 1:é 3:l 4:l 5:o 6:  7:世 
+3rd character: l | rune value: 19990
+Héllo 世 | original unchanged: héllo 世</pre></figure>
+
+  <h3>Cutting a string safely</h3>
+  <figure class="code" data-src="11-strings/truncate/main.go"><pre><code class="language-go">// Cutting a string by bytes can split a character in half. Cut by runes instead.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;unicode/utf8&#34;
+)
+
+// truncateBytes is the buggy version: it may cut through a multi-byte character.
+func truncateBytes(s string, n int) string {
+	if len(s) &lt;= n {
+		return s
+	}
+	return s[:n]
+}
+
+// truncateRunes keeps at most n characters and never produces invalid UTF-8.
+func truncateRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) &lt;= n {
+		return s
+	}
+	count := 0
+	for i := range s { // i walks over the byte offset of each rune
+		if count == n {
+			return s[:i] + &#34;…&#34;
+		}
+		count++
+	}
+	return s
+}
+
+func main() {
+	name := &#34;Zoë Ångström&#34;
+	bad := truncateBytes(name, 3)
+	fmt.Printf(&#34;bytes: %q valid UTF-8? %v\n&#34;, bad, utf8.ValidString(bad))
+
+	good := truncateRunes(name, 3)
+	fmt.Printf(&#34;runes: %q valid UTF-8? %v\n&#34;, good, utf8.ValidString(good))
+
+	fmt.Println(truncateRunes(&#34;Hi&#34;, 10))
+}
+</code></pre><pre class="output" data-run="11-strings/truncate">bytes: &#34;Zo\xc3&#34; valid UTF-8? false
+runes: &#34;Zoë…&#34; valid UTF-8? true
+Hi</pre></figure>
+
+  <h3>Building strings without waste</h3>
+  <figure class="code" data-src="11-strings/builder/main.go"><pre><code class="language-go">// Build strings efficiently with strings.Builder; += copies the whole string every time.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+)
+
+type Order struct {
+	ID     int
+	Email  string
+	Amount int
+}
+
+func toCSV(orders []Order) string {
+	var b strings.Builder
+	b.Grow(len(orders) * 32) // optional: reserve space up front
+	b.WriteString(&#34;id,email,amount\n&#34;)
+	for _, o := range orders {
+		fmt.Fprintf(&amp;b, &#34;%d,%s,%d.%02d\n&#34;, o.ID, o.Email, o.Amount/100, o.Amount%100)
+	}
+	return b.String()
+}
+
+func main() {
+	orders := []Order{{1, &#34;asha@x.io&#34;, 49900}, {2, &#34;ravi@x.io&#34;, 1250}}
+	fmt.Print(toCSV(orders))
+
+	// Joining a slice is even simpler
+	tags := []string{&#34;go&#34;, &#34;backend&#34;, &#34;api&#34;}
+	fmt.Println(strings.Join(tags, &#34;, &#34;))
+}
+</code></pre><pre class="output" data-run="11-strings/builder">id,email,amount
+1,asha@x.io,499.00
+2,ravi@x.io,12.50
+go, backend, api</pre></figure>
+
+  <h3>Everyday <code>strings</code>, <code>strconv</code> and <code>fmt</code></h3>
+  <figure class="code" data-src="11-strings/stdlib/main.go"><pre><code class="language-go">// The strings and strconv packages cover most everyday text work.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strconv&#34;
+	&#34;strings&#34;
+)
+
+func main() {
+	header := &#34;  Bearer abc.def.ghi  &#34;
+	h := strings.TrimSpace(header)
+	if token, ok := strings.CutPrefix(h, &#34;Bearer &#34;); ok {
+		fmt.Println(&#34;token:&#34;, token, &#34;| parts:&#34;, strings.Split(token, &#34;.&#34;))
+	}
+
+	email := &#34;Asha@Example.COM&#34;
+	fmt.Println(strings.ToLower(email), strings.EqualFold(email, &#34;asha@example.com&#34;))
+
+	user, domain, _ := strings.Cut(email, &#34;@&#34;)
+	fmt.Println(&#34;user:&#34;, user, &#34;domain:&#34;, domain)
+
+	fmt.Println(strings.Fields(&#34;  many   spaces here &#34;))
+	fmt.Println(strings.Contains(&#34;order_shipped&#34;, &#34;ship&#34;), strings.HasSuffix(&#34;report.csv&#34;, &#34;.csv&#34;))
+	fmt.Println(strings.ReplaceAll(&#34;a-b-c&#34;, &#34;-&#34;, &#34;_&#34;), strings.Repeat(&#34;=&#34;, 10))
+
+	n, err := strconv.ParseInt(&#34;ff&#34;, 16, 64)
+	fmt.Println(n, err, strconv.Quote(&#34;say \&#34;hi\&#34;\n&#34;), strconv.FormatBool(true))
+	fmt.Printf(&#34;%q %v %x %08.3f %-6s| %6s|\n&#34;, &#34;go&#34;, []string{&#34;a&#34;}, &#34;hi&#34;, 3.14159, &#34;left&#34;, &#34;right&#34;)
+}
+</code></pre><pre class="output" data-run="11-strings/stdlib">token: abc.def.ghi | parts: [abc def ghi]
+asha@example.com true
+user: Asha domain: Example.COM
+[many spaces here]
+true true
+a_b_c ==========
+255 &lt;nil&gt; &#34;say \&#34;hi\&#34;\n&#34; true
+&#34;go&#34; [a] 6869 0003.142 left  |  right|</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong><code>len</code> counts bytes, and cutting is by bytes</strong><p>Use <code>utf8.RuneCountInString</code> to count characters, and loop with <code>range</code> to cut between characters.</p></div>
+  <div class="gotcha"><strong><code>+=</code> in a loop</strong><p>Each <code>+=</code> copies the whole string built so far. For 10,000 lines that's millions of copied bytes. Use <code>strings.Builder</code>.</p></div>
+  <div class="gotcha"><strong><code>[]byte(s)</code> and <code>string(b)</code> copy</strong><p>In busy code, converting back and forth allocates memory each time. Stick to one form: <code>bytes</code> functions on <code>[]byte</code>, <code>strings</code> functions on strings. (The compiler skips the copy in some cases, like the map lookup <code>m[string(b)]</code>.)</p></div>
+  <div class="gotcha"><strong>Using <code>strings.ToLower</code> to compare</strong><p>It makes two new strings. <code>strings.EqualFold(a, b)</code> compares ignoring case without making any, and handles upper/lower case in every language correctly.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>SKUs (product codes) are typed by people, so clean them up: trim spaces, make them upper case, and allow only A–Z, 0–9 and <code>-</code>. Checking each rune with <code>range</code> rejects letters like <code>é</code> that aren't plain ASCII.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/sku.go</code>:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/sku.go"><pre><code class="language-go">package main
+
+import (
+	&#34;errors&#34;
+	&#34;strings&#34;
+)
+
+// normalizeSKU cleans up a product code typed by a person:
+// &#34; tea-01 &#34; → &#34;TEA-01&#34;. Only A–Z, 0–9 and &#39;-&#39; are allowed, 3 to 32 long.
+func normalizeSKU(s string) (string, error) {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	if len(s) &lt; 3 || len(s) &gt; 32 {
+		return &#34;&#34;, errors.New(&#34;sku must be 3 to 32 characters&#34;)
+	}
+	for _, r := range s {
+		if !(r &gt;= &#39;A&#39; &amp;&amp; r &lt;= &#39;Z&#39; || r &gt;= &#39;0&#39; &amp;&amp; r &lt;= &#39;9&#39; || r == &#39;-&#39;) {
+			return &#34;&#34;, errors.New(&#34;sku may only use A-Z, 0-9 and -&#34;)
+		}
+	}
+	return s, nil
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/sku_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/sku_test.go"><pre><code class="language-go">package main
+
+import (
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+func TestNormalizeSKU(t *testing.T) {
+	got, err := normalizeSKU(&#34; tea-01 &#34;)
+	if err != nil || got != &#34;TEA-01&#34; {
+		t.Fatalf(`normalizeSKU(&#34; tea-01 &#34;) = %q, %v; want &#34;TEA-01&#34;, nil`, got, err)
+	}
+	for _, bad := range []string{&#34;té-1&#34;, &#34;ab&#34;, strings.Repeat(&#34;A&#34;, 33), &#34;A B&#34;, &#34;&#34;} {
+		if got, err := normalizeSKU(bad); err == nil {
+			t.Errorf(&#34;normalizeSKU(%q) = %q, want an error&#34;, bad, got)
+		}
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01/cmd/dukaan" data-test-run="TestNormalizeSKU">=== RUN   TestNormalizeSKU
+--- PASS: TestNormalizeSKU
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is the difference between a byte and a rune?</summary><div class="answer">
+    <p><b>Short answer:</b> a <code>byte</code> is one 8-bit piece of data; a <code>rune</code> is one Unicode character, which takes 1 to 4 bytes in UTF-8.</p>
+    <p><code>byte</code> is <code>uint8</code> and <code>rune</code> is <code>int32</code>. English letters (ASCII) take 1 byte, <code>é</code> takes 2, <code>世</code> takes 3, and most emoji take 4. Indexing a string gives bytes, and looping over it with <code>range</code> gives runes.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What does <code>len("héllo")</code> return?</summary><div class="answer">
+    <p><b>Short answer:</b> 6, because <code>len</code> counts bytes and <code>é</code> takes 2 bytes.</p>
+    <p>The character count is <code>utf8.RuneCountInString("héllo")</code>, which is 5. Always ask yourself whether you need bytes (storage limits, network sizes) or characters (limits the user sees).</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Are strings mutable in Go? How do you modify one?</summary><div class="answer">
+    <p><b>Short answer:</b> no, strings can't be changed; you build a new string instead.</p>
+    <p><code>s[0] = 'x'</code> doesn't compile. To "change" one: convert to <code>[]byte</code> or <code>[]rune</code>, change that, and convert back. Or use <code>strings.Replace</code>, <code>strings.Builder</code>, or cut pieces and join them. Because strings never change, they can be shared safely and cheaply between slices and goroutines.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you efficiently concatenate many strings?</summary><div class="answer">
+    <p><b>Short answer:</b> use <code>strings.Builder</code>, or <code>strings.Join</code> for a slice of strings; never <code>+=</code> in a loop.</p>
+    <p><code>WriteString</code> adds to a growing byte buffer, and <code>String()</code> returns the result without a final copy. Call <code>Grow(n)</code> first if you know the size. <code>strings.Join</code> is simplest for a slice, and works out the total length first. <code>+=</code> in a loop copies everything each step, so the work grows with the square of the length (O(n²)).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What do you get when you range over a string?</summary><div class="answer">
+    <p><b>Short answer:</b> pairs of (byte position, rune), one per character.</p>
+    <p>The loop decodes UTF-8 for you, so the position jumps by the size of each character (0, 1, 3, …). If it hits broken UTF-8, it gives <code>utf8.RuneError</code> (U+FFFD) and moves on one byte. To loop over bytes instead, use a counting loop <code>for i := 0; i &lt; len(s); i++</code> with <code>s[i]</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How would you safely truncate a user's display name to N characters?</summary><div class="answer">
+    <p><b>Short answer:</b> loop over the string with <code>range</code>, find the byte position where character N+1 starts, and cut there.</p>
+    <p>Count the runes. If there are more than N, loop with <code>range</code>, counting runes, and cut at the byte position where the next rune would start: <code>s[:i]</code>. That never splits a multi-byte character. Some things users see as one character are really several runes, such as emoji combos or letters with separate accent marks (these are called <em>grapheme clusters</em>). For those you'd need a library such as <code>rivo/uniseg</code>. Check input with <code>utf8.ValidString</code> before storing it.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What's the difference between <code>strings.Builder</code> and <code>bytes.Buffer</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> Builder is for building a string and is write-only; Buffer can be both written and read, like an in-memory file.</p>
+    <p>Both collect bytes efficiently. <code>strings.Builder</code>'s <code>String()</code> hands back its memory as a string without copying. That's why a Builder must not be copied once used (<code>go vet</code> checks this). <code>bytes.Buffer</code> supports reading as well as writing, works as an <code>io.Reader</code> and <code>io.Writer</code>, and its <code>String()</code> makes a copy. Use Builder to build text, and Buffer as an in-memory stream of data.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Raw string literals vs interpreted string literals?</summary><div class="answer">
+    <p><b>Short answer:</b> double-quoted strings understand escapes like <code>\n</code>; backtick strings keep every character as typed and can span lines.</p>
+    <p>Double-quoted (<em>interpreted</em>) strings turn <code>\n</code>, <code>\t</code> and <code>\u00e9</code> into a newline, a tab and é. Backtick (<em>raw</em>) strings don't process escapes and can cover several lines, but can't contain a backtick. Raw strings suit regular expressions (<code>`\d+`</code>), SQL queries, JSON test data and struct tags.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Does converting between <code>string</code> and <code>[]byte</code> always allocate?</summary><div class="answer">
+    <p><b>Short answer:</b> in principle yes, it's a copy; but the compiler skips the copy in several safe cases.</p>
+    <p>It must copy because strings can't change and byte slices can. The compiler avoids it for: map lookups <code>m[string(b)]</code>, comparisons <code>string(b) == "x"</code>, pieces of a <code>+</code> join, <code>for range []byte(s)</code>, and small results that stay on the stack. For a true no-copy conversion in very busy code, there are <code>unsafe.String(&amp;b[0], len(b))</code> and <code>unsafe.StringData</code> (Go 1.20+). They're only safe if the bytes are never changed afterwards. Most code should just accept the copy.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How can a substring cause a memory leak, and how do you fix it?</summary><div class="answer">
+    <p><b>Short answer:</b> a substring shares the original's bytes, so keeping a tiny piece keeps the whole big string alive; copy it out with <code>strings.Clone</code>.</p>
+    <p>For example, keeping a request ID cut out of a 5 MB response body keeps all 5 MB in memory. <code>strings.Clone(sub)</code> (Go 1.18+) copies just the bytes you need. The same thing happens with pieces of a <code>[]byte</code> (use <code>bytes.Clone</code>, Go 1.20+). In memory profiles it shows up as unexpectedly high heap use (Topic 32).</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>A string is UTF-8 bytes that can't change. <code>len</code>, indexing and cutting all work in bytes.</li>
+    <li>A rune is one character (<code>int32</code>). <code>range</code> over a string gives runes.</li>
+    <li>Count characters with <code>utf8.RuneCountInString</code>. Cut only between characters.</li>
+    <li>Build with <code>strings.Builder</code> or <code>strings.Join</code>, never <code>+=</code> in a loop.</li>
+    <li><code>[]byte(s)</code>, <code>[]rune(s)</code> and <code>string(b)</code> make copies.</li>
+    <li>Small substrings keep big strings alive. Use <code>strings.Clone</code> when keeping a piece for a long time.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex12">Reverse a string</a>, <a href="../practice.html#ex13">Palindrome</a></p>
+</section>
+</main>
+</body>
+</html>

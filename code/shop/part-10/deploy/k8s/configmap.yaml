@@ -1,0 +1,18 @@
+# Settings that aren't secret. The pods read them as environment
+# variables (Topic 39). Change one, then restart the pods:
+#   kubectl rollout restart deployment/dukaan
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dukaan
+data:
+  DUKAAN_ADDR: ":8080"
+  DUKAAN_METRICS_ADDR: ":9090"
+  DUKAAN_LOG_LEVEL: info
+  DUKAAN_SHUTDOWN_TIMEOUT: 20s
+  # Keep serving for 5s after /readyz fails, while Kubernetes takes the
+  # pod out of the Service. 5s + 20s fits in the 30s grace period.
+  DUKAAN_DRAIN_DELAY: 5s
+  # About 90% of the 256Mi memory limit, so the GC works harder before
+  # the kernel kills the pod (Topic 49).
+  DUKAAN_MEMORY_LIMIT: 230MiB

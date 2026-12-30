@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>select, Timeouts &amp; Tickers · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/select-cases.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="23-select">
+<main class="topic">
+<header>
+  <p class="kicker">Part 4, topic 23</p>
+  <h1>select, Timeouts &amp; Tickers</h1>
+  <p class="lede"><code>select</code> lets one goroutine wait on several channels at once. It's how Go code adds timeouts, reacts to cancellation, runs jobs on a schedule, and avoids getting stuck.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <pre><code class="language-go">select {
+case res := &lt;-results:      // a value arrived
+	handle(res)
+case &lt;-ctx.Done():          // cancelled or deadline passed
+	return ctx.Err()
+case &lt;-time.After(2 * time.Second):
+	return ErrTimeout
+default:                    // optional: run if nothing else is ready
+}</code></pre>
+  <ul>
+    <li>Go looks at every channel in the cases, then <code>select</code> <strong>waits</strong> until at least one case can go ahead.</li>
+    <li>If <strong>several</strong> are ready, it picks one <strong>at random</strong>. The order you wrote them in gives no priority.</li>
+  <aside class="hook"><p><code>select</code> is a receptionist watching several doors. Whichever door someone arrives at first gets served; if two arrive together, the receptionist picks one at random, not by door number.</p><p><b>Remember:</b> <code>select</code> waits for the first ready case; ties are random.</p></aside>
+    <li>With a <code>default</code> case, it never waits.</li>
+  <aside class="hook"><p>Adding <code>default</code> is the receptionist's "no one here? then I'll do something else". It turns waiting into a quick check.</p><p><b>Remember:</b> <code>default</code> makes <code>select</code> never wait.</p></aside>
+    <li>A case on a <strong>nil</strong> channel is never ready. That's how you switch a case off while the program runs.</li>
+    <li><code>select {}</code> with no cases waits forever (sometimes used at the end of <code>main</code>).</li>
+  </ul>
+
+  <h3>Timers and tickers</h3>
+  <table>
+    <tr><th>API</th><th>Use</th></tr>
+    <tr><td><code>time.After(d)</code></td><td>A channel that fires once, for a timeout inside a <code>select</code>.</td></tr>
+    <tr><td><code>time.NewTimer(d)</code></td><td>Fires once, and you can <code>Stop</code> or <code>Reset</code> it (for debouncing or idle timeouts).</td></tr>
+    <tr><td><code>time.NewTicker(d)</code></td><td>Fires again and again, every <code>d</code>. Call <code>Stop()</code> when done.</td></tr>
+    <tr><td><code>time.AfterFunc(d, f)</code></td><td>Runs <code>f</code> in its own goroutine after <code>d</code>.</td></tr>
+  </table>
+  <p>Since <strong>Go 1.23</strong>, timers and tickers that nothing refers to any more are cleaned up by the garbage collector even if you never stopped them. Timer channels are also unbuffered now, so <code>Stop</code>/<code>Reset</code> no longer leave an old value waiting in the channel. Old advice like "never use <code>time.After</code> in a loop, it leaks" was about earlier versions.</p>
+
+  <aside class="js-note"><b>In JS →</b> A <code>select</code> with a timeout is like <code>Promise.race([apiCall(), sleep(2000).then(() =&gt; { throw timeout })])</code>. The big difference: in JS the losing promise keeps running and can't be cancelled. In Go, you pair <code>select</code> with a context, so the losing work really stops.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: which case runs?</h2>
+  <div class="anim" data-anim="select-cases" aria-label="Animation of select choosing among ready cases, random choice, timeout, default and nil channel cases"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>A payment call that can't freeze checkout</h3>
+    <p>A payment provider sometimes took over 30 seconds to answer. Checkout requests piled up, holding goroutines and database connections open, and the whole service slowed down. The fix wraps the call in a <code>select</code> against a 2-second limit. (In production this uses <code>context.WithTimeout</code>, so the HTTP client also cancels the request.) On timeout, the order is marked "payment pending", and a background job checks with the provider later.</p>
+    <p>The same service has a metrics sender: a <code>for</code>-<code>select</code> loop with a <code>time.Ticker</code> that sends counters every 10 seconds. When it gets the shutdown signal, it sends one last time and exits.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Timeouts</h3>
+  <p>The result channel has a buffer of 1. That way the provider goroutine can still drop off its late answer and finish after we've stopped waiting, instead of waiting forever.</p>
+  <figure class="code" data-src="23-select/timeout/main.go"><pre><code class="language-go">// select waits on several channel operations and runs whichever is ready
+// first. A timer channel turns that into a timeout.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+var ErrTimeout = errors.New(&#34;payment API timed out&#34;)
+
+// callPaymentAPI simulates a provider that takes `latency` to answer.
+func callPaymentAPI(latency time.Duration) &lt;-chan string {
+	ch := make(chan string, 1) // buffered: the goroutine can finish even if nobody waits
+	go func() {
+		time.Sleep(latency)
+		ch &lt;- &#34;charge ok&#34;
+	}()
+	return ch
+}
+
+func charge(latency, timeout time.Duration) (string, error) {
+	select {
+	case res := &lt;-callPaymentAPI(latency):
+		return res, nil
+	case &lt;-time.After(timeout): // fires once after the timeout
+		return &#34;&#34;, ErrTimeout
+	}
+}
+
+func main() {
+	res, err := charge(10*time.Millisecond, 200*time.Millisecond) // fast provider
+	fmt.Printf(&#34;fast: result=%q err=%v\n&#34;, res, err)
+
+	res, err = charge(300*time.Millisecond, 50*time.Millisecond) // slow provider
+	fmt.Printf(&#34;slow: result=%q err=%v\n&#34;, res, err)
+}
+</code></pre><pre class="output" data-run="23-select/timeout">fast: result=&#34;charge ok&#34; err=&lt;nil&gt;
+slow: result=&#34;&#34; err=payment API timed out</pre></figure>
+
+  <h3>Regular work with a <code>Ticker</code>, plus a quit signal</h3>
+  <figure class="code" data-src="23-select/ticker/main.go"><pre><code class="language-go">// A for-select loop with a Ticker: do periodic work until told to stop.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+func flusher(ticks int, every time.Duration, quit &lt;-chan struct{}, done chan&lt;- string) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop() // release the ticker when the loop ends
+
+	buffered := 0
+	for n := 1; ; {
+		select {
+		case &lt;-ticker.C:
+			buffered += 10 // pretend 10 metrics arrived since the last tick
+			fmt.Printf(&#34;tick %d: flushed %d metrics\n&#34;, n, buffered)
+			buffered = 0
+			if n == ticks {
+				done &lt;- &#34;finished after planned ticks&#34;
+				return
+			}
+			n++
+		case &lt;-quit:
+			done &lt;- &#34;stopped by quit signal&#34;
+			return
+		}
+	}
+}
+
+func main() {
+	done := make(chan string)
+
+	go flusher(3, 20*time.Millisecond, nil, done) // a nil quit channel: that case can never fire
+	fmt.Println(&lt;-done)
+
+	quit := make(chan struct{})
+	go flusher(1000, time.Hour, quit, done) // hourly ticks: quit is the only thing that can happen
+	close(quit)                             // stop it right away
+	fmt.Println(&lt;-done)
+}
+</code></pre><pre class="output" data-run="23-select/ticker">tick 1: flushed 10 metrics
+tick 2: flushed 10 metrics
+tick 3: flushed 10 metrics
+finished after planned ticks
+stopped by quit signal</pre></figure>
+
+  <h3>Sending and receiving without waiting, using <code>default</code></h3>
+  <figure class="code" data-src="23-select/nonblocking/main.go"><pre><code class="language-go">// select with default never blocks: &#34;try&#34; to send or receive.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	notifications := make(chan string, 2)
+
+	trySend := func(msg string) {
+		select {
+		case notifications &lt;- msg:
+			fmt.Println(&#34;queued:&#34;, msg)
+		default:
+			fmt.Println(&#34;dropped (queue full):&#34;, msg) // e.g. best-effort metrics
+		}
+	}
+	for _, m := range []string{&#34;order shipped&#34;, &#34;payment received&#34;, &#34;review request&#34;} {
+		trySend(m)
+	}
+
+	for {
+		select {
+		case m := &lt;-notifications:
+			fmt.Println(&#34;delivering:&#34;, m)
+		default:
+			fmt.Println(&#34;nothing left to deliver&#34;)
+			return
+		}
+	}
+}
+</code></pre><pre class="output" data-run="23-select/nonblocking">queued: order shipped
+queued: payment received
+dropped (queue full): review request
+delivering: order shipped
+delivering: payment received
+nothing left to deliver</pre></figure>
+
+  <h3>Random choice among ready cases</h3>
+  <figure class="code" data-src="23-select/random/main.go"><pre><code class="language-go">// When several cases are ready, select picks one at random (uniformly),
+// so no channel can starve the others.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	high := make(chan int, 1)
+	low := make(chan int, 1)
+	counts := map[string]int{}
+
+	for range 1000 {
+		high &lt;- 1 // both channels are ready on every iteration
+		low &lt;- 1
+		select {
+		case &lt;-high:
+			counts[&#34;high&#34;]++
+			&lt;-low // drain the other so both are empty again
+		case &lt;-low:
+			counts[&#34;low&#34;]++
+			&lt;-high
+		}
+	}
+	fmt.Println(&#34;both cases chosen:&#34;, counts[&#34;high&#34;] &gt; 0 &amp;&amp; counts[&#34;low&#34;] &gt; 0)
+	fmt.Println(&#34;roughly even (each 400-600):&#34;, counts[&#34;high&#34;] &gt; 400 &amp;&amp; counts[&#34;low&#34;] &gt; 400)
+}
+</code></pre><pre class="output" data-run="23-select/random">both cases chosen: true
+roughly even (each 400-600): true</pre></figure>
+
+  <h3>Merging streams, and switching cases off with nil</h3>
+  <figure class="code" data-src="23-select/merge/main.go"><pre><code class="language-go">// Merge two streams until both are closed, using nil to switch off a case.
+package main
+
+import &#34;fmt&#34;
+
+func stream(prefix string, n int) &lt;-chan string {
+	ch := make(chan string)
+	go func() {
+		defer close(ch)
+		for i := 1; i &lt;= n; i++ {
+			ch &lt;- fmt.Sprintf(&#34;%s-%d&#34;, prefix, i)
+		}
+	}()
+	return ch
+}
+
+func main() {
+	orders, refunds := stream(&#34;order&#34;, 3), stream(&#34;refund&#34;, 2)
+	got := map[string]int{}
+
+	for orders != nil || refunds != nil {
+		select {
+		case _, ok := &lt;-orders:
+			if !ok {
+				orders = nil // receiving from nil blocks forever: this case is now disabled
+				continue
+			}
+			got[&#34;orders&#34;]++
+		case _, ok := &lt;-refunds:
+			if !ok {
+				refunds = nil
+				continue
+			}
+			got[&#34;refunds&#34;]++
+		}
+	}
+	fmt.Println(&#34;orders:&#34;, got[&#34;orders&#34;], &#34;refunds:&#34;, got[&#34;refunds&#34;]) // arrival order varies; counts don&#39;t
+}
+</code></pre><pre class="output" data-run="23-select/merge">orders: 3 refunds: 2</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>A busy loop with <code>default</code></strong><p><code>for { select { case v := &lt;-ch: …; default: } }</code> never waits, so it spins at 100% CPU. Remove the <code>default</code> so the loop waits, or add a ticker.</p></div>
+  <div class="gotcha"><strong>Expecting case order to set priority</strong><p>If both <code>ctx.Done()</code> and a work channel are ready, either one may run. When cancelling must win, also check <code>ctx.Err()</code> at the top of each loop round.</p></div>
+  <div class="gotcha"><strong>Leaking the slow worker</strong><p>A timeout stops the <em>waiting</em>, not the work. If the worker then sends on an unbuffered channel that nobody reads any more, it's stuck forever. Use a buffer of 1, or pass a context the worker listens to.</p></div>
+  <div class="gotcha"><strong>Forgetting <code>ticker.Stop()</code></strong><p>Since Go 1.23 a ticker nothing refers to is cleaned up, but a ticker that's still referenced keeps firing. Always <code>defer ticker.Stop()</code> in loops that can end.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Two places in the shop must not wait forever. If the receipt queue is full, the caller should hear "busy" straight away instead of hanging. And a slow send must stop when its context is cancelled. Both are a <code>select</code>.</p>
+  <ol class="build-files">
+    <li>In <code>receipt/pool.go</code>, add <code>"errors"</code> to the imports and this at the end:
+      <figure class="code" data-in="shop/part-04/receipt/pool.go"><pre><code class="language-go">&quot;errors&quot;
+// ...
+// ErrBusy means the queue is full right now.
+var ErrBusy = errors.New(&quot;receipt: queue is full&quot;)
+
+// TrySubmit queues a receipt only if there&#x27;s room, and never waits.
+// The default case runs when the send can&#x27;t happen straight away.
+func (p *Pool) TrySubmit(j Job) error {
+	select {
+	case p.jobs &lt;- j:
+		return nil
+	default:
+		return ErrBusy
+	}
+}
+</code></pre></figure></li>
+    <li>In <code>receipt/fakemail/fakemail.go</code>, add <code>"time"</code> to the imports, a <code>Delay</code> field, and a wait at the top of <code>Send</code> that stops as soon as <code>ctx</code> is cancelled:
+      <figure class="code" data-in="shop/part-04/receipt/fakemail/fakemail.go"><pre><code class="language-go">&quot;time&quot;
+// ...
+type Mailer struct {
+	Fail func(to string) error // nil means every send works
+
+	// Delay makes each send take this long. A cancelled ctx stops the wait.
+	Delay time.Duration
+
+	mu   sync.Mutex
+// ...
+func (m *Mailer) Send(ctx context.Context, to, subject, body string) error {
+	if m.Delay &gt; 0 {
+		select {
+		case &lt;-time.After(m.Delay):
+		case &lt;-ctx.Done():
+			return ctx.Err()
+		}
+	}
+</code></pre></figure></li>
+    <li>Add <code>receipt/busy_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-04/receipt/busy_test.go"><pre><code class="language-go">package receipt_test
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/receipt&#34;
+	&#34;github.com/you/dukaan/receipt/fakemail&#34;
+)
+
+func TestTrySubmitBusy(t *testing.T) {
+	m := &amp;fakemail.Mailer{Delay: 200 * time.Millisecond} // the one worker is busy with its first email
+	p := receipt.NewPool(m, 1, 2)
+	defer p.Close()
+	js := jobs(4)
+	var busy int
+	for _, j := range js {
+		if err := p.TrySubmit(j); errors.Is(err, receipt.ErrBusy) {
+			busy++
+		}
+	}
+	// One job is with the worker, two wait in the queue, the fourth is refused.
+	// (The worker may not have taken the first job yet, so allow 1 or 2.)
+	if busy &lt; 1 || busy &gt; 2 {
+		t.Errorf(&#34;busy = %d, want 1 or 2&#34;, busy)
+	}
+}
+
+func TestSendStopsWhenCancelled(t *testing.T) {
+	m := &amp;fakemail.Mailer{Delay: time.Minute}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	err := m.Send(ctx, &#34;a@example.com&#34;, &#34;s&#34;, &#34;b&#34;)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf(&#34;err = %v, want context.Canceled&#34;, err)
+	}
+	if time.Since(start) &gt; time.Second {
+		t.Error(&#34;Send waited out its delay instead of stopping&#34;)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-04/receipt" data-test-run="TestTrySubmitBusy|TestSendStopsWhenCancelled">=== RUN   TestTrySubmitBusy
+--- PASS: TestTrySubmitBusy
+=== RUN   TestSendStopsWhenCancelled
+--- PASS: TestSendStopsWhenCancelled
+PASS
+ok  	github.com/you/dukaan/receipt</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-04</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What does <code>select</code> do?</summary><div class="answer">
+    <p><b>Short answer:</b> it waits on several channel operations at once and runs whichever one is ready first.</p>
+    <p>It waits on multiple channel operations (sends or receives) and executes the case for whichever becomes ready first. If none is ready it blocks, unless there's a <code>default</code> case. It's how a goroutine reacts to several event sources at once: results, cancellation, timeouts.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you implement a timeout in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>select</code> on the result channel and <code>time.After(d)</code>, or better, a context with a deadline that also stops the work.</p>
+    <p>Put the operation's result channel and a timer channel in a <code>select</code>: <code>case r := &lt;-resultCh: … case &lt;-time.After(2*time.Second): return ErrTimeout</code>. In real backends, prefer <code>ctx, cancel := context.WithTimeout(parent, 2*time.Second)</code> and pass <code>ctx</code> to the operation, so the work itself is cancelled (HTTP clients and DB drivers honor contexts), not just the waiting.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What does the <code>default</code> case do in a select?</summary><div class="answer">
+    <p><b>Short answer:</b> it runs straight away if no other case is ready, so the <code>select</code> never waits.</p>
+    <p>It runs immediately if no other case is ready, making the select non-blocking. Typical uses: try to send to a full queue and drop or fall back instead of blocking, poll a channel without waiting, or check for a quit signal between units of work. Inside a loop without other blocking, it causes busy-waiting.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between a Timer and a Ticker?</summary><div class="answer">
+    <p><b>Short answer:</b> a Timer fires once; a Ticker fires again and again at a fixed interval.</p>
+    <p>A <code>Timer</code> fires once after a duration. You can <code>Stop</code> or <code>Reset</code> it, and <code>time.After</code> is shorthand for a timer's channel. A <code>Ticker</code> fires repeatedly at a fixed interval until stopped, and if the receiver is slow, ticks are dropped rather than queued. Use tickers for periodic jobs (flushes, health checks, cleanup) and always stop them when the loop ends.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>If multiple cases are ready, which one runs?</summary><div class="answer">
+    <p><b>Short answer:</b> one of them, picked at random.</p>
+    <p>One is chosen pseudo-randomly with uniform probability. The spec mandates this to prevent starvation, so a constantly ready channel can't monopolize the select. Consequently you can't express priority by ordering cases. For priority, use nested selects (check the high-priority channel first with a <code>default</code>, then do a blocking select) or explicit checks like <code>if ctx.Err() != nil</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you disable a case in a select dynamically?</summary><div class="answer">
+    <p><b>Short answer:</b> set that channel variable to nil; a case on a nil channel is never ready.</p>
+    <p>Set the channel variable to nil. Operations on a nil channel block forever, so that case can never be selected. A common use: merging two channels until both are closed. When one reports <code>ok == false</code>, set it to nil and loop until both are nil. It's also used to pause sending: only set the outgoing channel variable when there's something to send.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Is it a problem to call <code>time.After</code> in a loop?</summary><div class="answer">
+    <p><b>Short answer:</b> not since Go 1.23, when unused timers became garbage-collected; before that, each call kept a timer alive until it fired.</p>
+    <p>Before Go 1.23, yes: each call created a timer that couldn't be garbage collected until it fired, so a hot loop with a long timeout piled up timers and memory. The advice was to use <code>time.NewTimer</code> and <code>Stop</code> or <code>Reset</code> it. Since Go 1.23, unreferenced timers are collected even if not stopped, so <code>time.After</code> in a loop is fine for memory. Creating a timer per iteration still costs a little, and a reusable timer can be clearer for idle timeouts.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you write a long-running worker loop that can be stopped?</summary><div class="answer">
+    <p><b>Short answer:</b> a <code>for</code> loop around a <code>select</code> with a case on <code>ctx.Done()</code> (or a quit channel) that returns.</p>
+    <p>A <code>for</code>-<code>select</code> with a case for work (a jobs channel or a ticker) and a case for stopping: <code>case &lt;-ctx.Done(): return</code> (or a closed quit channel). Put cleanup in <code>defer</code> (stop the ticker, flush buffers), and have the owner wait for the worker to exit with a WaitGroup, so shutdown is complete before the process exits.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Does timing out with select stop the slow operation?</summary><div class="answer">
+    <p><b>Short answer:</b> no; it only stops waiting. Pass a context so the operation itself can stop.</p>
+    <p>No. <code>select</code> only stops <em>waiting</em>. The goroutine doing the work keeps running, and if it later sends its result on an unbuffered channel nobody reads, it leaks forever. To actually stop the work, pass a context the operation checks (HTTP client, DB driver, your own loops). Give result channels a buffer of 1 so a late result can still be delivered and the goroutine can exit.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How does the runtime implement select?</summary><div class="answer">
+    <p><b>Short answer:</b> it locks every channel involved, checks for a ready case in random order, and if none is ready, puts the goroutine on every channel's waiting list.</p>
+    <p>The compiler turns a select into a call to <code>runtime.selectgo</code> with an array of cases. The runtime shuffles the poll order (for random fairness), locks all involved channels in a consistent address order (to avoid deadlock), and checks each case for readiness. If one is ready, it performs it and unlocks. Otherwise it enqueues a <code>sudog</code> for the goroutine on every channel's wait queue and parks. When any channel wakes it, it dequeues from all the others. A select with one case plus default compiles to a simple non-blocking channel operation, and a single-case select is just a channel operation.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you implement a debounce or an idle timeout with timers?</summary><div class="answer">
+    <p><b>Short answer:</b> reset a timer every time an event arrives, and act only when the timer finally fires.</p>
+    <p>Keep one <code>time.Timer</code>. On each event, call <code>timer.Reset(d)</code>, and select on both the events channel and <code>timer.C</code>. When the timer fires with no new events, do the action (flush a batch, close an idle connection). Since Go 1.23 the timer channel is unbuffered, so <code>Reset</code> can't leave a stale tick to drain. Older code had to <code>if !t.Stop() { &lt;-t.C }</code> first. This beats spawning a new timer per event in high-rate streams.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you build a rate-limited batch writer with select?</summary><div class="answer">
+    <p><b>Short answer:</b> collect items into a batch and flush it either when it's full or when a ticker fires, whichever comes first.</p>
+    <p>Accumulate items from an input channel into a buffer, and flush when either the batch reaches N items <em>or</em> a ticker fires (whichever comes first): <code>case it := &lt;-in: buf = append(buf, it); if len(buf) == N { flush() }</code>, plus <code>case &lt;-ticker.C: if len(buf) &gt; 0 { flush() }</code>, plus <code>case &lt;-ctx.Done(): flush(); return</code>. This bounds latency (ticker) and request size (N). It's used for analytics events, log shipping and bulk DB inserts. Handle flush errors with a retry or a dead-letter path, and apply backpressure by bounding the input channel.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>select</code> waits on several channels, runs the first ready case, and picks at random if several are ready.</li>
+    <li><code>default</code> means it never waits. A nil channel switches a case off.</li>
+    <li>Timeouts: <code>time.After</code> in a select, or better, a context deadline that also stops the work.</li>
+    <li>Tickers for repeated work, always with <code>defer ticker.Stop()</code> and a quit case.</li>
+    <li>Since Go 1.23, unused timers are garbage collected and timer channels are unbuffered.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex38">Timeout</a></p>
+</section>
+</main>
+</body>
+</html>

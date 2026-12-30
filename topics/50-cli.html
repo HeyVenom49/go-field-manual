@@ -1,0 +1,1324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Building CLIs · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/cli-parse.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="50-cli">
+<main class="topic">
+<header>
+  <p class="kicker">Part 9, topic 50</p>
+  <h1>Building CLIs</h1>
+  <p class="lede">Go is one of the best languages for command-line tools (CLIs): one self-contained program, instant startup, easy builds for other systems, and a standard library that covers flags, files, HTTP and JSON. Docker, kubectl, Terraform, gh and Hugo are all Go CLIs. This topic builds <code>linkctl</code>, a real client for the capstone shortener, and shows what makes a CLI pleasant to use and easy to test.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>The shape of a testable CLI</h3>
+  <p>Keep <code>main</code> tiny. Put the program in a function that's handed everything it uses, and returns an exit code:</p>
+  <aside class="hook"><p>A testable CLI is a vending machine with the front panel off. <code>main</code> only plugs it into the wall (real stdin, stdout, environment). Tests plug in their own: a buffer for the screen, a memory store for the stock.</p><p><b>Remember:</b> <code>main</code> wires real things into <code>run(ctx, args, deps) int</code>; tests call <code>run</code>.</p></aside>
+  <pre><code class="language-go">func Run(ctx context.Context, args []string, getenv func(string) string,
+	stdin io.Reader, stdout, stderr io.Writer) int</code></pre>
+  <p><code>main</code> passes in <code>os.Args[1:]</code>, <code>os.Getenv</code>, <code>os.Stdin</code> and friends, then calls <code>os.Exit</code>. Tests pass in slices and buffers, and check the output and exit code. No extra processes, no global state.</p>
+
+  <h3>Conventions users and scripts rely on</h3>
+  <table>
+    <tr><th>Convention</th><th>Why</th></tr>
+    <tr><td>Results go to <strong>stdout</strong>, messages and errors to <strong>stderr</strong></td><td><code>linkctl shorten - &lt; urls.txt &gt; short.txt</code> still shows errors on screen, and keeps the file clean</td></tr>
+    <tr><td><strong>Exit codes:</strong> 0 success, 1 failure, 2 used wrongly</td><td>Scripts and CI check <code>$?</code>, and <code>set -e</code> stops on failure</td></tr>
+    <tr><td><code>-</code> means stdin, and read stdin when input is piped in</td><td>Works together with <code>grep</code>, <code>xargs</code> and <code>jq</code></td></tr>
+    <tr><td><code>-json</code> output for programs, readable text for people</td><td>Text output may change, but JSON is a promise scripts can rely on</td></tr>
+    <tr><td>Which setting wins: <strong>flag &gt; environment &gt; config file &gt; default</strong></td><td>Overrides behave predictably. Secrets come from env or files, never flags (flags show up in <code>ps</code> and shell history)</td></tr>
+    <tr><td><code>-h</code>/<code>--help</code>, <code>version</code>, and a clear error with a hint</td><td>Users can find their own way</td></tr>
+    <tr><td>Ctrl+C cancels cleanly: <code>signal.NotifyContext</code></td><td>Requests stop, temp files are removed, and the exit code isn't 0</td></tr>
+    <tr><td>Colors and spinners only when stdout is a terminal</td><td>Color codes in a log file or pipe are just junk. Respect <code>NO_COLOR</code>.</td></tr>
+  </table>
+  <aside class="hook"><p>stdout is the conveyor belt to the next machine; stderr is the shouting at the operator. Put an error on the belt and the next program in the pipe eats it as data.</p><p><b>Remember:</b> Results to stdout, errors to stderr; exit 0 done, 1 failed, 2 typed it wrong.</p></aside>
+
+  <h3>flag, pflag or Cobra?</h3>
+  <ul>
+    <li><strong><code>flag</code></strong> (standard library): typed flags, your own types through <code>flag.Value</code>, and <code>FlagSet</code>s for subcommands. Single-dash style (<code>-name</code>, though <code>--name</code> works too), and it stops reading flags at the first argument that isn't one. Enough for most internal tools.</li>
+    <li><strong><code>spf13/pflag</code></strong>: the GNU style, with <code>--long</code> and <code>-s</code> short forms, and flags allowed after arguments.</li>
+    <li><strong><code>spf13/cobra</code></strong>: built on pflag. Nested subcommands, flags inherited by subcommands, argument checks, and generated help, docs and shell completion. Use it when the command tree grows. Often paired with <code>viper</code> for config files.</li>
+    <li><strong>Interactive terminal apps</strong> use libraries like Bubble Tea. That's a different kind of program from a CLI you script.</li>
+  </ul>
+
+  <h3>Shipping it</h3>
+  <p>Go users can run <code>go install example.com/linkctl/cmd/linkctl@latest</code>. For everyone else, release a program per operating system and processor by cross-compiling (<code>GOOS=windows GOARCH=amd64 go build</code>), usually automated with GoReleaser in CI (Topic 48), along with checksums, Homebrew formulas and container images. Stamp the version with <code>-ldflags "-X …Version=v1.4.0"</code>.</p>
+
+  <aside class="js-note"><b>In JS →</b> Node CLIs use <code>process.argv</code> with commander or yargs, and need Node installed (or a bundler such as pkg) to run. Go CLIs compile to one program with no runtime to install, start in milliseconds, and can be built for any system from any machine. <code>process.exitCode</code> ↔ <code>os.Exit</code>, <code>process.stdout</code> ↔ <code>os.Stdout</code>. In Go, pass them in as <code>io.Writer</code>s, so tests can capture them.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: from command line to exit code</h2>
+  <div class="anim" data-anim="cli-parse" aria-label="Animation of linkctl parsing global flags, a subcommand, its flags and positional arguments, then writing output and an exit code"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Replacing a pile of curl scripts with one internal CLI</h3>
+    <p>A platform team's runbooks were full of copy-pasted <code>curl</code> commands, with JSON edited by hand and tokens pasted into the terminal. Mistakes were common, and nobody could script against the output.</p>
+    <ul>
+      <li>They built a Go CLI on the same <code>Run(ctx, args, env, stdin, stdout, stderr)</code> pattern: a subcommand per resource, the token from an environment variable or the OS keychain, and <code>--json</code> on everything.</li>
+      <li>The exit codes were documented, which made it safe to use in CI jobs and cron.</li>
+      <li>Tests run each command against an <code>httptest</code> server backed by the real API handler. A breaking API change now fails the CLI's tests before release.</li>
+      <li>GoReleaser publishes programs for macOS, Linux and Windows on every tag, and <code>linkctl version</code> shows the exact build.</li>
+      <li>Runbooks shrank to one-liners such as <code>linkctl stats --json X | jq .hits</code>, and on-call mistakes dropped.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>The flag package in action</h3>
+  <figure class="code" data-src="50-cli/flags/main.go"><pre><code class="language-go">// The standard flag package: flag sets, typed flags, a custom flag.Value,
+// and what parsing does with good and bad input. Each &#34;linkctl-like&#34;
+// command line below is parsed by a fresh FlagSet.
+package main
+
+import (
+	&#34;flag&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;strings&#34;
+	&#34;time&#34;
+)
+
+// tags is a custom flag type: it must implement String and Set.
+// Set is called once per occurrence, so -tag a -tag b collects both.
+type tags []string
+
+func (t *tags) String() string { return strings.Join(*t, &#34;,&#34;) }
+func (t *tags) Set(v string) error {
+	if v == &#34;&#34; {
+		return fmt.Errorf(&#34;tag must not be empty&#34;)
+	}
+	*t = append(*t, v)
+	return nil
+}
+
+func parse(line string) {
+	fs := flag.NewFlagSet(&#34;report&#34;, flag.ContinueOnError) // return errors, don&#39;t exit
+	var errOut strings.Builder
+	fs.SetOutput(&amp;errOut)
+	limit := fs.Int(&#34;limit&#34;, 100, &#34;maximum rows&#34;)
+	since := fs.Duration(&#34;since&#34;, 24*time.Hour, &#34;only links newer than this&#34;)
+	dry := fs.Bool(&#34;dry-run&#34;, false, &#34;print what would happen&#34;)
+	var tg tags
+	fs.Var(&amp;tg, &#34;tag&#34;, &#34;filter by tag (repeatable)&#34;)
+
+	fmt.Printf(&#34;$ %s\n&#34;, line)
+	err := fs.Parse(strings.Fields(line)[1:])
+	if err != nil {
+		fmt.Printf(&#34;  error: %v\n&#34;, err)
+		return
+	}
+	fmt.Printf(&#34;  limit=%d since=%v dry-run=%v tags=%v args=%q\n&#34;, *limit, *since, *dry, tg, fs.Args())
+}
+
+func main() {
+	parse(&#34;report&#34;)                                       // all defaults
+	parse(&#34;report -limit 5 -since 2h30m out.csv&#34;)         // typed values, then positional args
+	parse(&#34;report --limit=5 -dry-run -tag go -tag web x&#34;) // -x and --x are the same; bools need no value
+	parse(&#34;report out.csv -limit 5&#34;)                      // parsing stops at the first non-flag
+	parse(&#34;report -- -limit&#34;)                             // -- ends flags: &#34;-limit&#34; is an argument
+	parse(&#34;report -limit five&#34;)                           // bad value
+	parse(&#34;report -since 3days&#34;)                          // bad duration
+	parse(&#34;report -tag=&#34;)                                 // custom Set rejects it
+	parse(&#34;report -verbose&#34;)                              // unknown flag
+
+	// -h asks for help: Parse returns flag.ErrHelp after printing defaults.
+	fs := flag.NewFlagSet(&#34;report&#34;, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.Int(&#34;limit&#34;, 100, &#34;maximum rows&#34;)
+	fmt.Println(&#34;$ report -h\n  error is flag.ErrHelp:&#34;, fs.Parse([]string{&#34;-h&#34;}) == flag.ErrHelp)
+}
+</code></pre><pre class="output" data-run="50-cli/flags">$ report
+  limit=100 since=24h0m0s dry-run=false tags=[] args=[]
+$ report -limit 5 -since 2h30m out.csv
+  limit=5 since=2h30m0s dry-run=false tags=[] args=[&#34;out.csv&#34;]
+$ report --limit=5 -dry-run -tag go -tag web x
+  limit=5 since=24h0m0s dry-run=true tags=[go web] args=[&#34;x&#34;]
+$ report out.csv -limit 5
+  limit=100 since=24h0m0s dry-run=false tags=[] args=[&#34;out.csv&#34; &#34;-limit&#34; &#34;5&#34;]
+$ report -- -limit
+  limit=100 since=24h0m0s dry-run=false tags=[] args=[&#34;-limit&#34;]
+$ report -limit five
+  error: invalid value &#34;five&#34; for flag -limit: parse error
+$ report -since 3days
+  error: invalid value &#34;3days&#34; for flag -since: parse error
+$ report -tag=
+  error: invalid value &#34;&#34; for flag -tag: tag must not be empty
+$ report -verbose
+  error: flag provided but not defined: -verbose
+$ report -h
+  error is flag.ErrHelp: true</pre></figure>
+  <p>Look at <code>report out.csv -limit 5</code>: the standard <code>flag</code> package stops at the first argument that isn't a flag, so <code>-limit 5</code> became plain arguments. Put flags first, or use pflag or Cobra, which allow flags anywhere.</p>
+
+  <h3>linkctl: a real client for the capstone API</h3>
+  <p>The CLI lives in the capstone module (<code>45-capstone/cli</code> plus <code>cmd/linkctl</code>), so its tests can start the real API handler. Go's <code>internal</code> rule keeps that handler inside the module.</p>
+  <figure class="code" data-src="45-capstone/cli/cli.go"><pre><code class="language-go">// Package cli implements linkctl, a command-line client for the shortener.
+//
+// Everything the program touches comes in as a parameter: arguments,
+// environment, stdin, stdout, stderr and a context. main just passes the
+// real ones, and tests pass buffers, which is what makes a CLI testable.
+package cli
+
+import (
+	&#34;bufio&#34;
+	&#34;bytes&#34;
+	&#34;context&#34;
+	&#34;encoding/json&#34;
+	&#34;errors&#34;
+	&#34;flag&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;net/http&#34;
+	&#34;net/url&#34;
+	&#34;strings&#34;
+	&#34;time&#34;
+)
+
+// Version is stamped at build time with -ldflags &#34;-X goguide/45-capstone/cli.Version=v1.4.0&#34;.
+var Version = &#34;dev&#34;
+
+// Exit codes: scripts check these, so they are part of the interface.
+const (
+	exitOK    = 0
+	exitError = 1 // the command ran and failed
+	exitUsage = 2 // the command line was wrong
+)
+
+const usage = `Usage: linkctl [-server URL] &lt;command&gt; [flags] [args]
+
+Commands:
+  shorten [-alias NAME] [-json] URL   shorten a URL (&#34;-&#34; reads URLs from stdin)
+  stats   [-json] CODE                show a link&#39;s target and hit count
+  delete  CODE                        delete a link (needs LINKCTL_API_KEY)
+  version                             print the version
+
+Environment:
+  LINKCTL_SERVER    API address (default http://localhost:8080)
+  LINKCTL_API_KEY   key for delete
+`
+
+// usageError marks mistakes in the command line itself (exit code 2).
+type usageError struct{ msg string }
+
+func (e usageError) Error() string { return e.msg }
+
+type app struct {
+	server, apiKey string
+	stdin          io.Reader
+	stdout         io.Writer
+	http           *http.Client
+}
+
+// Run executes linkctl and returns the process exit code.
+func Run(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
+	global := flag.NewFlagSet(&#34;linkctl&#34;, flag.ContinueOnError)
+	global.SetOutput(io.Discard) // we print our own usage and errors
+	server := global.String(&#34;server&#34;, &#34;&#34;, &#34;API address&#34;)
+	if err := global.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stderr, usage)
+			return exitOK
+		}
+		return fail(stderr, usageError{err.Error()})
+	}
+
+	a := &amp;app{
+		server: firstNonEmpty(*server, getenv(&#34;LINKCTL_SERVER&#34;), &#34;http://localhost:8080&#34;),
+		apiKey: getenv(&#34;LINKCTL_API_KEY&#34;),
+		stdin:  stdin, stdout: stdout,
+		http: &amp;http.Client{Timeout: 10 * time.Second},
+	}
+	rest := global.Args()
+	if len(rest) == 0 {
+		return fail(stderr, usageError{&#34;missing command&#34;})
+	}
+	var err error
+	switch cmd, cmdArgs := rest[0], rest[1:]; cmd {
+	case &#34;shorten&#34;:
+		err = a.shorten(ctx, cmdArgs)
+	case &#34;stats&#34;:
+		err = a.stats(ctx, cmdArgs)
+	case &#34;delete&#34;:
+		err = a.delete(ctx, cmdArgs)
+	case &#34;version&#34;:
+		_, err = fmt.Fprintln(stdout, &#34;linkctl&#34;, Version)
+	default:
+		err = usageError{fmt.Sprintf(&#34;unknown command %q&#34;, cmd)}
+	}
+	if err != nil {
+		return fail(stderr, err)
+	}
+	return exitOK
+}
+
+func fail(stderr io.Writer, err error) int {
+	fmt.Fprintln(stderr, &#34;linkctl:&#34;, err)
+	if errors.As(err, new(usageError)) {
+		fmt.Fprintln(stderr, &#34;Run &#39;linkctl -h&#39; for usage.&#34;)
+		return exitUsage
+	}
+	return exitError
+}
+
+// parse parses a subcommand&#39;s flags and checks its positional arg count.
+func parse(fs *flag.FlagSet, args []string, want int, what string) ([]string, error) {
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil {
+		return nil, usageError{fs.Name() + &#34;: &#34; + err.Error()}
+	}
+	if fs.NArg() != want {
+		return nil, usageError{fmt.Sprintf(&#34;%s: want %s&#34;, fs.Name(), what)}
+	}
+	return fs.Args(), nil
+}
+
+type linkResp struct {
+	Code     string `json:&#34;code&#34;`
+	ShortURL string `json:&#34;short_url&#34;`
+	URL      string `json:&#34;url&#34;`
+	Hits     int64  `json:&#34;hits&#34;`
+}
+
+func (a *app) shorten(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet(&#34;shorten&#34;, flag.ContinueOnError)
+	alias := fs.String(&#34;alias&#34;, &#34;&#34;, &#34;custom short code&#34;)
+	asJSON := fs.Bool(&#34;json&#34;, false, &#34;print JSON&#34;)
+	pos, err := parse(fs, args, 1, &#34;one URL (or - for stdin)&#34;)
+	if err != nil {
+		return err
+	}
+	urls := pos
+	if pos[0] == &#34;-&#34; { // read one URL per line, so linkctl works in pipes
+		urls = nil
+		sc := bufio.NewScanner(a.stdin)
+		for sc.Scan() {
+			if line := strings.TrimSpace(sc.Text()); line != &#34;&#34; {
+				urls = append(urls, line)
+			}
+		}
+		if err := sc.Err(); err != nil {
+			return fmt.Errorf(&#34;reading stdin: %w&#34;, err)
+		}
+	}
+	for _, u := range urls {
+		body, _ := json.Marshal(map[string]string{&#34;url&#34;: u, &#34;alias&#34;: *alias})
+		raw, err := a.call(ctx, http.MethodPost, &#34;/api/links&#34;, body, http.StatusCreated)
+		if err != nil {
+			return fmt.Errorf(&#34;shorten %s: %w&#34;, u, err)
+		}
+		if err := a.print(raw, *asJSON, func(l linkResp) string { return l.ShortURL }); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *app) stats(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet(&#34;stats&#34;, flag.ContinueOnError)
+	asJSON := fs.Bool(&#34;json&#34;, false, &#34;print JSON&#34;)
+	pos, err := parse(fs, args, 1, &#34;one CODE&#34;)
+	if err != nil {
+		return err
+	}
+	raw, err := a.call(ctx, http.MethodGet, &#34;/api/links/&#34;+url.PathEscape(pos[0]), nil, http.StatusOK)
+	if err != nil {
+		return err
+	}
+	return a.print(raw, *asJSON, func(l linkResp) string {
+		return fmt.Sprintf(&#34;code:     %s\ntarget:   %s\nhits:     %d&#34;, l.Code, l.URL, l.Hits)
+	})
+}
+
+func (a *app) delete(ctx context.Context, args []string) error {
+	pos, err := parse(flag.NewFlagSet(&#34;delete&#34;, flag.ContinueOnError), args, 1, &#34;one CODE&#34;)
+	if err != nil {
+		return err
+	}
+	if _, err := a.call(ctx, http.MethodDelete, &#34;/api/links/&#34;+url.PathEscape(pos[0]), nil, http.StatusNoContent); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(a.stdout, &#34;deleted&#34;, pos[0])
+	return err
+}
+
+// print writes JSON for scripts, or a human-readable line.
+func (a *app) print(raw []byte, asJSON bool, human func(linkResp) string) error {
+	if asJSON {
+		_, err := fmt.Fprintf(a.stdout, &#34;%s\n&#34;, bytes.TrimSpace(raw))
+		return err
+	}
+	var l linkResp
+	if err := json.Unmarshal(raw, &amp;l); err != nil {
+		return fmt.Errorf(&#34;unexpected response: %w&#34;, err)
+	}
+	_, err := fmt.Fprintln(a.stdout, human(l))
+	return err
+}
+
+// call sends a request and turns non-success responses into readable errors.
+func (a *app) call(ctx context.Context, method, path string, body []byte, want int) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(a.server, &#34;/&#34;)+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set(&#34;Content-Type&#34;, &#34;application/json&#34;)
+	if a.apiKey != &#34;&#34; {
+		req.Header.Set(&#34;Authorization&#34;, &#34;Bearer &#34;+a.apiKey)
+	}
+	resp, err := a.http.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err() // &#34;context canceled&#34;: the user pressed Ctrl+C
+		}
+		return nil, fmt.Errorf(&#34;cannot reach %s: %w&#34;, a.server, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1&lt;&lt;20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != want {
+		var p struct {
+			Detail string `json:&#34;detail&#34;`
+		}
+		if json.Unmarshal(raw, &amp;p) == nil &amp;&amp; p.Detail != &#34;&#34; {
+			return nil, fmt.Errorf(&#34;%s (HTTP %d)&#34;, p.Detail, resp.StatusCode)
+		}
+		return nil, fmt.Errorf(&#34;HTTP %d&#34;, resp.StatusCode)
+	}
+	return raw, nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != &#34;&#34; {
+			return v
+		}
+	}
+	return &#34;&#34;
+}
+</code></pre></figure>
+  <figure class="code" data-src="45-capstone/cmd/linkctl/main.go"><pre><code class="language-go">// Command linkctl is a command-line client for the shortener API.
+//
+//	go run ./45-capstone/cmd/linkctl shorten https://go.dev
+//	cat urls.txt | linkctl shorten - &gt; short.txt
+package main
+
+import (
+	&#34;context&#34;
+	&#34;os&#34;
+	&#34;os/signal&#34;
+
+	&#34;goguide/45-capstone/cli&#34;
+)
+
+func main() {
+	// Ctrl+C cancels the context, so an in-flight request stops cleanly.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	code := cli.Run(ctx, os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code) // after stop: os.Exit skips deferred calls
+}
+</code></pre></figure>
+
+  <h3>A session against the real API</h3>
+  <figure class="code" data-src="45-capstone/clidemo/main.go"><pre><code class="language-go">// A terminal session with linkctl, run against the real shortener API
+// (in memory, on a local test server). Each &#34;$&#34; line is one invocation.
+package main
+
+import (
+	&#34;bytes&#34;
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;log/slog&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+	&#34;time&#34;
+
+	&#34;goguide/45-capstone/cli&#34;
+	&#34;goguide/45-capstone/internal/httpapi&#34;
+	&#34;goguide/45-capstone/internal/memstore&#34;
+	&#34;goguide/45-capstone/link&#34;
+)
+
+func main() {
+	codes := []string{&#34;Abc2345&#34;, &#34;Def3456&#34;, &#34;Ghi4567&#34;}
+	svc := link.NewService(memstore.New(),
+		func() time.Time { return time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC) },
+		func() string { c := codes[0]; codes = codes[1:]; return c })
+	srv := httptest.NewServer(httpapi.New(svc, slog.New(slog.DiscardHandler),
+		httpapi.Config{BaseURL: &#34;https://sho.rt&#34;, APIKey: &#34;secret&#34;}))
+	defer srv.Close()
+
+	env := map[string]string{&#34;LINKCTL_SERVER&#34;: srv.URL}
+	sh := func(stdin, line string) {
+		fmt.Println(&#34;$&#34;, line)
+		args := strings.Fields(line)[1:]
+		if i := strings.Index(line, &#34;| &#34;); i &gt;= 0 { // &#34;printf ... | linkctl ...&#34;
+			args = strings.Fields(line[i+2:])[1:]
+		}
+		var out, errb bytes.Buffer
+		code := cli.Run(context.Background(), args, func(k string) string { return env[k] },
+			strings.NewReader(stdin), &amp;out, &amp;errb)
+		fmt.Print(out.String(), errb.String())
+		if code != 0 {
+			fmt.Printf(&#34;[exit status %d]\n&#34;, code)
+		}
+	}
+
+	sh(&#34;&#34;, &#34;linkctl shorten https://go.dev/doc/effective_go&#34;)
+	sh(&#34;&#34;, &#34;linkctl shorten -alias launch https://example.com/launch-2027&#34;)
+	sh(&#34;https://pkg.go.dev\nhttps://go.dev/blog\n&#34;, `printf &#39;https://pkg.go.dev\nhttps://go.dev/blog\n&#39; | linkctl shorten -`)
+	sh(&#34;&#34;, &#34;linkctl stats launch&#34;)
+	sh(&#34;&#34;, &#34;linkctl stats -json Abc2345&#34;)
+	sh(&#34;&#34;, &#34;linkctl stats nope&#34;)
+	sh(&#34;&#34;, &#34;linkctl delete launch&#34;)
+	env[&#34;LINKCTL_API_KEY&#34;] = &#34;secret&#34;
+	fmt.Println(&#34;$ export LINKCTL_API_KEY=…&#34;)
+	sh(&#34;&#34;, &#34;linkctl delete launch&#34;)
+	sh(&#34;&#34;, &#34;linkctl shorten&#34;)
+	sh(&#34;&#34;, &#34;linkctl frobnicate&#34;)
+}
+</code></pre><pre class="output" data-run="45-capstone/clidemo">$ linkctl shorten https://go.dev/doc/effective_go
+https://sho.rt/Abc2345
+$ linkctl shorten -alias launch https://example.com/launch-2027
+https://sho.rt/launch
+$ printf &#39;https://pkg.go.dev\nhttps://go.dev/blog\n&#39; | linkctl shorten -
+https://sho.rt/Def3456
+https://sho.rt/Ghi4567
+$ linkctl stats launch
+code:     launch
+target:   https://example.com/launch-2027
+hits:     0
+$ linkctl stats -json Abc2345
+{&#34;code&#34;:&#34;Abc2345&#34;,&#34;short_url&#34;:&#34;https://sho.rt/Abc2345&#34;,&#34;url&#34;:&#34;https://go.dev/doc/effective_go&#34;,&#34;hits&#34;:0,&#34;created_at&#34;:&#34;2026-12-29T10:00:00Z&#34;}
+$ linkctl stats nope
+linkctl: no link with that code (HTTP 404)
+[exit status 1]
+$ linkctl delete launch
+linkctl: a valid API key is required (HTTP 401)
+[exit status 1]
+$ export LINKCTL_API_KEY=…
+$ linkctl delete launch
+deleted launch
+$ linkctl shorten
+linkctl: shorten: want one URL (or - for stdin)
+Run &#39;linkctl -h&#39; for usage.
+[exit status 2]
+$ linkctl frobnicate
+linkctl: unknown command &#34;frobnicate&#34;
+Run &#39;linkctl -h&#39; for usage.
+[exit status 2]</pre></figure>
+
+  <h3>Testing the CLI from end to end</h3>
+  <figure class="code" data-src="45-capstone/cli/cli_test.go"><pre><code class="language-go">package cli
+
+import (
+	&#34;bytes&#34;
+	&#34;context&#34;
+	&#34;log/slog&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+
+	&#34;goguide/45-capstone/internal/httpapi&#34;
+	&#34;goguide/45-capstone/internal/memstore&#34;
+	&#34;goguide/45-capstone/link&#34;
+)
+
+// server starts the real capstone API (in memory) for the CLI to talk to.
+func server(t *testing.T) string {
+	t.Helper()
+	n := 0
+	svc := link.NewService(memstore.New(),
+		func() time.Time { return time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC) },
+		func() string { n++; return []string{&#34;Abc2345&#34;, &#34;Def3456&#34;, &#34;Ghi4567&#34;}[n-1] })
+	srv := httptest.NewServer(httpapi.New(svc, slog.New(slog.DiscardHandler),
+		httpapi.Config{BaseURL: &#34;https://sho.rt&#34;, APIKey: &#34;secret&#34;}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+type result struct {
+	code           int
+	stdout, stderr string
+}
+
+func runCLI(t *testing.T, env map[string]string, stdin string, args ...string) result {
+	t.Helper()
+	var out, errb bytes.Buffer
+	code := Run(t.Context(), args, func(k string) string { return env[k] }, strings.NewReader(stdin), &amp;out, &amp;errb)
+	return result{code, out.String(), errb.String()}
+}
+
+func TestShortenThenStats(t *testing.T) {
+	env := map[string]string{&#34;LINKCTL_SERVER&#34;: server(t)}
+	r := runCLI(t, env, &#34;&#34;, &#34;shorten&#34;, &#34;https://go.dev/doc&#34;)
+	if r.code != 0 || r.stdout != &#34;https://sho.rt/Abc2345\n&#34; || r.stderr != &#34;&#34; {
+		t.Fatalf(&#34;shorten: %+v&#34;, r)
+	}
+	r = runCLI(t, env, &#34;&#34;, &#34;stats&#34;, &#34;Abc2345&#34;)
+	if r.code != 0 || !strings.Contains(r.stdout, &#34;https://go.dev/doc&#34;) || !strings.Contains(r.stdout, &#34;hits:     0&#34;) {
+		t.Fatalf(&#34;stats: %+v&#34;, r)
+	}
+}
+
+func TestShortenWithAlias(t *testing.T) {
+	env := map[string]string{&#34;LINKCTL_SERVER&#34;: server(t)}
+	r := runCLI(t, env, &#34;&#34;, &#34;shorten&#34;, &#34;-alias&#34;, &#34;launch&#34;, &#34;https://example.com/launch&#34;)
+	if r.code != 0 || r.stdout != &#34;https://sho.rt/launch\n&#34; {
+		t.Fatalf(&#34;%+v&#34;, r)
+	}
+}
+
+func TestShortenReadsURLsFromStdin(t *testing.T) {
+	env := map[string]string{&#34;LINKCTL_SERVER&#34;: server(t)}
+	r := runCLI(t, env, &#34;https://a.example\n\nhttps://b.example\n&#34;, &#34;shorten&#34;, &#34;-&#34;)
+	want := &#34;https://sho.rt/Abc2345\nhttps://sho.rt/Def3456\n&#34;
+	if r.code != 0 || r.stdout != want {
+		t.Fatalf(&#34;got %+v, want stdout %q&#34;, r, want)
+	}
+}
+
+func TestJSONOutputForScripts(t *testing.T) {
+	env := map[string]string{&#34;LINKCTL_SERVER&#34;: server(t)}
+	r := runCLI(t, env, &#34;&#34;, &#34;shorten&#34;, &#34;-json&#34;, &#34;https://go.dev&#34;)
+	if r.code != 0 || !strings.HasPrefix(r.stdout, `{&#34;code&#34;:&#34;Abc2345&#34;,&#34;short_url&#34;:&#34;https://sho.rt/Abc2345&#34;`) {
+		t.Fatalf(&#34;%+v&#34;, r)
+	}
+}
+
+func TestUsageErrorsExit2(t *testing.T) {
+	env := map[string]string{&#34;LINKCTL_SERVER&#34;: &#34;http://unused&#34;}
+	for _, args := range [][]string{
+		{},
+		{&#34;frobnicate&#34;},
+		{&#34;shorten&#34;},
+		{&#34;stats&#34;, &#34;a&#34;, &#34;b&#34;},
+		{&#34;shorten&#34;, &#34;-nope&#34;, &#34;https://x&#34;},
+	} {
+		r := runCLI(t, env, &#34;&#34;, args...)
+		if r.code != 2 || r.stdout != &#34;&#34; || r.stderr == &#34;&#34; {
+			t.Errorf(&#34;%q: want exit 2, empty stdout, message on stderr; got %+v&#34;, args, r)
+		}
+	}
+}
+
+func TestHelpExits0(t *testing.T) {
+	r := runCLI(t, nil, &#34;&#34;, &#34;-h&#34;)
+	if r.code != 0 || !strings.Contains(r.stderr, &#34;Usage: linkctl&#34;) {
+		t.Fatalf(&#34;%+v&#34;, r)
+	}
+}
+
+func TestServerErrorsExit1(t *testing.T) {
+	env := map[string]string{&#34;LINKCTL_SERVER&#34;: server(t)}
+	r := runCLI(t, env, &#34;&#34;, &#34;stats&#34;, &#34;Nope999&#34;)
+	if r.code != 1 || r.stdout != &#34;&#34; || !strings.Contains(r.stderr, &#34;no link with that code (HTTP 404)&#34;) {
+		t.Fatalf(&#34;missing link: %+v&#34;, r)
+	}
+	r = runCLI(t, env, &#34;&#34;, &#34;shorten&#34;, &#34;ftp://bad&#34;)
+	if r.code != 1 || !strings.Contains(r.stderr, &#34;url&#34;) {
+		t.Fatalf(&#34;invalid url: %+v&#34;, r)
+	}
+}
+
+func TestDeleteNeedsAPIKey(t *testing.T) {
+	env := map[string]string{&#34;LINKCTL_SERVER&#34;: server(t)}
+	runCLI(t, env, &#34;&#34;, &#34;shorten&#34;, &#34;https://go.dev&#34;)
+	if r := runCLI(t, env, &#34;&#34;, &#34;delete&#34;, &#34;Abc2345&#34;); r.code != 1 || !strings.Contains(r.stderr, &#34;401&#34;) {
+		t.Fatalf(&#34;without key: %+v&#34;, r)
+	}
+	env[&#34;LINKCTL_API_KEY&#34;] = &#34;secret&#34;
+	if r := runCLI(t, env, &#34;&#34;, &#34;delete&#34;, &#34;Abc2345&#34;); r.code != 0 || r.stdout != &#34;deleted Abc2345\n&#34; {
+		t.Fatalf(&#34;with key: %+v&#34;, r)
+	}
+}
+
+func TestServerFlagOverridesEnv(t *testing.T) {
+	env := map[string]string{&#34;LINKCTL_SERVER&#34;: &#34;http://127.0.0.1:1&#34;} // nothing listens here
+	r := runCLI(t, env, &#34;&#34;, &#34;-server&#34;, server(t), &#34;shorten&#34;, &#34;https://go.dev&#34;)
+	if r.code != 0 {
+		t.Fatalf(&#34;%+v&#34;, r)
+	}
+}
+
+func TestUnreachableServer(t *testing.T) {
+	env := map[string]string{&#34;LINKCTL_SERVER&#34;: &#34;http://127.0.0.1:1&#34;}
+	r := runCLI(t, env, &#34;&#34;, &#34;stats&#34;, &#34;Abc2345&#34;)
+	if r.code != 1 || !strings.Contains(r.stderr, &#34;cannot reach&#34;) {
+		t.Fatalf(&#34;%+v&#34;, r)
+	}
+}
+
+func TestCancelledContextStops(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // as if the user pressed Ctrl+C
+	var out, errb bytes.Buffer
+	code := Run(ctx, []string{&#34;-server&#34;, server(t), &#34;stats&#34;, &#34;Abc2345&#34;}, func(string) string { return &#34;&#34; }, strings.NewReader(&#34;&#34;), &amp;out, &amp;errb)
+	if code != 1 || !strings.Contains(errb.String(), &#34;canceled&#34;) {
+		t.Fatalf(&#34;code %d, stderr %q&#34;, code, errb.String())
+	}
+}
+
+func TestVersion(t *testing.T) {
+	r := runCLI(t, nil, &#34;&#34;, &#34;version&#34;)
+	if r.code != 0 || !strings.HasPrefix(r.stdout, &#34;linkctl &#34;) {
+		t.Fatalf(&#34;%+v&#34;, r)
+	}
+}
+</code></pre><pre class="output" data-test="45-capstone/cli">=== RUN   TestShortenThenStats
+--- PASS: TestShortenThenStats
+=== RUN   TestShortenWithAlias
+--- PASS: TestShortenWithAlias
+=== RUN   TestShortenReadsURLsFromStdin
+--- PASS: TestShortenReadsURLsFromStdin
+=== RUN   TestJSONOutputForScripts
+--- PASS: TestJSONOutputForScripts
+=== RUN   TestUsageErrorsExit2
+--- PASS: TestUsageErrorsExit2
+=== RUN   TestHelpExits0
+--- PASS: TestHelpExits0
+=== RUN   TestServerErrorsExit1
+--- PASS: TestServerErrorsExit1
+=== RUN   TestDeleteNeedsAPIKey
+--- PASS: TestDeleteNeedsAPIKey
+=== RUN   TestServerFlagOverridesEnv
+--- PASS: TestServerFlagOverridesEnv
+=== RUN   TestUnreachableServer
+--- PASS: TestUnreachableServer
+=== RUN   TestCancelledContextStops
+--- PASS: TestCancelledContextStops
+=== RUN   TestVersion
+--- PASS: TestVersion
+PASS
+ok  	goguide/45-capstone/cli</pre></figure>
+  <p>Every test calls <code>Run</code> inside the test process, with buffers: no build step, no extra process, and it runs under <code>-race</code>. Changing usage errors to exit 1 makes <code>TestUsageErrorsExit2</code> fail, so the exit codes really are locked in.</p>
+
+  <h3>The same command tree with Cobra</h3>
+  <figure class="code" data-src="ext/50-cli/cobra/main.go"><pre><code class="language-go">// The same command tree with Cobra, the library behind kubectl, hugo and
+// gh. It adds nested subcommands, POSIX flags (--long and -s), persistent
+// flags shared by subcommands, generated help and shell completion.
+// Here the commands print instead of calling the API, to show the parsing.
+package main
+
+import (
+	&#34;bytes&#34;
+	&#34;fmt&#34;
+	&#34;strings&#34;
+
+	&#34;github.com/spf13/cobra&#34;
+)
+
+func newRoot() *cobra.Command {
+	var server string
+	root := &amp;cobra.Command{
+		Use:           &#34;linkctl&#34;,
+		Short:         &#34;Command-line client for the link shortener&#34;,
+		SilenceUsage:  true, // don&#39;t dump usage on every runtime error
+		SilenceErrors: true, // we print errors ourselves
+	}
+	// Persistent flags are inherited by every subcommand.
+	root.PersistentFlags().StringVarP(&amp;server, &#34;server&#34;, &#34;s&#34;, &#34;http://localhost:8080&#34;, &#34;API address&#34;)
+
+	var alias string
+	var asJSON bool
+	shorten := &amp;cobra.Command{
+		Use:     &#34;shorten URL&#34;,
+		Short:   &#34;Shorten a URL&#34;,
+		Aliases: []string{&#34;s&#34;},
+		Args:    cobra.ExactArgs(1), // validation Cobra does for you
+		RunE: func(cmd *cobra.Command, args []string) error {
+			fmt.Fprintf(cmd.OutOrStdout(), &#34;POST %s/api/links url=%s alias=%q json=%v\n&#34;, server, args[0], alias, asJSON)
+			return nil
+		},
+	}
+	shorten.Flags().StringVarP(&amp;alias, &#34;alias&#34;, &#34;a&#34;, &#34;&#34;, &#34;custom short code&#34;)
+	shorten.Flags().BoolVar(&amp;asJSON, &#34;json&#34;, false, &#34;print JSON&#34;)
+
+	stats := &amp;cobra.Command{
+		Use:   &#34;stats CODE&#34;,
+		Short: &#34;Show a link&#39;s target and hit count&#34;,
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if args[0] == &#34;nope&#34; {
+				return fmt.Errorf(&#34;no link with that code (HTTP 404)&#34;)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), &#34;GET %s/api/links/%s\n&#34;, server, args[0])
+			return nil
+		},
+	}
+	root.AddCommand(shorten, stats)
+	return root
+}
+
+func main() {
+	for _, line := range []string{
+		&#34;linkctl shorten https://go.dev&#34;,
+		&#34;linkctl -s http://api.internal s -a launch --json https://example.com&#34;,
+		&#34;linkctl stats --server=http://staging:8080 Abc2345&#34;,
+		&#34;linkctl stats nope&#34;,
+		&#34;linkctl stats&#34;,
+		&#34;linkctl frobnicate&#34;,
+		&#34;linkctl shorten --help&#34;,
+	} {
+		root := newRoot()
+		var out bytes.Buffer
+		root.SetOut(&amp;out)
+		root.SetErr(&amp;out)
+		root.SetArgs(strings.Fields(line)[1:])
+		fmt.Println(&#34;$&#34;, line)
+		if err := root.Execute(); err != nil {
+			fmt.Fprintln(&amp;out, &#34;Error:&#34;, err)
+		}
+		fmt.Print(indent(out.String()))
+	}
+}
+
+func indent(s string) string {
+	var b strings.Builder
+	for line := range strings.Lines(s) {
+		if strings.TrimSpace(line) != &#34;&#34; {
+			b.WriteString(&#34;  &#34;)
+		}
+		b.WriteString(line)
+	}
+	return b.String()
+}
+</code></pre><pre class="output" data-run="ext/50-cli/cobra">$ linkctl shorten https://go.dev
+  POST http://localhost:8080/api/links url=https://go.dev alias=&#34;&#34; json=false
+$ linkctl -s http://api.internal s -a launch --json https://example.com
+  POST http://api.internal/api/links url=https://example.com alias=&#34;launch&#34; json=true
+$ linkctl stats --server=http://staging:8080 Abc2345
+  GET http://staging:8080/api/links/Abc2345
+$ linkctl stats nope
+  Error: no link with that code (HTTP 404)
+$ linkctl stats
+  Error: accepts 1 arg(s), received 0
+$ linkctl frobnicate
+  Error: unknown command &#34;frobnicate&#34; for &#34;linkctl&#34;
+$ linkctl shorten --help
+  Shorten a URL
+
+  Usage:
+    linkctl shorten URL [flags]
+
+  Aliases:
+    shorten, s
+
+  Flags:
+    -a, --alias string   custom short code
+    -h, --help           help for shorten
+        --json           print JSON
+
+  Global Flags:
+    -s, --server string   API address (default &#34;http://localhost:8080&#34;)</pre></figure>
+  <p>Cobra gave short flags (<code>-s</code>, <code>-a</code>), a command alias (<code>s</code>), argument checks, an inherited <code>--server</code> flag, and the help text, without extra code. The cost is a dependency, plus some framework conventions to learn.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>os.Exit skips defers</strong><p><code>os.Exit</code> ends the program at once: deferred cleanup, buffered writers and the like don't run. Return an exit code from <code>Run</code>, let its defers run, and call <code>os.Exit</code> only at the very end of <code>main</code>. <code>log.Fatal</code> calls <code>os.Exit</code> too.</p></div>
+  <div class="gotcha"><strong>Using the global flag set in libraries</strong><p>Calling <code>flag.Parse</code> on the global <code>flag.CommandLine</code> from package code (or in <code>init</code>) breaks tests and other programs. Use your own <code>flag.NewFlagSet</code> with <code>ContinueOnError</code>.</p></div>
+  <div class="gotcha"><strong>Errors on stdout</strong><p>Printing errors to stdout ruins piped output, and makes failures look like data. Errors go to stderr, results to stdout.</p></div>
+  <div class="gotcha"><strong>Secrets in flags</strong><p><code>--token=abc</code> ends up in shell history, <code>ps</code> output and CI logs. Read secrets from the environment, a file, or the OS keychain.</p></div>
+  <div class="gotcha"><strong>Flags after arguments with the flag package</strong><p><code>tool file.txt -v</code> treats <code>-v</code> as a filename. That surprises people used to GNU tools. Document "flags first", or use pflag or Cobra.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Part 9 gives the owner tools. Some jobs shouldn't go through the public API at all: making the first admin, running migrations, loading a whole catalog. <code>dukaanctl</code> is a command-line tool that talks to the database directly. Part 9's checkpoint is <code>part-09</code>.</p>
+  <ol class="build-files">
+    <li>Promoting an account is a store job, so it goes in the shared suite first. Add <code>internal/storetest/admin.go</code>, and <code>SetAdmin</code> at the end of <code>memstore/users.go</code> and <code>pgstore/users.go</code>:
+      <figure class="code" data-src="shop/part-09/internal/storetest/admin.go"><pre><code class="language-go">package storetest
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/auth&#34;
+)
+
+// AdminStore can make an account an admin (dukaanctl users promote).
+type AdminStore interface {
+	auth.Users
+	SetAdmin(ctx context.Context, email string, admin bool) error
+}
+
+// RunSetAdmin checks promoting and demoting an account.
+func RunSetAdmin(t *testing.T, newStore func(t *testing.T) AdminStore) {
+	ctx := context.Background()
+	s := newStore(t)
+	if err := s.CreateUser(ctx, auth.User{ID: &#34;usr_1&#34;, Email: &#34;owner@example.com&#34;, PasswordHash: &#34;x&#34;}); err != nil {
+		t.Fatal(err)
+	}
+	for _, admin := range []bool{true, false} {
+		if err := s.SetAdmin(ctx, &#34;owner@example.com&#34;, admin); err != nil {
+			t.Fatal(err)
+		}
+		if u, _ := s.UserByEmail(ctx, &#34;owner@example.com&#34;); u.Admin != admin {
+			t.Errorf(&#34;after SetAdmin(%v): Admin = %v&#34;, admin, u.Admin)
+		}
+	}
+	if err := s.SetAdmin(ctx, &#34;nobody@example.com&#34;, true); !errors.Is(err, auth.ErrNoUser) {
+		t.Errorf(&#34;unknown email: err = %v, want ErrNoUser&#34;, err)
+	}
+}
+</code></pre></figure>
+      <figure class="code" data-in="shop/part-09/memstore/users.go"><pre><code class="language-go">func (s *Store) DeleteSession(ctx context.Context, tokenHash []byte) error {
+// ...
+// SetAdmin makes an account an admin, or takes that away.
+func (s *Store) SetAdmin(ctx context.Context, email string, admin bool) error {
+	s.u.mu.Lock()
+	defer s.u.mu.Unlock()
+	u, ok := s.u.byEmail[email]
+	if !ok {
+		return auth.ErrNoUser
+	}
+	u.Admin = admin
+	s.u.byEmail[email] = u
+	return nil
+}
+</code></pre></figure>
+      <figure class="code" data-in="shop/part-09/pgstore/users.go"><pre><code class="language-go">func (s *Store) DeleteSession(ctx context.Context, tokenHash []byte) error {
+// ...
+// SetAdmin makes an account an admin, or takes that away.
+func (s *Store) SetAdmin(ctx context.Context, email string, admin bool) error {
+	tag, err := s.pool.Exec(ctx, &quot;UPDATE users SET admin = $2 WHERE email = $1&quot;, email, admin)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return auth.ErrNoUser
+	}
+	return nil
+}
+</code></pre></figure></li>
+    <li>Run the suite on both stores with one small test file each, <code>memstore/admin_contract_test.go</code> and <code>pgstore/admin_contract_test.go</code>:
+      <figure class="code" data-src="shop/part-09/memstore/admin_contract_test.go"><pre><code class="language-go">package memstore
+
+import (
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/internal/storetest&#34;
+)
+
+func TestSetAdminContract(t *testing.T) {
+	storetest.RunSetAdmin(t, func(t *testing.T) storetest.AdminStore { return New() })
+}
+</code></pre>
+<pre class="output" data-test="shop/part-09/memstore" data-test-run="TestSetAdminContract">=== RUN   TestSetAdminContract
+--- PASS: TestSetAdminContract
+PASS
+ok  	github.com/you/dukaan/memstore</pre></figure>
+      <figure class="code" data-src="shop/part-09/pgstore/admin_contract_test.go"><pre><code class="language-go">package pgstore
+
+import (
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/internal/storetest&#34;
+)
+
+func TestSetAdminContract(t *testing.T) {
+	storetest.RunSetAdmin(t, func(t *testing.T) storetest.AdminStore { return New(testPool(t)) })
+}
+</code></pre></figure></li>
+    <li>Add Cobra:
+      <figure class="code"><pre><code class="language-sh">$ go get github.com/spf13/cobra@v1.10.2</code></pre></figure>
+      <figure class="code" data-src="shop/part-09/go.mod"><pre><code class="language-text">module github.com/you/dukaan
+
+go 1.27
+
+require (
+	github.com/jackc/pgx/v5 v5.11.0
+	github.com/prometheus/client_golang v1.25.0
+	github.com/redis/go-redis/v9 v9.14.1
+	github.com/spf13/cobra v1.10.2
+	golang.org/x/crypto v0.58.0
+	golang.org/x/sync v0.24.0
+	golang.org/x/time v0.16.0
+)
+
+require (
+	github.com/beorn7/perks v1.0.1 // indirect
+	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect
+	github.com/inconshreveable/mousetrap v1.1.0 // indirect
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/puddle/v2 v2.2.2 // indirect
+	github.com/kylelemons/godebug v1.1.0 // indirect
+	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
+	github.com/prometheus/client_model v0.6.3 // indirect
+	github.com/prometheus/common v0.72.0 // indirect
+	github.com/prometheus/procfs v0.22.0 // indirect
+	github.com/spf13/pflag v1.0.9 // indirect
+	golang.org/x/sys v0.49.0 // indirect
+	golang.org/x/text v0.43.0 // indirect
+	google.golang.org/protobuf v1.36.12 // indirect
+)
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaanctl/main.go</code>. <code>main</code> does almost nothing: it builds the real <code>deps</code> and exits with whatever <code>run</code> returns. <code>run</code> sorts errors into exit codes: a <code>usageError</code> (you typed it wrong) is 2, with the usage text; anything else is 1. Topic 51 adds one method to <code>ctlStore</code>:
+      <figure class="code" data-file="shop/part-09/cmd/dukaanctl/main.go"><pre><code class="language-go">// Command dukaanctl is the shop owner&#x27;s admin tool: it talks to the
+// shop&#x27;s database directly, so it never goes through the public API.
+package main
+
+import (
+	&quot;context&quot;
+	&quot;errors&quot;
+	&quot;fmt&quot;
+	&quot;io&quot;
+	&quot;os&quot;
+	&quot;os/signal&quot;
+
+	&quot;github.com/jackc/pgx/v5/pgxpool&quot;
+
+	&quot;github.com/you/dukaan/auth&quot;
+	&quot;github.com/you/dukaan/catalog&quot;
+	&quot;github.com/you/dukaan/pgstore&quot;
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	code := run(ctx, os.Args[1:], realDeps(os.Getenv))
+	stop()
+	os.Exit(code) // after stop: os.Exit skips deferred calls
+}
+
+// ctlStore is what the commands need from the shop&#x27;s store.
+type ctlStore interface {
+	auth.Users
+	SetAdmin(ctx context.Context, email string, admin bool) error
+	UpsertProduct(ctx context.Context, p catalog.Product) error
+}
+
+// deps is everything the commands touch outside themselves. main passes
+// the real ones; tests pass buffers and a memory store.
+type deps struct {
+	stdin          io.Reader
+	stdout, stderr io.Writer
+	// open connects to the store and returns a function that closes it.
+	open func(ctx context.Context) (ctlStore, func(), error)
+	// migrate brings the database&#x27;s tables up to date.
+	migrate func(ctx context.Context) error
+}
+
+func realDeps(getenv func(string) string) *deps {
+	connect := func(ctx context.Context) (*pgxpool.Pool, error) {
+		url := getenv(&quot;DUKAAN_DATABASE_URL&quot;)
+		if url == &quot;&quot; {
+			return nil, errors.New(&quot;DUKAAN_DATABASE_URL is not set&quot;)
+		}
+		return pgxpool.New(ctx, url)
+	}
+	return &amp;deps{
+		stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr,
+		open: func(ctx context.Context) (ctlStore, func(), error) {
+			pool, err := connect(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			return pgstore.New(pool), pool.Close, nil
+		},
+		migrate: func(ctx context.Context) error {
+			pool, err := connect(ctx)
+			if err != nil {
+				return err
+			}
+			defer pool.Close()
+			return pgstore.Migrate(ctx, pool)
+		},
+	}
+}
+
+// usageError is a mistake in how the command was typed: exit code 2,
+// with the usage text, so the person can see what to type instead.
+type usageError struct{ error }
+
+// run is the whole program. It returns the exit code: 0 done, 1 the
+// command failed, 2 the command line was wrong.
+func run(ctx context.Context, args []string, d *deps) int {
+	root := newRootCmd(d)
+	root.SetArgs(args)
+	cmd, err := root.ExecuteContextC(ctx)
+	if err == nil {
+		return 0
+	}
+	fmt.Fprintln(d.stderr, &quot;dukaanctl:&quot;, err)
+	if _, ok := errors.AsType[usageError](err); ok {
+		fmt.Fprint(d.stderr, cmd.UsageString())
+		return 2
+	}
+	return 1
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaanctl/root.go</code>. Cobra would print errors itself, to the wrong stream; <code>SilenceErrors</code> and <code>SilenceUsage</code> leave that to <code>run</code>. Every way of typing a command wrong becomes a <code>usageError</code>:
+      <figure class="code" data-file="shop/part-09/cmd/dukaanctl/root.go"><pre><code class="language-go">package main
+
+import (
+	&quot;errors&quot;
+	&quot;fmt&quot;
+
+	&quot;github.com/spf13/cobra&quot;
+
+	&quot;github.com/you/dukaan/auth&quot;
+)
+
+// newRootCmd builds the command tree. Everything comes from d, so a test
+// can run any command without a database or a terminal.
+func newRootCmd(d *deps) *cobra.Command {
+	root := &amp;cobra.Command{
+		Use:   &quot;dukaanctl&quot;,
+		Short: &quot;Admin tool for the dukaan shop&quot;,
+		// We print errors and usage ourselves, to the right stream, in run.
+		SilenceErrors: true,
+		SilenceUsage:  true,
+		Args:          noArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return usageError{errors.New(&quot;say which command to run&quot;)}
+		},
+	}
+	root.SetIn(d.stdin)
+	root.SetOut(d.stdout) // --help is asked for, so it goes to stdout
+	root.SetErr(d.stderr)
+	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageError{err} })
+	root.AddCommand(usersCmd(d), migrateCmd(d))
+	return root
+}
+
+// noArgs refuses anything that isn&#x27;t a known command.
+func noArgs(cmd *cobra.Command, args []string) error {
+	if len(args) &gt; 0 {
+		return usageError{fmt.Errorf(&quot;unknown command %q&quot;, args[0])}
+	}
+	return nil
+}
+
+// exactArgs is cobra.ExactArgs, but a wrong count is a usage error.
+func exactArgs(n int) cobra.PositionalArgs {
+	return func(cmd *cobra.Command, args []string) error {
+		if err := cobra.ExactArgs(n)(cmd, args); err != nil {
+			return usageError{err}
+		}
+		return nil
+	}
+}
+
+func usersCmd(d *deps) *cobra.Command {
+	users := &amp;cobra.Command{Use: &quot;users&quot;, Short: &quot;Manage accounts&quot;, Args: noArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return usageError{errors.New(&quot;say what to do with users&quot;)}
+		}}
+	users.AddCommand(&amp;cobra.Command{
+		Use:   &quot;promote EMAIL&quot;,
+		Short: &quot;Make an account an admin&quot;,
+		Args:  exactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			email, err := auth.NormalizeEmail(args[0])
+			if err != nil {
+				return usageError{err}
+			}
+			store, closeStore, err := d.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer closeStore()
+			if err := store.SetAdmin(cmd.Context(), email, true); errors.Is(err, auth.ErrNoUser) {
+				return errors.New(&quot;no account with that email; sign up first&quot;)
+			} else if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), &quot;%s is now an admin\n&quot;, email)
+			return nil
+		},
+	})
+	return users
+}
+
+func migrateCmd(d *deps) *cobra.Command {
+	return &amp;cobra.Command{
+		Use:   &quot;migrate&quot;,
+		Short: &quot;Bring the database&#x27;s tables up to date&quot;,
+		Args:  exactArgs(0),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := d.migrate(cmd.Context()); err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), &quot;database is up to date&quot;)
+			return nil
+		},
+	}
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaanctl/main_test.go</code> and run it. Every test runs the real command tree against a memory store:
+      <figure class="code" data-src="shop/part-09/cmd/dukaanctl/main_test.go"><pre><code class="language-go">package main
+
+import (
+	&#34;bytes&#34;
+	&#34;context&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/auth&#34;
+	&#34;github.com/you/dukaan/memstore&#34;
+)
+
+// ctl runs dukaanctl against a memory store, the way main would run it.
+func ctl(t *testing.T, store *memstore.Store, args ...string) (code int, stdout, stderr string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	d := &amp;deps{
+		stdin: strings.NewReader(&#34;&#34;), stdout: &amp;out, stderr: &amp;errOut,
+		open: func(context.Context) (ctlStore, func(), error) { return store, func() {}, nil },
+	}
+	code = run(context.Background(), args, d)
+	return code, out.String(), errOut.String()
+}
+
+func TestPromote(t *testing.T) {
+	store := memstore.New()
+	store.CreateUser(context.Background(), auth.User{ID: &#34;usr_1&#34;, Email: &#34;owner@example.com&#34;, PasswordHash: &#34;x&#34;})
+
+	code, out, errOut := ctl(t, store, &#34;users&#34;, &#34;promote&#34;, &#34; Owner@Example.com &#34;)
+	if code != 0 || out != &#34;owner@example.com is now an admin\n&#34; || errOut != &#34;&#34; {
+		t.Fatalf(&#34;promote = %d, stdout %q, stderr %q&#34;, code, out, errOut)
+	}
+	if u, _ := store.UserByEmail(context.Background(), &#34;owner@example.com&#34;); !u.Admin {
+		t.Error(&#34;the account isn&#39;t an admin&#34;)
+	}
+
+	code, out, errOut = ctl(t, store, &#34;users&#34;, &#34;promote&#34;, &#34;nobody@example.com&#34;)
+	if code != 1 || out != &#34;&#34; || !strings.Contains(errOut, &#34;no account with that email&#34;) {
+		t.Errorf(&#34;unknown email = %d, stdout %q, stderr %q; want 1 and an error on stderr&#34;, code, out, errOut)
+	}
+}
+
+func TestUnknownCommandExit2(t *testing.T) {
+	for _, args := range [][]string{
+		{&#34;frobnicate&#34;},              // no such command
+		{},                          // no command at all
+		{&#34;users&#34;, &#34;promote&#34;},        // missing the email
+		{&#34;users&#34;, &#34;promote&#34;, &#34;--x&#34;}, // no such flag
+	} {
+		code, out, errOut := ctl(t, memstore.New(), args...)
+		if code != 2 || out != &#34;&#34; || !strings.Contains(errOut, &#34;Usage:&#34;) {
+			t.Errorf(&#34;dukaanctl %q = %d, stdout %q, stderr %q; want 2, usage on stderr, nothing on stdout&#34;, args, code, out, errOut)
+		}
+	}
+	// Asking for help isn&#39;t a mistake: usage goes to stdout, exit 0.
+	if code, out, _ := ctl(t, memstore.New(), &#34;--help&#34;); code != 0 || !strings.Contains(out, &#34;Usage:&#34;) {
+		t.Errorf(&#34;--help = %d, stdout %q&#34;, code, out)
+	}
+}
+
+func TestNeedsDatabaseURL(t *testing.T) {
+	var errOut bytes.Buffer
+	d := realDeps(func(string) string { return &#34;&#34; })
+	d.stdout, d.stderr = &amp;bytes.Buffer{}, &amp;errOut
+	if code := run(context.Background(), []string{&#34;migrate&#34;}, d); code != 1 || !strings.Contains(errOut.String(), &#34;DUKAAN_DATABASE_URL&#34;) {
+		t.Errorf(&#34;migrate without a database = %d, stderr %q&#34;, code, errOut.String())
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-09/cmd/dukaanctl" data-test-run="TestPromote|TestUnknownCommandExit2|TestNeedsDatabaseURL">=== RUN   TestPromote
+--- PASS: TestPromote
+=== RUN   TestUnknownCommandExit2
+--- PASS: TestUnknownCommandExit2
+=== RUN   TestNeedsDatabaseURL
+--- PASS: TestNeedsDatabaseURL
+PASS
+ok  	github.com/you/dukaan/cmd/dukaanctl</pre></figure></li>
+    <li>Against a real database (the Docker Postgres from Topic 37), from my run:
+      <figure class="code"><pre><code class="language-sh">$ go build -o dukaanctl ./cmd/dukaanctl
+$ export DUKAAN_DATABASE_URL=&#x27;postgres://postgres:dev@127.0.0.1:5432/postgres?sslmode=disable&#x27;
+$ ./dukaanctl migrate
+database is up to date
+$ ./dukaanctl users promote owner@example.com
+owner@example.com is now an admin
+$ ./dukaanctl users promote nobody@example.com; echo &quot;exit $?&quot;
+dukaanctl: no account with that email; sign up first
+exit 1
+$ ./dukaanctl prodcts; echo &quot;exit $?&quot;
+dukaanctl: unknown command &quot;prodcts&quot;
+Usage:
+…
+exit 2</code></pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-09</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How do you read command-line arguments and flags in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>os.Args</code> holds the raw arguments; the <code>flag</code> package defines typed flags and reads them for you.</p>
+    <p><code>os.Args</code> holds the raw arguments (<code>os.Args[0]</code> is the program). The <code>flag</code> package defines typed flags (<code>flag.String</code>, <code>flag.Int</code>, <code>flag.Duration</code>, <code>flag.Var</code> for custom types) and parses them with <code>flag.Parse()</code>. <code>flag.Args()</code> returns the remaining positional arguments. For subcommands, create a <code>flag.NewFlagSet</code> per command. For larger tools, Cobra adds nested commands, POSIX flags and generated help.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why should a CLI write errors to stderr and use exit codes?</summary><div class="answer">
+    <p><b>Short answer:</b> so piped output stays clean data, and scripts can tell success from failure by checking the exit code.</p>
+    <p>Stdout carries the program's results, so it can be piped or redirected. Errors on stderr still reach the user's terminal without polluting that data. Exit codes tell scripts and CI whether it worked: 0 for success, non-zero for failure, commonly 2 for usage errors. <code>set -e</code>, <code>&amp;&amp;</code> chains and CI steps all depend on that.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why are Go CLIs easy to distribute?</summary><div class="answer">
+    <p><b>Short answer:</b> they compile to one self-contained program with nothing to install, and you can build for every system from one machine.</p>
+    <p>Go compiles to a single static binary with no runtime or interpreter to install. With <code>CGO_ENABLED=0</code> it has no libc dependency either. Cross-compiling is just <code>GOOS</code> and <code>GOARCH</code> environment variables. Go users can <code>go install module/cmd/tool@version</code>, and tools like GoReleaser automate per-platform binaries, checksums and package-manager formulas.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you make a Go CLI testable?</summary><div class="answer">
+    <p><b>Short answer:</b> put everything in <code>Run(ctx, args, env, stdin, stdout, stderr) int</code>, and call it from tests with buffers.</p>
+    <p>Move all logic out of <code>main</code> into <code>Run(ctx, args, getenv, stdin, stdout, stderr) int</code>. No globals, no direct <code>os.</code> calls, and no <code>os.Exit</code> except in main. Tests call <code>Run</code> with <code>bytes.Buffer</code>s and fake environments and assert output and exit codes, against <code>httptest</code> servers for network calls. Optionally, add a few end-to-end tests that build the binary, or use <code>testscript</code> (rogpeppe/go-internal) for script-style tests.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How would you implement subcommands with only the standard library?</summary><div class="answer">
+    <p><b>Short answer:</b> a <code>flag.FlagSet</code> per subcommand, chosen by the first argument with a <code>switch</code>.</p>
+    <p>Parse global flags with one FlagSet. Its <code>Args()</code> after parsing starts with the subcommand name. Switch on it (or look it up in a map of command structs), then give each subcommand its own <code>flag.NewFlagSet(name, flag.ContinueOnError)</code> to parse the remaining arguments, and validate the positional count. Unknown commands and bad flags print a message plus a hint to stderr and exit 2. That's exactly how <code>linkctl</code> is built.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you handle Ctrl+C in a Go CLI?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>signal.NotifyContext</code> cancels a context on Ctrl+C; pass it to every request and exit with a non-zero code.</p>
+    <p>Create the root context with <code>signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)</code> and pass it everywhere: HTTP requests (<code>NewRequestWithContext</code>), database calls and loops checking <code>ctx.Err()</code>. On interrupt the context is cancelled, operations return <code>context.Canceled</code>, deferred cleanup runs, and the program exits non-zero (130 by convention for SIGINT). Calling <code>stop()</code> restores default handling, so a second Ctrl+C kills immediately.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What order of precedence should configuration sources have?</summary><div class="answer">
+    <p><b>Short answer:</b> flags first, then environment variables, then the config file, then defaults.</p>
+    <p>Explicit flags beat environment variables, which beat a config file, which beats built-in defaults. The most specific, most recent intent wins. Show the effective configuration in a debug or <code>config view</code> command, keep secrets out of flags, and validate the merged result once at startup with clear errors.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>When would you choose Cobra over the flag package?</summary><div class="answer">
+    <p><b>Short answer:</b> when you have many nested subcommands, or want GNU-style flags, generated help and shell completion.</p>
+    <p>Cobra fits when you have many or nested subcommands, need GNU-style flags (short <code>-v</code>, long <code>--verbose</code>, flags after arguments), want generated help, man pages and shell completion, or need persistent flags shared by a command tree (kubectl-style). For a small internal tool with a few flags, the standard <code>flag</code> package means no dependencies and less magic. Either way keep the same testable <code>Run</code> structure: Cobra commands can take injected writers via <code>SetOut</code>, <code>SetErr</code> and <code>SetArgs</code>.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you design CLI output that's good for both humans and scripts?</summary><div class="answer">
+    <p><b>Short answer:</b> readable text by default, <code>-json</code> for scripts, data on stdout and messages on stderr.</p>
+    <p>Default to concise human-readable text, colored only when stdout is a TTY and <code>NO_COLOR</code> isn't set. Offer <code>--json</code> (and maybe <code>--output=yaml|table</code>) as a stable, versioned contract. Write progress and diagnostics to stderr, and use quiet and verbose levels. Keep exit codes meaningful and documented. Never mix logs into stdout, and make the JSON one object per line for streaming outputs (NDJSON).</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you version and release a CLI used by many teams?</summary><div class="answer">
+    <p><b>Short answer:</b> semantic version tags, GoReleaser building every platform with checksums, the version stamped into the program, and a changelog.</p>
+    <p>Semantic versioning with tags. Treat flags, exit codes and JSON output as the public API: deprecate with warnings before removing. Stamp the version and commit into the binary (<code>-ldflags -X</code>, plus <code>debug.ReadBuildInfo</code>). Publish through GoReleaser in CI with checksums and signatures, plus Homebrew, scoop and container images. Optionally add an update check that respects opt-out. Keep a changelog, and test the CLI against the real API in CI.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>main</code> is a few lines. <code>Run(ctx, args, env, stdin, stdout, stderr) int</code> holds the program and is tested inside the test process.</li>
+    <li>stdout for results, stderr for messages, exit codes 0/1/2, <code>-</code> for stdin, <code>-json</code> for scripts.</li>
+    <li><code>flag</code> with a FlagSet per subcommand is enough for most tools. Cobra for big command trees.</li>
+    <li>Flags beat env, which beats config and defaults. Secrets never go in flags.</li>
+    <li>Ctrl+C cancels the context. <code>os.Exit</code> only at the end of main.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

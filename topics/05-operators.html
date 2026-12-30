@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Operators · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/bitmask.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="05-operators">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1, topic 5</p>
+  <h1>Operators</h1>
+  <p class="lede">The symbols for maths, comparing, logic and bits: why <code>7 / 2</code> is 3, how <code>&amp;&amp;</code> can skip work, why there's no <code>? :</code>, and how to pack permission flags into the bits of one number.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <table>
+    <tr><th>Group</th><th>Operators</th><th>Worth knowing</th></tr>
+    <tr><td>Maths</td><td><code>+ - * / %</code></td><td>Dividing whole numbers drops the remainder (toward zero). <code>%</code> (remainder) has the same sign as the left number. <code>+</code> also joins strings.</td></tr>
+    <tr><td>Comparing</td><td><code>== != &lt; &lt;= &gt; &gt;=</code></td><td>Both sides must be the same type. The result is a <code>bool</code>.</td></tr>
+    <tr><td>Logic</td><td><code>&amp;&amp; || !</code></td><td>Only work on <code>bool</code>. <code>&amp;&amp;</code> and <code>||</code> can skip the right side (short-circuit).</td></tr>
+    <tr><td>Bits</td><td><code>&amp; | ^ &amp;^ &lt;&lt; &gt;&gt;</code></td><td><code>&amp;^</code> (AND NOT) turns bits off. <code>^x</code> on its own flips every bit.</td></tr>
+    <tr><td>Assigning</td><td><code>= := += -= *= /= %= &amp;= |= ^= &amp;^= &lt;&lt;= &gt;&gt;=</code></td><td><code>x += 2</code> is short for <code>x = x + 2</code>.</td></tr>
+    <tr><td>Add or subtract one</td><td><code>x++ x--</code></td><td>A statement on its own line, not a value you can use. There's no <code>++x</code>.</td></tr>
+    <tr><td>Addresses</td><td><code>&amp; *</code></td><td>Get a variable's address, and follow an address to its value (Topic 12).</td></tr>
+    <tr><td>Channels</td><td><code>&lt;-</code></td><td>Send and receive (Topic 22).</td></tr>
+  </table>
+
+  <aside class="js-note"><b>In JS →</b> Go has no <code>===</code>. It doesn't need one, because Go never converts types behind your back: <code>==</code> on two different types won't even compile. There's also no <code>? :</code>, no <code>??</code>, and no "truthy" values: <code>if count</code> is an error, so write <code>if count &gt; 0</code>.</aside>
+
+  <h3>Which operator goes first (five levels)</h3>
+  <p>From first to last: <code>* / % &lt;&lt; &gt;&gt; &amp; &amp;^</code>, then <code>+ - | ^</code>, then comparisons, then <code>&amp;&amp;</code>, then <code>||</code>. Notice that <code>&lt;&lt;</code> goes at the same level as <code>*</code>, so <code>1&lt;&lt;2 + 1</code> is <code>5</code>. When in doubt, add brackets. <code>gofmt</code> gives a hint by removing the spaces around the operators that go first: <code>2+3*4</code>.</p>
+  <aside class="hook"><p>Like school maths: × and ÷ come before + and −. Go adds a few more levels, but brackets cost nothing, so add them whenever you have to stop and think.</p><p><b>Remember:</b> <code>*</code> before <code>+</code>, <code>&amp;&amp;</code> before <code>||</code>, and brackets when in doubt.</p></aside>
+
+  <h3>Short-circuit evaluation</h3>
+  <p>In <code>a &amp;&amp; b</code>, if <code>a</code> is false the answer must be false, so Go doesn't even look at <code>b</code>. In <code>a || b</code>, if <code>a</code> is true Go skips <code>b</code>. Go code relies on this all the time: <code>if user != nil &amp;&amp; user.IsAdmin</code> is safe even when <code>user</code> is nil, because <code>user.IsAdmin</code> is never reached.</p>
+  <aside class="hook"><p><code>&amp;&amp;</code> is a guard at a gate: if the first check fails, nobody behind it even gets looked at. That's why <code>p != nil &amp;&amp; p.Ready</code> is safe.</p><p><b>Remember:</b> <code>&amp;&amp;</code> stops at the first false, <code>||</code> at the first true.</p></aside>
+
+  <h3>No <code>? :</code> (ternary) operator</h3>
+  <p>Go's designers saw <code>a ? b : c</code> nested into unreadable chains, so they left it out. Write an <code>if</code> instead. A common pattern is to set a default first and change it if needed:</p>
+  <figure class="code"><pre><code class="language-go">status := "active"
+if user.DeletedAt != nil {
+	status = "deleted"
+}</code></pre></figure>
+</section>
+
+<section id="animation">
+  <h2>Animation: permission flags in one byte</h2>
+  <div class="anim" data-anim="bitmask" aria-label="Animation of bitwise operators on permission flags"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use cases</h2>
+  <div class="usecase">
+    <h3>Feature flags, permissions and pagination</h3>
+    <p><strong>Permissions as bits.</strong> An admin panel stores each team member's permissions in one small number column (<code>SMALLINT</code>), one bit per permission. Checking access is a single <code>&amp;</code>. Adding a new permission doesn't need a database change, just a new constant. The standard library uses the same idea: <code>os.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)</code>.</p>
+    <p><strong>Rounding up for pagination.</strong> "95 orders, 20 per page" needs 5 pages: <code>(total + size - 1) / size</code>, using only whole-number maths.</p>
+    <p><strong>Taking turns with <code>%</code>.</strong> A simple load balancer, or a group of workers, picks <code>servers[n % len(servers)]</code>, so request numbers 0, 1, 2, 3… cycle through the servers.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Maths</h3>
+  <figure class="code" data-src="05-operators/arithmetic/main.go"><pre><code class="language-go">// Arithmetic operators, integer division and the remainder operator.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	fmt.Println(&#34;7 / 2   =&#34;, 7/2)   // integer division truncates toward zero
+	fmt.Println(&#34;-7 / 2  =&#34;, -7/2)  // -3, not -4
+	fmt.Println(&#34;7 % 3   =&#34;, 7%3)   // remainder
+	fmt.Println(&#34;-7 % 3  =&#34;, -7%3)  // sign follows the dividend: -1
+	fmt.Println(&#34;7.0 / 2 =&#34;, 7.0/2) // floats divide normally
+	fmt.Println(&#34;2 + 3*4 =&#34;, 2+3*4) // * binds tighter than +
+	fmt.Println(&#34;1 &lt;&lt; 10 =&#34;, 1&lt;&lt;10) // shift left: multiply by 2^10
+	fmt.Println(&#34;\&#34;go\&#34; + \&#34;lang\&#34; =&#34;, &#34;go&#34;+&#34;lang&#34;)
+
+	count := 10
+	count += 5 // compound assignment: also -=, *=, /=, %=, &lt;&lt;=, &amp;= ...
+	count++    // a statement, not an expression: x := count++ won&#39;t compile
+	fmt.Println(&#34;count =&#34;, count)
+
+	// Wrap-around index with %: a round-robin load balancer
+	servers := []string{&#34;api-1&#34;, &#34;api-2&#34;, &#34;api-3&#34;}
+	for req := range 5 {
+		fmt.Printf(&#34;request %d -&gt; %s\n&#34;, req, servers[req%len(servers)])
+	}
+}
+</code></pre><pre class="output" data-run="05-operators/arithmetic">7 / 2   = 3
+-7 / 2  = -3
+7 % 3   = 1
+-7 % 3  = -1
+7.0 / 2 = 3.5
+2 + 3*4 = 14
+1 &lt;&lt; 10 = 1024
+&#34;go&#34; + &#34;lang&#34; = golang
+count = 16
+request 0 -&gt; api-1
+request 1 -&gt; api-2
+request 2 -&gt; api-3
+request 3 -&gt; api-1
+request 4 -&gt; api-2</pre></figure>
+
+  <h3>Permission flags</h3>
+  <p><code>%04b</code> prints the value in binary, padded to 4 digits.</p>
+  <figure class="code" data-src="05-operators/permissions/main.go"><pre><code class="language-go">// Bit flags: many booleans packed into one integer.
+package main
+
+import &#34;fmt&#34;
+
+type Perm uint8
+
+const (
+	Read   Perm = 1 &lt;&lt; iota // 0001
+	Write                   // 0010
+	Delete                  // 0100
+	Admin                   // 1000
+)
+
+func (p Perm) Has(flag Perm) bool { return p&amp;flag != 0 }
+
+func main() {
+	var editor Perm = Read | Write // OR sets bits
+	fmt.Printf(&#34;editor      = %04b\n&#34;, editor)
+	fmt.Println(&#34;can write?   &#34;, editor.Has(Write))
+	fmt.Println(&#34;can delete?  &#34;, editor.Has(Delete))
+
+	editor |= Delete // grant
+	fmt.Printf(&#34;+ delete    = %04b\n&#34;, editor)
+
+	editor &amp;^= Write // AND NOT (bit clear): revoke
+	fmt.Printf(&#34;- write     = %04b\n&#34;, editor)
+
+	editor ^= Admin // XOR toggles
+	fmt.Printf(&#34;toggle admin= %04b  admin? %v\n&#34;, editor, editor.Has(Admin))
+}
+</code></pre><pre class="output" data-run="05-operators/permissions">editor      = 0011
+can write?    true
+can delete?   false
++ delete    = 0111
+- write     = 0101
+toggle admin= 1101  admin? true</pre></figure>
+
+  <h3>Logic, short-circuiting and no ternary</h3>
+  <figure class="code" data-src="05-operators/logic/main.go"><pre><code class="language-go">// Comparison and logical operators; short-circuiting; Go has no ternary operator.
+package main
+
+import &#34;fmt&#34;
+
+type User struct {
+	Name    string
+	IsAdmin bool
+}
+
+func expensiveCheck() bool {
+	fmt.Println(&#34;  (expensiveCheck ran)&#34;)
+	return true
+}
+
+func main() {
+	var u *User // nil
+
+	// &amp;&amp; stops at the first false, so u.IsAdmin is never evaluated on a nil pointer.
+	if u != nil &amp;&amp; u.IsAdmin {
+		fmt.Println(&#34;admin&#34;)
+	} else {
+		fmt.Println(&#34;not an admin (and no nil-pointer panic)&#34;)
+	}
+
+	// || stops at the first true.
+	fmt.Println(&#34;true || expensiveCheck():&#34;)
+	_ = true || expensiveCheck()
+	fmt.Println(&#34;false || expensiveCheck():&#34;)
+	_ = false || expensiveCheck()
+
+	// No ternary: write an if/else (often with a default first)
+	stock := 0
+	label := &#34;in stock&#34;
+	if stock == 0 {
+		label = &#34;sold out&#34;
+	}
+	fmt.Println(&#34;label:&#34;, label)
+
+	// == works on comparable values of the SAME type
+	a, b := User{&#34;asha&#34;, false}, User{&#34;asha&#34;, false}
+	fmt.Println(&#34;structs equal:&#34;, a == b)
+}
+</code></pre><pre class="output" data-run="05-operators/logic">not an admin (and no nil-pointer panic)
+true || expensiveCheck():
+false || expensiveCheck():
+  (expensiveCheck ran)
+label: sold out
+structs equal: true</pre></figure>
+
+  <h3>Pagination maths</h3>
+  <figure class="code" data-src="05-operators/pagination/main.go"><pre><code class="language-go">// A real use of integer math: computing pages for an API response.
+package main
+
+import &#34;fmt&#34;
+
+func totalPages(totalItems, pageSize int) int {
+	// ceiling division without floats
+	return (totalItems + pageSize - 1) / pageSize
+}
+
+func offset(page, pageSize int) int { return (page - 1) * pageSize }
+
+func main() {
+	for _, n := range []int{0, 1, 20, 21, 95} {
+		fmt.Printf(&#34;%3d items, 20 per page -&gt; %d pages\n&#34;, n, totalPages(n, 20))
+	}
+	fmt.Println(&#34;page 3 starts at offset&#34;, offset(3, 20)) // SQL: LIMIT 20 OFFSET 40
+}
+</code></pre><pre class="output" data-run="05-operators/pagination">  0 items, 20 per page -&gt; 0 pages
+  1 items, 20 per page -&gt; 1 pages
+ 20 items, 20 per page -&gt; 1 pages
+ 21 items, 20 per page -&gt; 2 pages
+ 95 items, 20 per page -&gt; 5 pages
+page 3 starts at offset 40</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Dividing before converting</strong><p><code>float64(done / total)</code> is <code>0</code> whenever <code>done &lt; total</code>, because the division happens with whole numbers first. Write <code>float64(done) / float64(total)</code>.</p></div>
+  <div class="gotcha"><strong><code>%</code> with negative numbers</strong><p><code>-7 % 3</code> is <code>-1</code>, not <code>2</code>. To wrap an index that might be negative into a range, use <code>((i % n) + n) % n</code>.</p></div>
+  <div class="gotcha"><strong><code>^</code> is XOR, not "to the power of"</strong><p><code>2 ^ 10</code> is <code>8</code>. For powers of two use <code>1 &lt;&lt; 10</code>, and use <code>math.Pow</code> for floats.</p></div>
+  <div class="gotcha"><strong>Dividing a whole number by zero crashes; a float doesn't</strong><p><code>x / 0</code> with whole-number variables panics while running ("integer divide by zero"). With floats you get <code>+Inf</code> (infinity) or <code>NaN</code> (not a number). Check any divisor that comes from user input.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Add the shop's money maths. Prices already include GST, so <code>gstPart</code> works out how much of a price is GST, and <code>percentOff</code> applies a discount. Whole-number division drops the remainder (7 / 2 is 3), so <code>divRound</code> adds half the divisor first to round to the nearest paisa.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/tax.go</code>:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/tax.go"><pre><code class="language-go">package main
+
+// divRound divides a by b (b &gt; 0) and rounds to the nearest whole number.
+// A half rounds away from zero: 1.5 → 2, -1.5 → -2.
+func divRound(a, b int64) int64 {
+	if a &lt; 0 {
+		return -((-a + b/2) / b)
+	}
+	return (a + b/2) / b
+}
+
+// gstPart is the GST already inside a price. Indian shop prices include
+// GST, so for ₹118 at 18%: 118 × 18 / 118 = ₹18 of it is GST.
+func gstPart(price paise, ratePct int64) paise {
+	return paise(divRound(int64(price)*ratePct, 100+ratePct))
+}
+
+// percentOff is the price after a discount of pct percent.
+func percentOff(price paise, pct int64) paise {
+	return price - paise(divRound(int64(price)*pct, 100))
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/tax_test.go</code> and run it. The comments in the test show the rounding:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/tax_test.go"><pre><code class="language-go">package main
+
+import &#34;testing&#34;
+
+func TestGSTPart(t *testing.T) {
+	cases := []struct {
+		price paise
+		rate  int64
+		want  paise
+	}{
+		{11800, 18, 1800}, // ₹118 with 18% GST inside it: ₹18 is GST
+		{999, 18, 152},    // 152.38 rounds down
+		{118, 18, 18},
+		{1, 18, 0}, // 0.15 rounds down
+		{-11800, 18, -1800},
+	}
+	for _, c := range cases {
+		if got := gstPart(c.price, c.rate); got != c.want {
+			t.Errorf(&#34;gstPart(%d, %d) = %d, want %d&#34;, c.price, c.rate, got, c.want)
+		}
+	}
+}
+
+func TestPercentOff(t *testing.T) {
+	cases := []struct {
+		price paise
+		pct   int64
+		want  paise
+	}{
+		{999, 10, 899}, // 99.9 off rounds to 100
+		{1000, 100, 0},
+		{1000, 0, 1000},
+		{15, 10, 13}, // 1.5 off rounds half up to 2
+	}
+	for _, c := range cases {
+		if got := percentOff(c.price, c.pct); got != c.want {
+			t.Errorf(&#34;percentOff(%d, %d) = %d, want %d&#34;, c.price, c.pct, got, c.want)
+		}
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01/cmd/dukaan" data-test-run="TestGSTPart|TestPercentOff">=== RUN   TestGSTPart
+--- PASS: TestGSTPart
+=== RUN   TestPercentOff
+--- PASS: TestPercentOff
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>Does Go have a ternary operator? What do you use instead?</summary><div class="answer">
+    <p><b>Short answer:</b> no; you write an <code>if/else</code>, or set a default and change it inside an <code>if</code>.</p>
+    <p>The designers left it out because nested ternaries are hard to read. For patterns you repeat, you can write a small helper. Some codebases have a generic <code>func cond[T any](ok bool, a, b T) T</code>, but be aware that both <code>a</code> and <code>b</code> are always worked out, unlike a real ternary.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is <code>7 / 2</code> in Go? And <code>-7 / 2</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>3</code> and <code>-3</code>: dividing whole numbers drops the remainder, moving toward zero.</p>
+    <p>To get <code>3.5</code>, at least one side must be a float, for example <code>7.0/2</code> or <code>float64(a)/float64(b)</code>.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Is <code>i++</code> an expression in Go? Can you write <code>x := i++</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> no; <code>i++</code> is a statement on its own, so <code>x := i++</code> doesn't compile.</p>
+    <p><code>i++</code> and <code>i--</code> can't be used as values, and there's no <code>++i</code> form. <code>f(i++)</code> doesn't compile either. This avoids the confusing "before or after?" rules of C, C++ and JS. Write <code>i++</code> on its own line, then use <code>i</code>.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is short-circuit evaluation? Give a practical example.</summary><div class="answer">
+    <p><b>Short answer:</b> <code>&amp;&amp;</code> and <code>||</code> stop as soon as they know the answer, so the right side may never run.</p>
+    <p>With <code>&amp;&amp;</code>, if the left side is false, the right side is skipped. With <code>||</code>, if the left side is true, the right side is skipped. Practical uses: guarding against nil (<code>if u != nil &amp;&amp; u.Active</code>), doing a cheap check before an expensive one (<code>if cache.Has(k) || db.Exists(k)</code>), and checking an index is in range before using it (<code>if i &lt; len(s) &amp;&amp; s[i] == '/'</code>).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does the <code>&amp;^</code> operator do?</summary><div class="answer">
+    <p><b>Short answer:</b> it turns bits off: <code>a &amp;^ b</code> clears every bit in <code>a</code> that is set in <code>b</code>.</p>
+    <p>It's called AND NOT, or "bit clear", and it means the same as <code>a &amp; (^b)</code>. You use it to remove a flag: <code>perms &amp;^= Write</code>. Few other popular languages have this as a single operator.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How would you implement permissions using bit flags in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> give each permission one bit with <code>1 &lt;&lt; iota</code>, combine with <code>|</code>, check with <code>&amp;</code>, and remove with <code>&amp;^</code>.</p>
+    <p>Define a named unsigned type and constants: <code>type Perm uint32; const (Read Perm = 1 &lt;&lt; iota; Write; Delete)</code>. Combine with <code>|</code>. Check one with <code>p&amp;flag != 0</code>, or all of several with <code>p&amp;flag == flag</code>. Grant with <code>|=</code>, take away with <code>&amp;^=</code>. Add a <code>String()</code> method for logs. It's small to store (one number column) and fast to check. The downsides: it's harder to read, there's a maximum number of flags, and reordering the constants changes saved data.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Which values can be compared with <code>==</code> in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> booleans, numbers, strings, pointers, channels and interfaces, plus structs and arrays made only of those; not slices, maps or functions.</p>
+    <p>Slices, maps and functions can only be compared with <code>nil</code>. Comparing a struct that contains one is a compile error. Comparing two interfaces that hold slices compiles but panics while running. For slices use <code>slices.Equal</code>, for maps <code>maps.Equal</code>, and in tests <code>reflect.DeepEqual</code> or <code>cmp.Diff</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What happens when you divide by zero?</summary><div class="answer">
+    <p><b>Short answer:</b> whole numbers panic; floats give infinity or <code>NaN</code> without an error.</p>
+    <p>Dividing a whole number by a zero <em>variable</em> panics with "integer divide by zero". Dividing by a literal <code>0</code> doesn't even compile. Float division by zero follows the float standard (IEEE-754): <code>+Inf</code>, <code>-Inf</code> or <code>NaN</code>. In HTTP handlers, check inputs used as divisors (page sizes, ratios) and return a 400 Bad Request, instead of letting a panic reach your recovery middleware.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What does <code>x &amp; (x - 1)</code> do, and where is it useful?</summary><div class="answer">
+    <p><b>Short answer:</b> it turns off the lowest 1 bit of <code>x</code>; it's the classic test for "is this a power of two?".</p>
+    <p>So <code>x &gt; 0 &amp;&amp; x&amp;(x-1) == 0</code> is true only for powers of two, and repeating it counts the 1 bits (in real code use <code>bits.OnesCount</code> from <code>math/bits</code>). When a size is a power of two, you can replace <code>i % n</code> with the faster <code>i &amp; (n-1)</code>. Ring buffers, hash tables and Go's own maps use this trick to pick a bucket.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What are the rules for shift operators in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> the shift amount must be a whole number and not negative; shifting by too much gives 0 (or −1), never undefined behavior.</p>
+    <p>Since Go 1.13 the shift amount can be a signed type, but a negative amount panics while running. Shifting by the type's size or more gives 0 for <code>&lt;&lt;</code>. For <code>&gt;&gt;</code> it gives 0 for unsigned values and −1 for negative signed values (the sign is kept, an "arithmetic shift"). In C this would be undefined. A tricky rule: in <code>1 &lt;&lt; s</code>, where <code>1</code> is an untyped constant and <code>s</code> isn't a constant, the <code>1</code> takes the type it would get from its surroundings. So <code>var f float64 = 1 &lt;&lt; s</code> is a compile error. It's obscure, but it does come up in interviews.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Whole-number <code>/</code> drops the remainder (toward zero), and <code>%</code> has the sign of the left number.</li>
+    <li>No <code>===</code>, no truthy values and no ternary. Comparisons need both sides to be the same type.</li>
+    <li><code>&amp;&amp;</code> and <code>||</code> skip the right side when they already know the answer. Use that to guard against nil.</li>
+    <li><code>x++</code> is a statement. There's no <code>++x</code> and no <code>y := x++</code>.</li>
+    <li>Bit flags: <code>|</code> to set, <code>&amp;</code> to check, <code>&amp;^</code> to clear, <code>^</code> to flip.</li>
+    <li>Whole-number division by zero panics. Float division gives <code>Inf</code> or <code>NaN</code>.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex02">Power of two</a></p>
+</section>
+</main>
+</body>
+</html>

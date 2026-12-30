@@ -1,0 +1,802 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Config, Logging &amp; Graceful Shutdown · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/graceful-shutdown.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="39-config-logging">
+<main class="topic">
+<header>
+  <p class="kicker">Part 7, topic 39</p>
+  <h1>Config, Logging &amp; Graceful Shutdown</h1>
+  <p class="lede">What separates a demo from a production service: configuration that fails right away when something's wrong, structured logs you can search at 3 a.m., and shutdowns that don't drop customers' requests on every deploy.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Configuration (12-factor style)</h3>
+  <ul>
+    <li>Read config from <strong>environment variables</strong> (set by Kubernetes, Docker or systemd), with command-line flags to override things locally. Keep secrets in a secret manager that hands them over as env vars or files, never in the repo.</li>
+    <li>Read everything into one typed <code>Config</code> struct <strong>at startup</strong>, check it, and report <em>all</em> the problems at once (<code>errors.Join</code>). Refuse to start on bad config, instead of failing on the first request.</li>
+    <li>Pass the config (or just the parts each component needs) in explicitly. Don't call <code>os.Getenv</code> deep inside handlers.</li>
+    <li>Make secrets impossible to log: a <code>Secret</code> type with <code>LogValue</code>/<code>String</code> methods that print <code>[REDACTED]</code>.</li>
+  </ul>
+  <aside class="hook"><p>Config from the environment is a hotel key card. The same room (your program) opens for whoever holds the card, set up at the front desk (Docker, Kubernetes). You never rebuild the door to let a new guest in.</p><p><b>Remember:</b> Read every setting once at startup into one typed struct, and fail fast on bad values.</p></aside>
+
+  <h3>Structured logging with <code>log/slog</code> (Go 1.21+)</h3>
+  <p><em>Structured</em> logs are lines made of named fields (like <code>order_id=42</code>) instead of free text, so tools can search and filter them.</p>
+  <table>
+    <tr><th>Feature</th><th>How</th></tr>
+    <tr><td>Levels</td><td><code>Debug</code>, <code>Info</code>, <code>Warn</code>, <code>Error</code>. A <code>slog.LevelVar</code> lets you change the level while the program runs.</td></tr>
+    <tr><td>JSON for machines, text for people</td><td><code>slog.NewJSONHandler</code> in production (sent to Loki, Elasticsearch or Cloud Logging), <code>NewTextHandler</code> on your machine.</td></tr>
+    <tr><td>Key-value fields</td><td><code>log.Info("order created", "order_id", id)</code>, or typed <code>slog.Int(…)</code> to avoid allocations.</td></tr>
+    <tr><td>Child loggers</td><td><code>log.With("service", "orders")</code> adds fields to every line. <code>WithGroup("payment")</code> nests them.</td></tr>
+    <tr><td>Request context</td><td><code>log.InfoContext(ctx, …)</code>, plus a handler wrapper that adds the request or trace ID from <code>ctx</code>.</td></tr>
+    <tr><td>Hiding and reshaping fields</td><td><code>LogValuer</code> on your types, <code>HandlerOptions.ReplaceAttr</code> for rules that apply everywhere.</td></tr>
+    <tr><td>Silence in tests</td><td><code>slog.New(slog.DiscardHandler)</code> (Go 1.24).</td></tr>
+  </table>
+  <p><strong>Never log</strong> passwords, tokens, API keys, full card numbers, or personal data you don't need (emails, phone numbers, addresses). Logs get copied to many systems and kept for a long time.</p>
+
+  <h3>Graceful shutdown</h3>
+  <p>A <em>graceful</em> shutdown finishes the work in progress before the program exits:</p>
+  <ol>
+    <li><code>ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, os.Interrupt)</code> turns the stop signal into <code>ctx.Done()</code>.</li>
+    <li>Fail the readiness check (<code>/readyz</code> → 503), and maybe wait a few seconds, so load balancers stop sending you traffic.</li>
+    <li><code>srv.Shutdown(timeoutCtx)</code> stops taking new connections, closes idle ones, and waits for running requests. <code>srv.Close()</code> is the hard stop if the time runs out.</li>
+    <li>Stop background workers (cancel their context, wait on a WaitGroup), then close the database pool, message consumers and telemetry exporters.</li>
+    <li>Exit before the platform's grace period runs out (Kubernetes' default is 30s).</li>
+  </ol>
+  <aside class="hook"><p>A graceful shutdown is closing a shop at night. Turn the sign to "closed" (readiness fails), let the people inside finish paying (<code>Shutdown</code> waits), then lock the till and the door (close the database). Pulling the plug mid-sale is what you're avoiding.</p><p><b>Remember:</b> Drain → Shutdown with a timeout → close resources, in that order.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> <code>process.env</code> plus <code>dotenv</code> becomes <code>os.Getenv</code>/<code>LookupEnv</code> plus a typed config struct. The JSON logging that pino or winston give you comes from <code>slog.NewJSONHandler</code> in the standard library. <code>process.on("SIGTERM", …)</code> with <code>server.close()</code> becomes <code>signal.NotifyContext</code> plus <code>srv.Shutdown(ctx)</code>, and Go's version waits for running requests by default.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: a graceful shutdown during a deploy</h2>
+  <div class="anim" data-anim="graceful-shutdown" aria-label="Animation of a service receiving SIGTERM, failing readiness, draining in-flight requests, closing the database pool and exiting"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Deploys with no downtime on Kubernetes</h3>
+    <p>A payments API caused a burst of 502s and "connection reset" errors in the mobile app on every deploy: about 40 failed checkouts each time. The program exited the moment it got SIGTERM, killing the requests it was handling. The fix:</p>
+    <ul>
+      <li><code>signal.NotifyContext</code> for SIGTERM. The readiness check fails straight away, then the service sleeps 5 seconds (a <code>preStop</code> hook would also work), so Kubernetes and the load balancer stop sending new requests.</li>
+      <li><code>srv.Shutdown</code> with a 20-second deadline, inside the pod's 30-second <code>terminationGracePeriodSeconds</code>. Then the queue consumer stops, and the database pool closes.</li>
+      <li>Config moved to one checked struct. A typo in <code>SHUTDOWN_TIMEOUT</code> now stops the first new pod at startup, instead of breaking traffic.</li>
+      <li>Logs became JSON with <code>request_id</code> on every line, and a <code>Secret</code> type keeps the database URL out of the startup logs.</li>
+    </ul>
+    <p>Deploys now fail zero requests.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Config: env, flags, checking, hiding secrets</h3>
+  <figure class="code" data-src="39-config-logging/config/main.go"><pre><code class="language-go">// 12-factor config: read from the environment (flags can override), apply
+// defaults, validate everything at startup, and never print secrets.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;flag&#34;
+	&#34;fmt&#34;
+	&#34;log/slog&#34;
+	&#34;net/url&#34;
+	&#34;os&#34;
+	&#34;strconv&#34;
+	&#34;time&#34;
+)
+
+type Secret string
+
+// LogValue makes slog print a placeholder; String covers fmt.
+func (Secret) LogValue() slog.Value { return slog.StringValue(&#34;[REDACTED]&#34;) }
+func (Secret) String() string       { return &#34;[REDACTED]&#34; }
+
+type Config struct {
+	Addr            string
+	DatabaseURL     Secret
+	LogLevel        slog.Level
+	ShutdownTimeout time.Duration
+	MaxBodyBytes    int64
+}
+
+func Load(args []string, getenv func(string) string) (Config, error) {
+	env := func(key, def string) string {
+		if v := getenv(key); v != &#34;&#34; {
+			return v
+		}
+		return def
+	}
+	var errs []error
+	cfg := Config{Addr: env(&#34;ADDR&#34;, &#34;:8080&#34;), DatabaseURL: Secret(getenv(&#34;DATABASE_URL&#34;))}
+
+	if err := cfg.LogLevel.UnmarshalText([]byte(env(&#34;LOG_LEVEL&#34;, &#34;info&#34;))); err != nil {
+		errs = append(errs, fmt.Errorf(&#34;LOG_LEVEL: %w&#34;, err))
+	}
+	d, err := time.ParseDuration(env(&#34;SHUTDOWN_TIMEOUT&#34;, &#34;20s&#34;))
+	if err != nil || d &lt;= 0 {
+		errs = append(errs, fmt.Errorf(&#34;SHUTDOWN_TIMEOUT: want a positive duration like 20s&#34;))
+	}
+	cfg.ShutdownTimeout = d
+	n, err := strconv.ParseInt(env(&#34;MAX_BODY_BYTES&#34;, &#34;1048576&#34;), 10, 64)
+	if err != nil || n &lt;= 0 {
+		errs = append(errs, fmt.Errorf(&#34;MAX_BODY_BYTES: want a positive integer&#34;))
+	}
+	cfg.MaxBodyBytes = n
+	if cfg.DatabaseURL == &#34;&#34; {
+		errs = append(errs, errors.New(&#34;DATABASE_URL: required&#34;))
+	} else if u, err := url.Parse(string(cfg.DatabaseURL)); err != nil || u.Scheme != &#34;postgres&#34; {
+		errs = append(errs, errors.New(&#34;DATABASE_URL: must be a postgres:// URL&#34;))
+	}
+
+	// Flags win over env for local overrides: ./api -addr :9090
+	fs := flag.NewFlagSet(&#34;api&#34;, flag.ContinueOnError)
+	fs.StringVar(&amp;cfg.Addr, &#34;addr&#34;, cfg.Addr, &#34;listen address&#34;)
+	if err := fs.Parse(args); err != nil {
+		errs = append(errs, err)
+	}
+	return cfg, errors.Join(errs...) // report every problem at once
+}
+
+func main() {
+	good := map[string]string{&#34;DATABASE_URL&#34;: &#34;postgres://app:hunter2@db:5432/shop&#34;, &#34;LOG_LEVEL&#34;: &#34;debug&#34;}
+	cfg, err := Load([]string{&#34;-addr&#34;, &#34;:9090&#34;}, func(k string) string { return good[k] })
+	fmt.Printf(&#34;config: %+v\nerr: %v\n\n&#34;, cfg, err)
+
+	bad := map[string]string{&#34;LOG_LEVEL&#34;: &#34;loud&#34;, &#34;SHUTDOWN_TIMEOUT&#34;: &#34;soon&#34;}
+	_, err = Load(nil, func(k string) string { return bad[k] })
+	fmt.Printf(&#34;startup refused:\n%v\n&#34;, err)
+	if err != nil {
+		os.Exit(0) // a real service would exit 1 here: fail fast, before taking traffic
+	}
+}
+</code></pre><pre class="output" data-run="39-config-logging/config">config: {Addr::9090 DatabaseURL:[REDACTED] LogLevel:DEBUG ShutdownTimeout:20s MaxBodyBytes:1048576}
+err: &lt;nil&gt;
+
+startup refused:
+LOG_LEVEL: slog: level string &#34;loud&#34;: unknown name
+SHUTDOWN_TIMEOUT: want a positive duration like 20s
+DATABASE_URL: required</pre></figure>
+
+  <h3><code>log/slog</code> set up for production</h3>
+  <figure class="code" data-src="39-config-logging/slog/main.go"><pre><code class="language-go">// Structured logging with log/slog: levels, JSON output, attributes, child
+// loggers, request-scoped values from the context, and redaction.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;log/slog&#34;
+	&#34;os&#34;
+)
+
+type ctxKey struct{}
+
+// ContextHandler adds the request ID stored in the context to every record.
+type ContextHandler struct{ slog.Handler }
+
+func (h ContextHandler) Handle(ctx context.Context, r slog.Record) error {
+	if id, ok := ctx.Value(ctxKey{}).(string); ok {
+		r.AddAttrs(slog.String(&#34;request_id&#34;, id))
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+func (h ContextHandler) WithAttrs(as []slog.Attr) slog.Handler {
+	return ContextHandler{h.Handler.WithAttrs(as)}
+}
+func (h ContextHandler) WithGroup(name string) slog.Handler {
+	return ContextHandler{h.Handler.WithGroup(name)}
+}
+
+type User struct {
+	ID       string
+	Email    string
+	Password string
+}
+
+// LogValue controls how a User appears in logs: never the password, and
+// only part of the email (personal data).
+func (u User) LogValue() slog.Value {
+	return slog.GroupValue(slog.String(&#34;id&#34;, u.ID), slog.String(&#34;email_domain&#34;, domain(u.Email)))
+}
+
+func domain(email string) string {
+	for i := range email {
+		if email[i] == &#39;@&#39; {
+			return email[i+1:]
+		}
+	}
+	return &#34;&#34;
+}
+
+func main() {
+	level := new(slog.LevelVar) // can be changed at runtime, e.g. from an admin endpoint
+	level.Set(slog.LevelInfo)
+
+	base := slog.NewJSONHandler(os.Stdout, &amp;slog.HandlerOptions{
+		Level: level,
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey &amp;&amp; len(groups) == 0 {
+				return slog.Attr{} // dropped so this demo&#39;s output is stable
+			}
+			return a
+		},
+	})
+	log := slog.New(ContextHandler{base}).With(&#34;service&#34;, &#34;orders&#34;, &#34;version&#34;, &#34;1.8.2&#34;)
+
+	log.Info(&#34;server starting&#34;, &#34;addr&#34;, &#34;:8080&#34;)
+	log.Debug(&#34;not shown: level is info&#34;)
+
+	ctx := context.WithValue(context.Background(), ctxKey{}, &#34;req-7f3a&#34;)
+	log.InfoContext(ctx, &#34;order created&#34;,
+		&#34;order_id&#34;, &#34;A1&#34;, &#34;total_paise&#34;, 149900,
+		slog.Group(&#34;customer&#34;, &#34;tier&#34;, &#34;gold&#34;, &#34;country&#34;, &#34;IN&#34;))
+
+	u := User{ID: &#34;u_42&#34;, Email: &#34;asha@example.com&#34;, Password: &#34;hunter2&#34;}
+	log.WarnContext(ctx, &#34;payment retry&#34;, &#34;user&#34;, u, &#34;attempt&#34;, 2)
+
+	level.Set(slog.LevelDebug) // turn on debug logs without a restart
+	log.Debug(&#34;cache miss&#34;, &#34;key&#34;, &#34;product:42&#34;)
+
+	payments := log.WithGroup(&#34;payment&#34;) // child logger: every attr nested under &#34;payment&#34;
+	payments.ErrorContext(ctx, &#34;gateway timeout&#34;, &#34;provider&#34;, &#34;card-gateway&#34;, &#34;timeout_ms&#34;, 3000)
+
+	quiet := slog.New(slog.DiscardHandler) // Go 1.24+: a logger that drops everything (tests)
+	quiet.Error(&#34;never printed&#34;)
+}
+</code></pre><pre class="output" data-run="39-config-logging/slog">{&#34;level&#34;:&#34;INFO&#34;,&#34;msg&#34;:&#34;server starting&#34;,&#34;service&#34;:&#34;orders&#34;,&#34;version&#34;:&#34;1.8.2&#34;,&#34;addr&#34;:&#34;:8080&#34;}
+{&#34;level&#34;:&#34;INFO&#34;,&#34;msg&#34;:&#34;order created&#34;,&#34;service&#34;:&#34;orders&#34;,&#34;version&#34;:&#34;1.8.2&#34;,&#34;order_id&#34;:&#34;A1&#34;,&#34;total_paise&#34;:149900,&#34;customer&#34;:{&#34;tier&#34;:&#34;gold&#34;,&#34;country&#34;:&#34;IN&#34;},&#34;request_id&#34;:&#34;req-7f3a&#34;}
+{&#34;level&#34;:&#34;WARN&#34;,&#34;msg&#34;:&#34;payment retry&#34;,&#34;service&#34;:&#34;orders&#34;,&#34;version&#34;:&#34;1.8.2&#34;,&#34;user&#34;:{&#34;id&#34;:&#34;u_42&#34;,&#34;email_domain&#34;:&#34;example.com&#34;},&#34;attempt&#34;:2,&#34;request_id&#34;:&#34;req-7f3a&#34;}
+{&#34;level&#34;:&#34;DEBUG&#34;,&#34;msg&#34;:&#34;cache miss&#34;,&#34;service&#34;:&#34;orders&#34;,&#34;version&#34;:&#34;1.8.2&#34;,&#34;key&#34;:&#34;product:42&#34;}
+{&#34;level&#34;:&#34;ERROR&#34;,&#34;msg&#34;:&#34;gateway timeout&#34;,&#34;service&#34;:&#34;orders&#34;,&#34;version&#34;:&#34;1.8.2&#34;,&#34;payment&#34;:{&#34;provider&#34;:&#34;card-gateway&#34;,&#34;timeout_ms&#34;:3000,&#34;request_id&#34;:&#34;req-7f3a&#34;}}</pre></figure>
+  <ul>
+    <li>The demo drops the <code>time</code> field so its output is the same every run. Real logs keep it.</li>
+    <li>The password never appears, and <code>User.LogValue</code> cuts the email down to its domain.</li>
+    <li>In the last line, <code>request_id</code> ended up <em>inside</em> the <code>payment</code> group: fields added in <code>Handle</code> join whichever group is open. Production context handlers often add these fields before groups are applied, or use a handler library that keeps them at the top level.</li>
+  </ul>
+
+  <h3>Graceful shutdown with a request still running</h3>
+  <figure class="code" data-src="39-config-logging/shutdown/main.go"><pre><code class="language-go">// Graceful shutdown: on SIGTERM, fail readiness, stop accepting connections,
+// let in-flight requests finish (with a deadline), then close resources.
+// The demo sends SIGTERM to itself while a slow request is in progress.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;net&#34;
+	&#34;net/http&#34;
+	&#34;os&#34;
+	&#34;os/signal&#34;
+	&#34;sync&#34;
+	&#34;sync/atomic&#34;
+	&#34;syscall&#34;
+	&#34;time&#34;
+)
+
+var (
+	mu  sync.Mutex
+	seq int
+)
+
+func event(format string, args ...any) {
+	mu.Lock()
+	defer mu.Unlock()
+	seq++
+	fmt.Printf(&#34;%d. %s\n&#34;, seq, fmt.Sprintf(format, args...))
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
+	var ready atomic.Bool
+	ready.Store(true)
+	started := make(chan struct{})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(&#34;GET /readyz&#34;, func(w http.ResponseWriter, r *http.Request) {
+		if !ready.Load() {
+			http.Error(w, &#34;shutting down&#34;, http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, &#34;ok&#34;)
+	})
+	mux.HandleFunc(&#34;GET /report&#34;, func(w http.ResponseWriter, r *http.Request) {
+		event(&#34;slow request started&#34;)
+		close(started)
+		time.Sleep(400 * time.Millisecond) // work that must not be cut off
+		fmt.Fprint(w, &#34;report done&#34;)
+	})
+
+	ln, err := net.Listen(&#34;tcp&#34;, &#34;127.0.0.1:0&#34;) // random free port (not printed)
+	if err != nil {
+		panic(err)
+	}
+	srv := &amp;http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	serveErr := make(chan error, 1)
+	go func() { serveErr &lt;- srv.Serve(ln) }()
+	base := &#34;http://&#34; + ln.Addr().String()
+
+	// A client request that is in flight when the signal arrives.
+	clientDone := make(chan string)
+	go func() {
+		resp, err := http.Get(base + &#34;/report&#34;)
+		if err != nil {
+			clientDone &lt;- &#34;error: &#34; + err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		clientDone &lt;- resp.Status
+	}()
+
+	&lt;-started
+	syscall.Kill(os.Getpid(), syscall.SIGTERM) // what Kubernetes does on a rollout
+
+	&lt;-ctx.Done()
+	event(&#34;SIGTERM received&#34;)
+	ready.Store(false)
+	event(&#34;readiness now fails, so the load balancer stops sending traffic&#34;)
+	// Real services often sleep a few seconds here so load balancers notice.
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	event(&#34;Shutdown: closing listeners, waiting for in-flight requests&#34;)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		event(&#34;forced close after timeout: %v&#34;, err)
+		srv.Close()
+	}
+	event(&#34;in-flight client got: %s&#34;, &lt;-clientDone)
+	event(&#34;Serve returned http.ErrServerClosed: %v&#34;, errors.Is(&lt;-serveErr, http.ErrServerClosed))
+
+	_, err = net.DialTimeout(&#34;tcp&#34;, ln.Addr().String(), time.Second)
+	event(&#34;new connections refused: %v&#34;, err != nil)
+	event(&#34;closing database pool, flushing logs and traces&#34;)
+	event(&#34;exit 0&#34;)
+}
+</code></pre><pre class="output" data-run="39-config-logging/shutdown">1. slow request started
+2. SIGTERM received
+3. readiness now fails, so the load balancer stops sending traffic
+4. Shutdown: closing listeners, waiting for in-flight requests
+5. in-flight client got: 200 OK
+6. Serve returned http.ErrServerClosed: true
+7. new connections refused: true
+8. closing database pool, flushing logs and traces
+9. exit 0</pre></figure>
+  <p>The request that was running when SIGTERM arrived still got <code>200 OK</code>. Without a graceful shutdown, it would have been a connection reset.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong><code>log.Fatal</code> skips cleanup</strong><p><code>log.Fatal</code> and <code>os.Exit</code> exit immediately, so deferred functions don't run (nothing is flushed or closed). Return errors up to <code>main</code>, and exit once, after cleaning up.</p></div>
+  <div class="gotcha"><strong>Treating <code>ErrServerClosed</code> as a failure</strong><p><code>ListenAndServe</code> returns <code>http.ErrServerClosed</code> after <code>Shutdown</code>. That means success. Treating it as a fatal error (or exiting early because of it) cuts the shutdown short.</p></div>
+  <div class="gotcha"><strong>Shutdown doesn't cover hijacked or long-lived connections</strong><p><code>Shutdown</code> doesn't track WebSockets and streams. Use <code>RegisterOnShutdown</code> to tell them to close, and give streaming handlers a context that's cancelled on shutdown.</p></div>
+  <div class="gotcha"><strong>Logging secrets with <code>%+v</code></strong><p>Printing a whole config or request struct leaks passwords and tokens. Use types that hide themselves, and log only the fields you need.</p></div>
+  <div class="gotcha"><strong>A timeout longer than the grace period</strong><p>A 60-second shutdown timeout in a pod with a 30-second grace period means a forced kill (SIGKILL) at 30 seconds, so the shutdown never finishes. Keep the timeout below the grace period.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>The shop is still hard-wired: port 8080, memory store only, plain text logs, and Ctrl+C kills requests mid-way. Make it configurable from environment variables, log as JSON, and shut down cleanly.</p>
+  <ol class="build-files">
+    <li>Add <code>config/config.go</code>. <code>Load</code> takes the lookup function instead of calling <code>os.Getenv</code> itself, so tests can pass any settings without touching the real environment. Every problem is reported at once with <code>errors.Join</code>:
+      <figure class="code" data-src="shop/part-07/config/config.go"><pre><code class="language-go">// Package config reads the shop&#39;s settings from environment variables.
+package config
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;log/slog&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/internal/memlimit&#34;
+)
+
+// Config is every setting, already checked. An empty DatabaseURL means
+// &#34;use the memory store&#34;; an empty RedisURL means &#34;no cache&#34;.
+type Config struct {
+	Addr            string        // DUKAAN_ADDR, default &#34;:8080&#34;
+	DatabaseURL     string        // DUKAAN_DATABASE_URL
+	RedisURL        string        // DUKAAN_REDIS_URL
+	LogLevel        slog.Level    // DUKAAN_LOG_LEVEL: debug, info, warn or error
+	ShutdownTimeout time.Duration // DUKAAN_SHUTDOWN_TIMEOUT, default &#34;20s&#34;
+	MetricsAddr     string        // DUKAAN_METRICS_ADDR, default &#34;:9090&#34; (used from Topic 47)
+	MemoryLimit     string        // DUKAAN_MEMORY_LIMIT, e.g. &#34;256MiB&#34;
+}
+
+// Load reads the settings through getenv (os.Getenv in main, a map in
+// tests) and reports every bad value at once, so one restart fixes them
+// all. Starting with a bad setting is worse than not starting.
+func Load(getenv func(string) string) (Config, error) {
+	or := func(name, def string) string {
+		if v := getenv(name); v != &#34;&#34; {
+			return v
+		}
+		return def
+	}
+	c := Config{
+		Addr:        or(&#34;DUKAAN_ADDR&#34;, &#34;:8080&#34;),
+		DatabaseURL: getenv(&#34;DUKAAN_DATABASE_URL&#34;),
+		RedisURL:    getenv(&#34;DUKAAN_REDIS_URL&#34;),
+		MetricsAddr: or(&#34;DUKAAN_METRICS_ADDR&#34;, &#34;:9090&#34;),
+		MemoryLimit: getenv(&#34;DUKAAN_MEMORY_LIMIT&#34;),
+	}
+	var errs []error
+	if err := c.LogLevel.UnmarshalText([]byte(or(&#34;DUKAAN_LOG_LEVEL&#34;, &#34;info&#34;))); err != nil {
+		errs = append(errs, fmt.Errorf(&#34;DUKAAN_LOG_LEVEL: want debug, info, warn or error&#34;))
+	}
+	d, err := time.ParseDuration(or(&#34;DUKAAN_SHUTDOWN_TIMEOUT&#34;, &#34;20s&#34;))
+	if err != nil || d &lt;= 0 {
+		errs = append(errs, fmt.Errorf(&#34;DUKAAN_SHUTDOWN_TIMEOUT: want a positive duration like 20s&#34;))
+	}
+	c.ShutdownTimeout = d
+	if _, err := memlimit.Parse(c.MemoryLimit); err != nil {
+		errs = append(errs, fmt.Errorf(&#34;DUKAAN_MEMORY_LIMIT: %w&#34;, err))
+	}
+	return c, errors.Join(errs...)
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/config/config_test.go"><pre><code class="language-go">package config
+
+import (
+	&#34;log/slog&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+)
+
+func env(kv ...string) func(string) string {
+	m := map[string]string{}
+	for i := 0; i+1 &lt; len(kv); i += 2 {
+		m[kv[i]] = kv[i+1]
+	}
+	return func(k string) string { return m[k] }
+}
+
+func TestDefaults(t *testing.T) {
+	c, err := Load(env())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Config{Addr: &#34;:8080&#34;, LogLevel: slog.LevelInfo, ShutdownTimeout: 20 * time.Second, MetricsAddr: &#34;:9090&#34;}
+	if c != want {
+		t.Errorf(&#34;defaults = %+v, want %+v&#34;, c, want)
+	}
+}
+
+func TestAllSet(t *testing.T) {
+	c, err := Load(env(&#34;DUKAAN_ADDR&#34;, &#34;:9000&#34;, &#34;DUKAAN_DATABASE_URL&#34;, &#34;postgres://x&#34;, &#34;DUKAAN_REDIS_URL&#34;, &#34;redis://y&#34;,
+		&#34;DUKAAN_LOG_LEVEL&#34;, &#34;debug&#34;, &#34;DUKAAN_SHUTDOWN_TIMEOUT&#34;, &#34;5s&#34;, &#34;DUKAAN_MEMORY_LIMIT&#34;, &#34;256MiB&#34;))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Addr != &#34;:9000&#34; || c.DatabaseURL != &#34;postgres://x&#34; || c.RedisURL != &#34;redis://y&#34; || c.LogLevel != slog.LevelDebug || c.ShutdownTimeout != 5*time.Second || c.MemoryLimit != &#34;256MiB&#34; {
+		t.Errorf(&#34;config = %+v&#34;, c)
+	}
+}
+
+func TestBadValues(t *testing.T) {
+	_, err := Load(env(&#34;DUKAAN_SHUTDOWN_TIMEOUT&#34;, &#34;soon&#34;, &#34;DUKAAN_LOG_LEVEL&#34;, &#34;loud&#34;, &#34;DUKAAN_MEMORY_LIMIT&#34;, &#34;12XB&#34;))
+	if err == nil {
+		t.Fatal(&#34;want an error&#34;)
+	}
+	// Every mistake is reported at once, each naming its variable.
+	for _, name := range []string{&#34;DUKAAN_SHUTDOWN_TIMEOUT&#34;, &#34;DUKAAN_LOG_LEVEL&#34;, &#34;DUKAAN_MEMORY_LIMIT&#34;} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf(&#34;error %q doesn&#39;t name %s&#34;, err, name)
+		}
+	}
+	if _, err := Load(env(&#34;DUKAAN_SHUTDOWN_TIMEOUT&#34;, &#34;-1s&#34;)); err == nil {
+		t.Error(&#34;negative timeout: want an error&#34;)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/config" data-test-run="TestDefaults|TestAllSet|TestBadValues">=== RUN   TestDefaults
+--- PASS: TestDefaults
+=== RUN   TestAllSet
+--- PASS: TestAllSet
+=== RUN   TestBadValues
+--- PASS: TestBadValues
+PASS
+ok  	github.com/you/dukaan/config</pre></figure></li>
+    <li>Add <code>httpapi/health.go</code>. <code>/readyz</code> answers "should you send me traffic?": no while shutting down, and no if the database doesn't answer. (<code>/healthz</code> only says the program is alive.)
+      <figure class="code" data-src="shop/part-07/httpapi/health.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;context&#34;
+	&#34;net/http&#34;
+	&#34;sync/atomic&#34;
+	&#34;time&#34;
+)
+
+// Health answers GET /readyz: &#34;send me traffic?&#34; It&#39;s different from
+// /healthz (&#34;am I alive?&#34;): a shop that&#39;s shutting down, or has lost its
+// database, is alive but not ready.
+type Health struct {
+	// Ping checks the database, if there is one.
+	Ping func(ctx context.Context) error
+
+	draining atomic.Bool // set from the shutdown goroutine, read by every request
+}
+
+// Drain marks the shop as shutting down: /readyz fails from now on, so
+// the load balancer stops sending new requests here.
+func (h *Health) Drain() { h.draining.Store(true) }
+
+func (h *Health) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.draining.Load() {
+		writeProblem(w, http.StatusServiceUnavailable, &#34;shutting down&#34;)
+		return
+	}
+	if h.Ping != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := h.Ping(ctx); err != nil {
+			writeProblem(w, http.StatusServiceUnavailable, &#34;database unreachable&#34;)
+			return
+		}
+	}
+	w.Write([]byte(&#34;ready\n&#34;))
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/httpapi/health_test.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;testing&#34;
+)
+
+func TestReadyzFailsWhenDraining(t *testing.T) {
+	h := &amp;Health{}
+	get := func() int {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(&#34;GET&#34;, &#34;/readyz&#34;, nil))
+		return w.Code
+	}
+	if got := get(); got != http.StatusOK {
+		t.Fatalf(&#34;ready = %d, want 200&#34;, got)
+	}
+	h.Drain() // shutdown has started: the load balancer must stop sending traffic
+	if got := get(); got != http.StatusServiceUnavailable {
+		t.Errorf(&#34;draining = %d, want 503&#34;, got)
+	}
+}
+
+func TestReadyzChecksDatabase(t *testing.T) {
+	h := &amp;Health{Ping: func(context.Context) error { return errors.New(&#34;connection refused&#34;) }}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(&#34;GET&#34;, &#34;/readyz&#34;, nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf(&#34;database down = %d, want 503&#34;, w.Code)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/httpapi" data-test-run="TestReadyzFailsWhenDraining|TestReadyzChecksDatabase">=== RUN   TestReadyzFailsWhenDraining
+--- PASS: TestReadyzFailsWhenDraining
+=== RUN   TestReadyzChecksDatabase
+--- PASS: TestReadyzChecksDatabase
+PASS
+ok  	github.com/you/dukaan/httpapi</pre></figure></li>
+    <li>Replace <code>cmd/dukaan/main.go</code>. Everything happens in <code>run</code>, which returns errors instead of calling <code>log.Fatal</code>, so deferred clean-up always runs. With <code>DUKAAN_DATABASE_URL</code> set it uses Postgres (and runs the migrations), and otherwise the memory store. Topic 45 adds the cache and the receipt worker:
+      <figure class="code" data-file="shop/part-07/cmd/dukaan/main.go"><pre><code class="language-go">// Command dukaan is the online shop backend you build through the guide.
+package main
+
+import (
+	&quot;context&quot;
+	_ &quot;embed&quot;
+	&quot;errors&quot;
+	&quot;fmt&quot;
+	&quot;log/slog&quot;
+	&quot;net/http&quot;
+	&quot;os&quot;
+	&quot;os/signal&quot;
+	&quot;strings&quot;
+	&quot;syscall&quot;
+	&quot;time&quot;
+
+	&quot;github.com/jackc/pgx/v5/pgxpool&quot;
+
+	&quot;github.com/you/dukaan/catalog&quot;
+	&quot;github.com/you/dukaan/checkout&quot;
+	&quot;github.com/you/dukaan/config&quot;
+	&quot;github.com/you/dukaan/httpapi&quot;
+	&quot;github.com/you/dukaan/internal/memlimit&quot;
+	&quot;github.com/you/dukaan/internal/runtimeinfo&quot;
+	&quot;github.com/you/dukaan/memstore&quot;
+	&quot;github.com/you/dukaan/payment&quot;
+	&quot;github.com/you/dukaan/pgstore&quot;
+)
+
+// The catalog file is built into the program (Topic 51 explains embed).
+// It fills the memory store when there&#x27;s no database.
+//
+//go:embed catalog.csv
+var catalogCSV string
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, &quot;dukaan:&quot;, err)
+		os.Exit(1)
+	}
+}
+
+// run is main with errors: every failure returns, so deferred clean-up
+// always runs. os.Exit would skip it.
+func run() error {
+	cfg, err := config.Load(os.Getenv)
+	if err != nil {
+		return err
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stderr, &amp;slog.HandlerOptions{Level: cfg.LogLevel}))
+	if err := memlimit.Apply(cfg.MemoryLimit); err != nil {
+		return err
+	}
+	log.Info(welcome(), &quot;runtime&quot;, runtimeinfo.Describe())
+
+	// ctx is cancelled on Ctrl+C or SIGTERM (what Docker and Kubernetes send).
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	store, ping, closeStore, err := openStore(ctx, cfg, log)
+	if err != nil {
+		return err
+	}
+	defer closeStore()
+
+	svc := &amp;checkout.Service{Store: store, Payments: &amp;payment.Fake{}}
+	health := &amp;httpapi.Health{Ping: ping}
+	mux := http.NewServeMux()
+	mux.Handle(&quot;GET /readyz&quot;, health)
+	mux.Handle(&quot;/&quot;, httpapi.New(svc, store, log))
+
+	srv := &amp;http.Server{
+		Addr:              cfg.Addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr &lt;- srv.ListenAndServe() }()
+	log.Info(&quot;listening&quot;, &quot;addr&quot;, cfg.Addr)
+
+	select {
+	case err := &lt;-serveErr:
+		return err // the port was taken, for example
+	case &lt;-ctx.Done():
+	}
+
+	// Stop being &quot;ready&quot; so the load balancer sends no new requests,
+	// finish the requests in flight, then (deferred) close the database.
+	log.Info(&quot;shutting down&quot;, &quot;timeout&quot;, cfg.ShutdownTimeout)
+	health.Drain()
+	sctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(sctx); err != nil {
+		return fmt.Errorf(&quot;shutdown: %w&quot;, err)
+	}
+	if err := &lt;-serveErr; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	log.Info(&quot;stopped cleanly&quot;)
+	return nil
+}
+
+// openStore connects to Postgres when DUKAAN_DATABASE_URL is set, and
+// otherwise fills a memory store from the built-in catalog.
+func openStore(ctx context.Context, cfg config.Config, log *slog.Logger) (httpapi.Store, func(context.Context) error, func(), error) {
+	if cfg.DatabaseURL == &quot;&quot; {
+		items, err := catalog.ParseCSV(strings.NewReader(catalogCSV))
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		log.Warn(&quot;no DUKAAN_DATABASE_URL: using the memory store; everything is lost on restart&quot;)
+		return memstore.New(items...), nil, func() {}, nil
+	}
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf(&quot;database: %w&quot;, err)
+	}
+	if err := pgstore.Migrate(ctx, pool); err != nil {
+		pool.Close()
+		return nil, nil, nil, err
+	}
+	log.Info(&quot;connected to Postgres&quot;, &quot;max_conns&quot;, pool.Config().MaxConns)
+	return pgstore.New(pool), pool.Ping, pool.Close, nil
+}
+</code></pre></figure></li>
+    <li>Run it, call it once, then press Ctrl+C. Each log line is one JSON object (shortened here):
+      <figure class="code"><pre><code class="language-sh">$ DUKAAN_ADDR=localhost:8080 go run ./cmd/dukaan
+{&quot;level&quot;:&quot;INFO&quot;,&quot;msg&quot;:&quot;dukaan 0.1.0 is open for orders&quot;,&quot;runtime&quot;:&quot;…&quot;}
+{&quot;level&quot;:&quot;WARN&quot;,&quot;msg&quot;:&quot;no DUKAAN_DATABASE_URL: using the memory store; everything is lost on restart&quot;}
+{&quot;level&quot;:&quot;INFO&quot;,&quot;msg&quot;:&quot;listening&quot;,&quot;addr&quot;:&quot;localhost:8080&quot;}
+{&quot;level&quot;:&quot;INFO&quot;,&quot;msg&quot;:&quot;request&quot;,&quot;method&quot;:&quot;GET&quot;,&quot;path&quot;:&quot;/readyz&quot;,&quot;status&quot;:200,…}
+^C{&quot;level&quot;:&quot;INFO&quot;,&quot;msg&quot;:&quot;shutting down&quot;,&quot;timeout&quot;:20000000000}
+{&quot;level&quot;:&quot;INFO&quot;,&quot;msg&quot;:&quot;stopped cleanly&quot;}</code></pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-07</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How should a Go service read its configuration?</summary><div class="answer">
+    <p><b>Short answer:</b> from environment variables (and flags), read into one typed struct at startup and checked, so bad config stops it from starting.</p>
+    <p>From environment variables (12-factor), optionally overridden by flags, parsed once at startup into a typed struct with defaults, validated (with all errors reported together), and passed to the components that need it. Secrets come from a secret manager via env vars or mounted files and are never committed or logged. If validation fails, exit non-zero immediately so the deploy fails visibly.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is structured logging, and why use it?</summary><div class="answer">
+    <p><b>Short answer:</b> logs made of named fields, usually as JSON, so tools can search, filter and count them.</p>
+    <p>Logs as key-value records (usually JSON) instead of free-form strings: <code>{"msg":"order created","order_id":"A1","status":201}</code>. Log platforms can then filter, aggregate and alert on fields ("all errors for order A1", "p95 duration by route") without fragile regexes. Go's standard library has had <code>log/slog</code> for this since 1.21.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What does graceful shutdown mean for an HTTP server?</summary><div class="answer">
+    <p><b>Short answer:</b> stop taking new requests, let the running ones finish, then close resources and exit.</p>
+    <p>On a termination signal, stop accepting new connections but let in-flight requests finish, then release resources and exit. In Go: catch SIGTERM with <code>signal.NotifyContext</code>, call <code>srv.Shutdown(ctx)</code> with a timeout (it closes listeners and idle connections and waits for active handlers), then close the DB and other resources. Without it, every deploy or scale-down resets clients' requests mid-flight.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What should never be logged?</summary><div class="answer">
+    <p><b>Short answer:</b> passwords, tokens, API keys, card numbers and personal data you don't need.</p>
+    <p>Secrets (passwords, tokens, API keys, session IDs, private keys), payment data (full card numbers, CVV), and personal data beyond what you need (emails, phone numbers, addresses, government IDs). Also avoid whole request bodies and headers (Authorization, cookies). Use redacting types (<code>LogValuer</code>), allow-list fields, and <code>ReplaceAttr</code> rules as a safety net.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What's the difference between <code>srv.Shutdown</code> and <code>srv.Close</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>Shutdown</code> waits for running requests to finish; <code>Close</code> cuts every connection right away.</p>
+    <p><code>Shutdown(ctx)</code> is graceful: it closes listeners, closes idle connections, and waits for active connections to go idle (requests to finish), returning when done or when ctx expires (with ctx's error). <code>Close()</code> is immediate: it closes all listeners and connections, cutting off in-flight requests. Typical pattern: try <code>Shutdown</code> with a deadline, and call <code>Close</code> if it times out. Both make <code>ListenAndServe</code> return <code>ErrServerClosed</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why fail the readiness probe before shutting down?</summary><div class="answer">
+    <p><b>Short answer:</b> so the load balancer stops sending new requests before the server stops accepting them.</p>
+    <p>When Kubernetes sends SIGTERM, removing the pod from Service endpoints and load balancers happens asynchronously and takes a few seconds. If the server stops accepting immediately, requests still being routed to it fail. Failing <code>/readyz</code> and waiting briefly (or a <code>preStop</code> sleep) lets traffic drain away first. Then <code>Shutdown</code> handles whatever is still in flight. Liveness should keep passing, or the pod gets restarted mid-drain.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you add a request ID to every log line?</summary><div class="answer">
+    <p><b>Short answer:</b> middleware puts the ID in the request context, and a log handler wrapper reads it from <code>ctx</code> and adds it to every line.</p>
+    <p>Middleware generates or propagates the ID and stores it in the request context. Handlers log with <code>log.InfoContext(ctx, …)</code>, and a small <code>slog.Handler</code> wrapper reads the ID (or the OpenTelemetry trace and span IDs) from the context in <code>Handle</code> and adds it as an attribute. Alternatively, create a child logger with <code>log.With("request_id", id)</code> in middleware and store <em>that</em> in the context. Either way, call sites don't repeat the ID.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you change log level at runtime?</summary><div class="answer">
+    <p><b>Short answer:</b> use a <code>slog.LevelVar</code> in the handler options, and change it, for example from an admin endpoint or a signal.</p>
+    <p>Use a <code>slog.LevelVar</code> as the handler's <code>Level</code> and call <code>level.Set(slog.LevelDebug)</code>, triggered from an admin endpoint, a signal (SIGUSR1), or a config watcher. It's safe for concurrent use, so you can turn on debug logs during an incident without restarting and losing the state you're investigating, then turn them off again.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why use <code>slog</code> rather than <code>fmt.Println</code> or the old <code>log</code> package?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>slog</code> gives you levels, named fields, JSON output and context support from the standard library; <code>Println</code> gives plain text.</p>
+    <p><code>fmt.Println</code> has no levels, timestamps or structure. The old <code>log</code> package has timestamps but only free-form text. <code>slog</code> gives levels, structured key-values, pluggable handlers (JSON, text, or a third-party backend), context integration and redaction hooks, all in the standard library, and libraries can accept a <code>*slog.Logger</code> without forcing a logging dependency on users.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Walk through a complete shutdown sequence for a service with HTTP, a queue consumer and a DB.</summary><div class="answer">
+    <p><b>Short answer:</b> fail readiness, wait, <code>Shutdown</code> the HTTP server, stop the consumer and wait for in-progress messages, close the database, flush telemetry, exit.</p>
+    <p>1) SIGTERM, so the root context is cancelled via <code>NotifyContext</code>. 2) Fail readiness, and optionally sleep a few seconds for endpoint propagation. 3) <code>httpServer.Shutdown(ctx with deadline)</code> to drain requests. 4) Stop the consumer: stop fetching new messages, finish or nack in-flight ones, wait on its WaitGroup. 5) Stop background jobs. 6) Close the DB pool and other clients. 7) Flush telemetry (trace exporter, metrics, buffered logs). 8) Exit 0, or non-zero if a step timed out. The total must fit within the orchestrator's grace period, and the order is the reverse of startup dependencies.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you keep logging from becoming a performance problem?</summary><div class="answer">
+    <p><b>Short answer:</b> log less on hot paths, use levels, avoid expensive arguments, use typed <code>slog</code> fields, and sample very busy log lines.</p>
+    <p>Check levels cheaply: slog skips disabled levels before formatting, but expensive arguments are still computed, so guard them with <code>log.Enabled(ctx, level)</code> or use <code>LogValuer</code> for lazy evaluation. Use typed attrs (<code>slog.Int</code>, <code>LogAttrs</code>) to reduce allocations. Avoid logging every request body. Sample high-volume debug or info logs. Write to stdout and let the platform ship logs asynchronously. Measure with benchmarks, since a hot-path log line can dominate allocations.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you handle config changes without restarts?</summary><div class="answer">
+    <p><b>Short answer:</b> watch a config file or poll a config service, swap the values in safely (for example with <code>atomic.Pointer</code>), and check before applying.</p>
+    <p>Most services should simply restart on config change: rolling deploys are cheap and keep config immutable and auditable. When hot reload is needed (feature flags, rate limits, log level), watch a file or config service, parse and validate the new config fully, then swap it atomically (<code>atomic.Pointer[Config]</code>) so readers always see a consistent snapshot, and keep the old config if validation fails. Feature-flag services cover most "change at runtime" needs better than ad hoc reloads.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Config: env plus flags, read into one typed struct, checked at startup with all errors reported together. Secrets hide themselves.</li>
+    <li><code>log/slog</code>: JSON in production, levels with <code>LevelVar</code>, <code>With</code>/<code>WithGroup</code>, context-aware handlers, <code>LogValuer</code>, <code>DiscardHandler</code> (1.24).</li>
+    <li>Never log secrets or personal data you don't need.</li>
+    <li>Shutdown: <code>NotifyContext</code> → fail readiness → <code>Shutdown(ctx)</code> → stop workers → close the database → flush → exit, all inside the grace period.</li>
+    <li><code>ErrServerClosed</code> means success, and <code>log.Fatal</code> skips your defers.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

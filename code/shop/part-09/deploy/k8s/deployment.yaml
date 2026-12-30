@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dukaan
+  labels:
+    app: dukaan
+spec:
+  replicas: 3 # the HPA (hpa.yaml) takes over from here
+  selector:
+    matchLabels:
+      app: dukaan
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0 # never fewer than 3 ready pods during a deploy
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: dukaan
+    spec:
+      # SIGTERM, then this long before SIGKILL. It must cover the drain
+      # delay (5s) plus the shutdown timeout (20s).
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: dukaan
+          # A fixed version (or a digest), never :latest, so a rollback
+          # means something and every pod runs the same code.
+          image: registry.example.com/dukaan:0.2.0
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: metrics
+              containerPort: 9090
+          envFrom:
+            - configMapRef:
+                name: dukaan
+            - secretRef:
+                name: dukaan
+          resources:
+            requests: # what the scheduler reserves
+              cpu: 250m
+              memory: 128Mi
+            limits: # Go 1.25+ sets GOMAXPROCS from the CPU limit by itself
+              cpu: "1"
+              memory: 256Mi
+          # Liveness: "is the program stuck?" Failing restarts the pod, so
+          # it must not check the database: a database outage would
+          # restart every pod for nothing.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          # Readiness: "send me traffic?" Failing only takes the pod out of
+          # the Service. /readyz checks the database and turns 503 while
+          # the pod shuts down.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true # the shop never writes to disk
+            capabilities:
+              drop: ["ALL"]

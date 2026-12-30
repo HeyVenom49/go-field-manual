@@ -1,0 +1,719 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Interfaces · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/iface-pair.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="14-interfaces">
+<main class="topic">
+<header>
+  <p class="kicker">Part 2, topic 14</p>
+  <h1>Interfaces</h1>
+  <p class="lede">An interface lets one piece of code work with many different types, as long as they have the right methods. In Go, a type fits an interface automatically, interfaces are kept small, and they're written by the code that uses them. Inside, every interface value is a (type, value) pair, which explains the famous "nil isn't nil" bug.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p>An <strong>interface</strong> type is a list of method signatures. Any type that has those methods <em>satisfies</em> it automatically. There's no <code>implements</code> keyword. So a type can satisfy interfaces written after it, in packages it has never heard of. Working with many types through one interface is called <strong>polymorphism</strong>, and interfaces are Go's only tool for it.</p>
+  <aside class="hook"><p>An interface is a job advert: "must be able to <code>Charge</code>". Anyone with that skill gets the job. They never have to apply or announce "I implement Payments".</p><p><b>Remember:</b> Have the methods and you satisfy the interface; there's no <code>implements</code> keyword.</p></aside>
+  <pre><code class="language-go">type Notifier interface {
+	Notify(userID string, msg string) error
+}</code></pre>
+
+  <aside class="js-note"><b>In JS →</b> It's like duck typing ("if it has <code>.notify()</code>, it's a notifier"), except the compiler checks it. Passing a value without the method fails when you build, not with <code>undefined is not a function</code> in production. TypeScript's interfaces work the closest to this.</aside>
+
+  <h3>Design rules backend teams follow</h3>
+  <ul>
+    <li><strong>Keep interfaces small.</strong> One or two methods: <code>io.Reader</code>, <code>io.Writer</code>, <code>fmt.Stringer</code>, <code>error</code>. A Go saying: "The bigger the interface, the weaker the abstraction."</li>
+    <li><strong>Write the interface where it's used</strong> (by the <em>consumer</em>), not next to the type that implements it. Checkout code declares the <code>PaymentGateway</code> it needs, and the Stripe package just exports a struct.</li>
+    <li><strong>Accept interfaces, return structs.</strong> Functions take the smallest interface they need, and return real (concrete) types, so callers keep full access.</li>
+    <li><strong>Don't make an interface until you need one</strong>: a second implementation, or a fake for tests.</li>
+  </ul>
+  <aside class="hook"><p>Write the advert where the hiring happens. <code>checkout</code> says "I need a Store", and the memory store, and later the Postgres store, just turn up with the right methods.</p><p><b>Remember:</b> Small interfaces, written where they're used.</p></aside>
+
+  <h3>The empty interface: <code>any</code></h3>
+  <p><code>any</code> (another name for <code>interface{}</code>) lists no methods, so every type satisfies it. It's used for truly unknown data, like <code>json.Unmarshal</code> into <code>map[string]any</code>, and for <code>fmt.Println</code>'s arguments. You lose type checking, and you need assertions to get the values back out. Prefer generics (Topic 16) or a real interface when you can.</p>
+
+  <h3>Type assertions and switches</h3>
+  <ul>
+    <li><code>v, ok := i.(T)</code>: get the real value out. <code>ok</code> is false if it isn't a <code>T</code>.</li>
+    <li><code>v := i.(T)</code>: panics if it isn't a <code>T</code>. Only use this when a mismatch would be a bug.</li>
+    <li><code>i.(OtherInterface)</code>: asks "does this value <em>also</em> have these methods?" This is how code discovers optional extras (for example <code>http.Flusher</code>).</li>
+    <li><code>switch x := i.(type) { case int: … case error: … }</code>: pick a branch based on the type stored inside.</li>
+  </ul>
+
+  <h3>Inside an interface value</h3>
+  <p>An interface value is two words. The <strong>type</strong> word says what's stored. (For interfaces with methods, it points to an <em>itab</em>: the real type plus its list of methods for this interface.) The <strong>data</strong> word points at the value. A method call looks up the function in the itab and calls it. An interface equals <code>nil</code> only when <strong>both</strong> words are nil.</p>
+</section>
+
+<section id="animation">
+  <h2>Animation: the (type, value) pair</h2>
+  <div class="anim" data-anim="iface-pair" aria-label="Animation of interface values, dynamic dispatch, type assertion and the typed nil gotcha"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Swapping the payment provider in tests</h3>
+    <p>A checkout service charges cards through Stripe. If <code>Checkout</code> held a <code>*stripe.Client</code> directly, every unit test would call the real network, need API keys, and cost real calls. Instead, the checkout package declares a one-method <code>PaymentGateway</code> interface and accepts it in <code>NewCheckout</code>.</p>
+    <p>In production, <code>main</code> passes in <code>&amp;StripeGateway{}</code>. In tests, a <code>FakeGateway</code> says "card declined" whenever you want and counts its calls, so the failure path is tested in microseconds. Later, adding Razorpay for India means writing one new type with a <code>Charge</code> method; the checkout code doesn't change. The same pattern works for database access (<code>UserStore</code>), email senders, clocks (<code>Now() time.Time</code>) and caches.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Automatic satisfaction, method calls and <code>Stringer</code></h3>
+  <figure class="code" data-src="14-interfaces/implicit/main.go"><pre><code class="language-go">// A type satisfies an interface just by having its methods. No &#34;implements&#34; keyword.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;math&#34;
+)
+
+type Shape interface {
+	Area() float64
+}
+
+type Rect struct{ W, H float64 }
+type Circle struct{ R float64 }
+
+func (r Rect) Area() float64   { return r.W * r.H }
+func (c Circle) Area() float64 { return math.Pi * c.R * c.R }
+
+// fmt.Stringer is a standard one-method interface: String() string
+func (r Rect) String() string { return fmt.Sprintf(&#34;Rect %gx%g&#34;, r.W, r.H) }
+
+func total(shapes []Shape) float64 {
+	sum := 0.0
+	for _, s := range shapes { // dynamic dispatch: each calls its own Area
+		sum += s.Area()
+	}
+	return sum
+}
+
+// Compile-time proof that the types satisfy Shape (costs nothing at run time)
+var (
+	_ Shape = Rect{}
+	_ Shape = Circle{}
+)
+
+func main() {
+	shapes := []Shape{Rect{3, 4}, Circle{1}}
+	fmt.Printf(&#34;total area: %.2f\n&#34;, total(shapes))
+	fmt.Println(shapes[0]) // fmt sees the Stringer and calls String()
+	fmt.Println(shapes[1]) // Circle has no String(): default formatting
+
+	var anything any = 42 // any = interface{}: every type satisfies it
+	fmt.Printf(&#34;%v %T\n&#34;, anything, anything)
+}
+</code></pre><pre class="output" data-run="14-interfaces/implicit">total area: 15.14
+Rect 3x4
+{1}
+42 int</pre></figure>
+
+  <h3>Accept interfaces: a swappable payment gateway</h3>
+  <figure class="code" data-src="14-interfaces/gateway/main.go"><pre><code class="language-go">// Accept interfaces, return structs: the service depends on a small interface,
+// so tests can swap the real payment provider for a fake.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+)
+
+// PaymentGateway is defined by the consumer (the checkout code), not the provider.
+type PaymentGateway interface {
+	Charge(customerID string, cents int) (txID string, err error)
+}
+
+type Checkout struct {
+	gw PaymentGateway
+}
+
+func NewCheckout(gw PaymentGateway) *Checkout { return &amp;Checkout{gw: gw} }
+
+func (c *Checkout) Pay(customerID string, cents int) string {
+	tx, err := c.gw.Charge(customerID, cents)
+	if err != nil {
+		return &#34;payment failed: &#34; + err.Error()
+	}
+	return &#34;paid, transaction &#34; + tx
+}
+
+// StripeGateway would call the real API (simulated here).
+type StripeGateway struct{ apiKey string }
+
+func (s *StripeGateway) Charge(customerID string, cents int) (string, error) {
+	return fmt.Sprintf(&#34;ch_%s_%d&#34;, customerID, cents), nil
+}
+
+// FakeGateway is used in tests: no network, scriptable failures, records calls.
+type FakeGateway struct {
+	Fail  bool
+	Calls int
+}
+
+func (f *FakeGateway) Charge(string, int) (string, error) {
+	f.Calls++
+	if f.Fail {
+		return &#34;&#34;, errors.New(&#34;card declined&#34;)
+	}
+	return &#34;fake_tx_1&#34;, nil
+}
+
+func main() {
+	prod := NewCheckout(&amp;StripeGateway{apiKey: &#34;sk_live_...&#34;})
+	fmt.Println(prod.Pay(&#34;cus42&#34;, 49900))
+
+	fake := &amp;FakeGateway{Fail: true}
+	test := NewCheckout(fake)
+	fmt.Println(test.Pay(&#34;cus42&#34;, 49900), &#34;| calls:&#34;, fake.Calls)
+}
+</code></pre><pre class="output" data-run="14-interfaces/gateway">paid, transaction ch_cus42_49900
+payment failed: card declined | calls: 1</pre></figure>
+
+  <h3>Type assertions and type switches</h3>
+  <figure class="code" data-src="14-interfaces/assertions/main.go"><pre><code class="language-go">// Type assertions and type switches get the concrete value back out of an interface.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strconv&#34;
+)
+
+type NotFoundError struct{ ID int }
+
+func (e NotFoundError) Error() string { return &#34;not found: &#34; + strconv.Itoa(e.ID) }
+
+func describe(v any) string {
+	switch x := v.(type) { // x has the concrete type inside each case
+	case nil:
+		return &#34;nil&#34;
+	case int:
+		return &#34;int, doubled: &#34; + strconv.Itoa(x*2)
+	case string:
+		return &#34;string of length &#34; + strconv.Itoa(len(x))
+	case error:
+		return &#34;an error: &#34; + x.Error()
+	case fmt.Stringer:
+		return &#34;a Stringer: &#34; + x.String()
+	default:
+		return fmt.Sprintf(&#34;something else: %T&#34;, x)
+	}
+}
+
+func main() {
+	var v any = &#34;hello&#34;
+
+	s, ok := v.(string) // comma-ok: safe, ok is false if the type doesn&#39;t match
+	fmt.Println(s, ok)
+
+	n, ok := v.(int)
+	fmt.Println(n, ok) // zero value and false, no panic
+
+	for _, x := range []any{nil, 21, &#34;gopher&#34;, NotFoundError{7}, 3.5} {
+		fmt.Println(describe(x))
+	}
+
+	defer func() { fmt.Println(&#34;recovered:&#34;, recover()) }()
+	_ = v.(int) // single-value form panics on mismatch
+}
+</code></pre><pre class="output" data-run="14-interfaces/assertions">hello true
+0 false
+nil
+int, doubled: 42
+string of length 6
+an error: not found: 7
+something else: float64
+recovered: interface conversion: interface {} is string, not int</pre></figure>
+
+  <h3>The typed-nil gotcha</h3>
+  <figure class="code" data-src="14-interfaces/nilgotcha/main.go"><pre><code class="language-go">// An interface is nil only if BOTH its type and value are nil.
+// Returning a typed nil pointer as an error creates a non-nil error.
+package main
+
+import &#34;fmt&#34;
+
+type ValidationError struct{ Field string }
+
+func (e *ValidationError) Error() string { return &#34;invalid &#34; + e.Field }
+
+// buggy returns a *ValidationError that is nil, but wrapped in a non-nil interface.
+func buggy(email string) error {
+	var verr *ValidationError // nil pointer
+	if email == &#34;&#34; {
+		verr = &amp;ValidationError{Field: &#34;email&#34;}
+	}
+	return verr // the interface now holds (type=*ValidationError, value=nil)
+}
+
+// fixed returns a literal nil when there is no error.
+func fixed(email string) error {
+	if email == &#34;&#34; {
+		return &amp;ValidationError{Field: &#34;email&#34;}
+	}
+	return nil
+}
+
+func main() {
+	err := buggy(&#34;asha@x.io&#34;)
+	fmt.Println(&#34;buggy: err != nil ?&#34;, err != nil)
+	fmt.Printf(&#34;buggy: dynamic type %T, pointer inside is nil: %v\n&#34;, err, err == (*ValidationError)(nil))
+
+	err = fixed(&#34;asha@x.io&#34;)
+	fmt.Println(&#34;fixed: err != nil ?&#34;, err != nil)
+}
+</code></pre><pre class="output" data-run="14-interfaces/nilgotcha">buggy: err != nil ? true
+buggy: dynamic type *main.ValidationError, pointer inside is nil: true
+fixed: err != nil ? false</pre></figure>
+
+  <h3>Combining small interfaces: wrapping <code>io.Reader</code></h3>
+  <figure class="code" data-src="14-interfaces/readers/main.go"><pre><code class="language-go">// Small interfaces compose: wrap any io.Reader to add behavior.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;os&#34;
+	&#34;strings&#34;
+)
+
+// CountingReader wraps another Reader and counts the bytes passing through.
+type CountingReader struct {
+	r     io.Reader
+	Bytes int
+}
+
+func (c *CountingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.Bytes += n
+	return n, err
+}
+
+func main() {
+	body := strings.NewReader(&#34;id,email\n1,asha@x.io\n2,ravi@x.io\n&#34;)
+	cr := &amp;CountingReader{r: body}
+
+	// io.Copy only knows about Reader and Writer; it works with any of them
+	_, _ = io.Copy(os.Stdout, cr)
+	fmt.Println(&#34;bytes read:&#34;, cr.Bytes)
+
+	var w io.Writer = os.Stdout
+	_, isReader := w.(io.Reader) // does the value also implement io.Reader?
+	fmt.Println(&#34;os.Stdout is also an io.Reader:&#34;, isReader)
+}
+</code></pre><pre class="output" data-run="14-interfaces/readers">id,email
+1,asha@x.io
+2,ravi@x.io
+bytes read: 33
+os.Stdout is also an io.Reader: true</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Returning a typed nil as an interface</strong><p><code>var p *MyErr; return p</code> from a function that returns <code>error</code> gives an error that is <em>not</em> nil. Return a plain <code>nil</code>.</p></div>
+  <div class="gotcha"><strong>Pointer receivers and satisfaction</strong><p>If <code>Charge</code> has a pointer receiver, <code>StripeGateway{}</code> doesn't satisfy the interface, but <code>&amp;StripeGateway{}</code> does. The compiler error says "method has pointer receiver".</p></div>
+  <div class="gotcha"><strong>Too many interfaces</strong><p>Declaring an interface for every struct "so it's testable", Java-style, adds a layer of indirection for no benefit (Gophers call this <em>interface pollution</em>). Create one when some code really needs to swap implementations.</p></div>
+  <div class="gotcha"><strong>Comparing interfaces that hold slices</strong><p><code>==</code> on two <code>any</code> values holding slices compiles, but <strong>panics</strong> while running. Same if such an interface is used as a map key.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Checkout needs somewhere to keep products and orders, and a way to take payment. It shouldn't care how either works, so describe them as interfaces: <code>checkout.Store</code> and <code>checkout.Payments</code>. Then write the first implementations: an in-memory store and a fake payment provider. Every method takes a <code>context.Context</code> first; it carries deadlines and cancellation (Topic 25). For now, pass <code>context.Background()</code>.</p>
+  <ol class="build-files">
+    <li>Create <code>order/order.go</code>. Topic 15 adds one line to it:
+      <figure class="code" data-in="shop/part-02/order/order.go"><pre><code class="language-go">// Package order describes an order and the lines in it.
+package order
+
+import (
+	&quot;errors&quot;
+
+	&quot;github.com/you/dukaan/money&quot;
+)
+
+// ErrNotFound means there is no order with that ID.
+var ErrNotFound = errors.New(&quot;order: not found&quot;)
+
+// Status is where an order is in its life.
+type Status string
+
+const (
+	Pending   Status = &quot;pending&quot;   // stock is reserved, not paid yet
+	Paid      Status = &quot;paid&quot;      // payment went through
+	Cancelled Status = &quot;cancelled&quot; // stock went back on the shelf
+)
+
+// Line is one product in an order, with the price it was sold at.
+type Line struct {
+	SKU   string
+	Qty   int
+	Price money.Paise
+}
+
+// Order is a customer&#x27;s purchase.
+type Order struct {
+	ID         string
+	CustomerID string
+	Lines      []Line
+	Total      money.Paise
+	Status     Status
+}
+
+// Sum adds up price × quantity over all lines.
+func (o Order) Sum() money.Paise {
+	var total money.Paise
+	for _, l := range o.Lines {
+		total += l.Price * money.Paise(l.Qty)
+	}
+	return total
+}
+</code></pre></figure></li>
+    <li>Add <code>order/order_test.go</code>:
+      <figure class="code" data-src="shop/part-02/order/order_test.go"><pre><code class="language-go">package order
+
+import &#34;testing&#34;
+
+func TestSum(t *testing.T) {
+	o := Order{Lines: []Line{{SKU: &#34;A&#34;, Qty: 2, Price: 1250}, {SKU: &#34;B&#34;, Qty: 1, Price: 500}}}
+	if got := o.Sum(); got != 3000 {
+		t.Errorf(&#34;Sum = %d, want 3000&#34;, got)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-02/order" data-test-run="TestSum">=== RUN   TestSum
+--- PASS: TestSum
+PASS
+ok  	github.com/you/dukaan/order</pre></figure></li>
+    <li>Create <code>checkout/ports.go</code>, the two interfaces:
+      <figure class="code" data-src="shop/part-02/checkout/ports.go"><pre><code class="language-go">// Package checkout turns a cart into a paid order.
+//
+// It doesn&#39;t care where products are stored or how payments are taken:
+// it only needs something with the methods below. That&#39;s what lets the
+// shop start with an in-memory store and switch to Postgres later
+// without changing checkout.
+package checkout
+
+import (
+	&#34;context&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/money&#34;
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// Store keeps products and orders.
+type Store interface {
+	GetProduct(ctx context.Context, sku string) (catalog.Product, error)
+	ListProducts(ctx context.Context) ([]catalog.Product, error)
+	// PlaceOrder saves a pending order and takes its stock, all or nothing.
+	PlaceOrder(ctx context.Context, o order.Order) error
+	GetOrder(ctx context.Context, id string) (order.Order, error)
+	// SetStatus moves an order on. Cancelling puts its stock back.
+	SetStatus(ctx context.Context, id string, s order.Status) error
+}
+
+// Payments takes money from the customer. The key makes a retry safe:
+// charging twice with the same key charges once.
+type Payments interface {
+	Charge(ctx context.Context, key string, amount money.Paise) (paymentID string, err error)
+}
+</code></pre></figure></li>
+    <li>Create <code>memstore/memstore.go</code>. <code>PlaceOrder</code> checks every line before it takes any stock, so an order is all or nothing. Topic 18 adds one more method:
+      <figure class="code" data-in="shop/part-02/memstore/memstore.go"><pre><code class="language-go">// Package memstore keeps the shop&#x27;s products and orders in memory.
+// It&#x27;s fast and needs no setup, which makes it right for tests and for
+// running the shop on your laptop. Everything is lost when it stops.
+package memstore
+
+import (
+	&quot;context&quot;
+	&quot;errors&quot;
+	&quot;fmt&quot;
+	&quot;maps&quot;
+	&quot;slices&quot;
+
+	&quot;github.com/you/dukaan/catalog&quot;
+	&quot;github.com/you/dukaan/order&quot;
+)
+
+// Store is an in-memory checkout.Store.
+type Store struct {
+	products map[string]catalog.Product
+	orders   map[string]order.Order
+}
+
+// New makes a store holding the given products.
+func New(products ...catalog.Product) *Store {
+	s := &amp;Store{products: map[string]catalog.Product{}, orders: map[string]order.Order{}}
+	for _, p := range products {
+		s.products[p.SKU] = p
+	}
+	return s
+}
+
+func (s *Store) GetProduct(ctx context.Context, sku string) (catalog.Product, error) {
+	p, ok := s.products[sku]
+	if !ok {
+		return catalog.Product{}, fmt.Errorf(&quot;get %s: %w&quot;, sku, catalog.ErrNotFound)
+	}
+	return p, nil
+}
+
+// ListProducts returns every product, sorted by SKU so the order is the
+// same every time (a map&#x27;s order changes from run to run).
+func (s *Store) ListProducts(ctx context.Context) ([]catalog.Product, error) {
+	var out []catalog.Product
+	for _, sku := range slices.Sorted(maps.Keys(s.products)) {
+		out = append(out, s.products[sku])
+	}
+	return out, nil
+}
+
+func (s *Store) PlaceOrder(ctx context.Context, o order.Order) error {
+	// Add up each SKU first: two lines of the same tea need both counted.
+	want := map[string]int{}
+	for _, l := range o.Lines {
+		want[l.SKU] += l.Qty
+	}
+	// Check everything before changing anything: all or nothing.
+	for sku, qty := range want {
+		p, ok := s.products[sku]
+		if !ok {
+			return fmt.Errorf(&quot;place order: %s: %w&quot;, sku, catalog.ErrNotFound)
+		}
+		if !p.Has(qty) {
+			return fmt.Errorf(&quot;place order: not enough %s: want %d, have %d&quot;, sku, qty, p.Stock)
+		}
+	}
+	for sku, qty := range want {
+		p := s.products[sku]
+		p.Take(qty)
+		s.products[sku] = p // a map holds copies: write the changed product back
+	}
+	o.Lines = slices.Clone(o.Lines) // keep our own copy, not the caller&#x27;s slice
+	s.orders[o.ID] = o
+	return nil
+}
+
+func (s *Store) GetOrder(ctx context.Context, id string) (order.Order, error) {
+	o, ok := s.orders[id]
+	if !ok {
+		return order.Order{}, fmt.Errorf(&quot;get order %s: %w&quot;, id, order.ErrNotFound)
+	}
+	o.Lines = slices.Clone(o.Lines)
+	return o, nil
+}
+
+func (s *Store) SetStatus(ctx context.Context, id string, st order.Status) error {
+	o, ok := s.orders[id]
+	if !ok {
+		return fmt.Errorf(&quot;set status %s: %w&quot;, id, order.ErrNotFound)
+	}
+	if o.Status == order.Cancelled {
+		return errors.New(&quot;set status: order is already cancelled&quot;)
+	}
+	if st == order.Cancelled {
+		for _, l := range o.Lines {
+			p := s.products[l.SKU]
+			p.Stock += l.Qty
+			s.products[l.SKU] = p
+		}
+	}
+	o.Status = st
+	s.orders[id] = o
+	return nil
+}
+</code></pre></figure></li>
+    <li>Create <code>payment/fake.go</code>:
+      <figure class="code" data-src="shop/part-02/payment/fake.go"><pre><code class="language-go">// Package payment talks to payment providers. For now there is only a
+// fake one, which is all tests and local runs need.
+package payment
+
+import (
+	&#34;context&#34;
+
+	&#34;github.com/you/dukaan/money&#34;
+)
+
+// Fake pretends to charge cards. Set Fail to make every charge fail.
+type Fake struct {
+	Fail error
+}
+
+// Charge returns a payment ID made from the key, or Fail.
+func (f *Fake) Charge(ctx context.Context, key string, amount money.Paise) (string, error) {
+	if f.Fail != nil {
+		return &#34;&#34;, f.Fail
+	}
+	return &#34;pay_&#34; + key, nil
+}
+</code></pre></figure></li>
+    <li>Add <code>memstore/memstore_test.go</code> and run it. Its first line, <code>var _ checkout.Store = (*Store)(nil)</code>, makes the compiler check that the store has every method of the interface:
+      <figure class="code" data-src="shop/part-02/memstore/memstore_test.go"><pre><code class="language-go">package memstore
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// The compiler checks this line: *Store must have every method of checkout.Store.
+var _ checkout.Store = (*Store)(nil)
+
+func newShop() *Store {
+	return New(
+		catalog.Product{SKU: &#34;TEA-01&#34;, Name: &#34;Assam tea&#34;, Price: 25000, Stock: 5},
+		catalog.Product{SKU: &#34;MUG-02&#34;, Name: &#34;Steel mug&#34;, Price: 19900, Stock: 1},
+	)
+}
+
+func stockOf(t *testing.T, s *Store, sku string) int {
+	t.Helper()
+	p, err := s.GetProduct(context.Background(), sku)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p.Stock
+}
+
+func TestPlaceOrderReservesStock(t *testing.T) {
+	ctx := context.Background()
+	s := newShop()
+	o := order.Order{ID: &#34;o1&#34;, Status: order.Pending, Lines: []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 2, Price: 25000}}}
+	if err := s.PlaceOrder(ctx, o); err != nil {
+		t.Fatal(err)
+	}
+	if got := stockOf(t, s, &#34;TEA-01&#34;); got != 3 {
+		t.Errorf(&#34;stock after order = %d, want 3&#34;, got)
+	}
+	got, err := s.GetOrder(ctx, &#34;o1&#34;)
+	if err != nil || got.Status != order.Pending || len(got.Lines) != 1 {
+		t.Errorf(&#34;GetOrder = %+v, %v&#34;, got, err)
+	}
+
+	// Not enough mugs: nothing at all is taken, not even the tea.
+	big := order.Order{ID: &#34;o2&#34;, Status: order.Pending, Lines: []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 1}, {SKU: &#34;MUG-02&#34;, Qty: 2}}}
+	if err := s.PlaceOrder(ctx, big); err == nil {
+		t.Fatal(&#34;want an error for 2 mugs when 1 is left&#34;)
+	}
+	if got := stockOf(t, s, &#34;TEA-01&#34;); got != 3 {
+		t.Errorf(&#34;failed order changed tea stock to %d, want 3&#34;, got)
+	}
+
+	missing := order.Order{ID: &#34;o3&#34;, Status: order.Pending, Lines: []order.Line{{SKU: &#34;NOPE-1&#34;, Qty: 1}}}
+	if err := s.PlaceOrder(ctx, missing); !errors.Is(err, catalog.ErrNotFound) {
+		t.Errorf(&#34;unknown SKU: err = %v, want catalog.ErrNotFound&#34;, err)
+	}
+}
+
+func TestCancelRestoresStock(t *testing.T) {
+	ctx := context.Background()
+	s := newShop()
+	o := order.Order{ID: &#34;o1&#34;, Status: order.Pending, Lines: []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 2}}}
+	if err := s.PlaceOrder(ctx, o); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetStatus(ctx, &#34;o1&#34;, order.Cancelled); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetStatus(ctx, &#34;o1&#34;, order.Cancelled); err == nil {
+		t.Error(&#34;cancelling twice: want an error&#34;)
+	}
+	if got := stockOf(t, s, &#34;TEA-01&#34;); got != 5 {
+		t.Errorf(&#34;stock after cancel = %d, want 5 (restored once)&#34;, got)
+	}
+	if _, err := s.GetOrder(ctx, &#34;nope&#34;); !errors.Is(err, order.ErrNotFound) {
+		t.Errorf(&#34;GetOrder(nope) err = %v, want order.ErrNotFound&#34;, err)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-02/memstore" data-test-run="TestPlaceOrderReservesStock|TestCancelRestoresStock">=== RUN   TestPlaceOrderReservesStock
+--- PASS: TestPlaceOrderReservesStock
+=== RUN   TestCancelRestoresStock
+--- PASS: TestCancelRestoresStock
+PASS
+ok  	github.com/you/dukaan/memstore</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-02</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How does a type implement an interface in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> just by having all the methods the interface lists; there's no <code>implements</code> keyword.</p>
+    <p>Implicitly: if the type has all the methods in the interface's method set, with matching signatures, it satisfies the interface. There's no <code>implements</code> declaration. This decouples packages, since an implementation doesn't need to import the interface's package, and you can define new interfaces that existing types (even standard library ones) already satisfy. To get a compile-time guarantee, write <code>var _ Shape = Rect{}</code>.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is <code>any</code> / <code>interface{}</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> the interface with no methods, so every type satisfies it; it can hold any value.</p>
+    <p>The interface with no methods, which every type satisfies. <code>any</code> has been an alias for it since Go 1.18. It's used where the type is truly unknown: decoding arbitrary JSON, <code>fmt</code> functions, some containers. You need a type assertion or type switch to use the underlying value, and you give up compile-time checks, so prefer specific interfaces or generics when possible.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between <code>v := i.(T)</code> and <code>v, ok := i.(T)</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> the first panics if the value isn't a <code>T</code>; the second sets <code>ok</code> to false instead.</p>
+    <p>Both extract the concrete value of type <code>T</code> from interface <code>i</code>. The single-value form panics if <code>i</code> doesn't hold a <code>T</code>. The comma-ok form never panics: on mismatch, <code>v</code> is the zero value of <code>T</code> and <code>ok</code> is false. Use comma-ok whenever the type might legitimately differ; use the panicking form only where a mismatch would be a programming error.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is a type switch?</summary><div class="answer">
+    <p><b>Short answer:</b> a <code>switch</code> that picks a branch based on the type stored inside an interface: <code>switch v := x.(type)</code>.</p>
+    <p>A switch on the dynamic type of an interface value: <code>switch x := v.(type) { case int: …; case string: …; default: … }</code>. Inside each single-type case, <code>x</code> has that concrete type. A case can list several types (then <code>x</code> keeps the interface type), name interfaces (<code>case error:</code>) or match <code>nil</code>. Cases are checked in order, so put more specific ones first.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Explain the nil interface gotcha.</summary><div class="answer">
+    <p><b>Short answer:</b> an interface is nil only if both its type and value are nil; a nil pointer stored in it makes it non-nil.</p>
+    <p>An interface value holds a (type, value) pair and is nil only if both are nil. If a function returning <code>error</code> returns a nil <code>*MyError</code> variable, the interface's type word is <code>*MyError</code>, so <code>err != nil</code> is true even though the pointer is nil. Callers then treat success as failure. Fix: return a literal <code>nil</code> on success, and don't declare variables of concrete error types that flow into an <code>error</code> return. It's a top interview question because it reveals whether you understand the interface representation.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does "accept interfaces, return structs" mean?</summary><div class="answer">
+    <p><b>Short answer:</b> take the smallest interface you need as a parameter, and return a concrete type so callers get everything.</p>
+    <p>Functions should take parameters as the smallest interface they need (an <code>io.Reader</code> instead of an <code>*os.File</code>), which makes them flexible and easy to test. They should return concrete types, so callers get all the methods and fields and can define their own interfaces later. Returning interfaces hides capabilities and forces assertions. Exceptions exist: returning <code>error</code>, or a constructor deliberately hiding several implementations.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Where should an interface be defined: next to the implementation or the consumer?</summary><div class="answer">
+    <p><b>Short answer:</b> next to the code that uses it (the consumer), not the code that implements it.</p>
+    <p>Usually at the consumer. The package that <em>uses</em> the dependency declares exactly the methods it calls, for example a <code>service</code> package declaring <code>UserStore</code> with the two methods it needs. Implementations (a Postgres repo) export plain structs and satisfy it implicitly. This keeps interfaces minimal, avoids import dependencies from implementation to consumer, and lets each consumer have its own view. Producer-side interfaces make sense for standard abstractions shared by many consumers (<code>io.Reader</code>, <code>sql.Driver</code>).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you check whether a value supports an optional capability?</summary><div class="answer">
+    <p><b>Short answer:</b> use a type assertion to another interface: <code>f, ok := w.(http.Flusher)</code>.</p>
+    <p>Assert to another interface: <code>if f, ok := w.(http.Flusher); ok { f.Flush() }</code>. The standard library uses this a lot: <code>io.Copy</code> checks for <code>WriterTo</code>/<code>ReaderFrom</code> to use faster paths, and <code>fmt</code> checks for <code>Stringer</code> and <code>Formatter</code>. A pitfall: wrapper types (like a status-recording <code>ResponseWriter</code>) hide the wrapped value's optional interfaces unless they forward them. <code>http.ResponseController</code> was added in Go 1.20 partly to solve this.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Can interfaces embed other interfaces?</summary><div class="answer">
+    <p><b>Short answer:</b> yes; <code>io.ReadWriter</code> is just <code>io.Reader</code> and <code>io.Writer</code> combined.</p>
+    <p>Yes, and that's how bigger interfaces are built from small ones: <code>type ReadWriter interface { Reader; Writer }</code>. The method set is the union, and overlapping identical methods are allowed. Embedding keeps the small interfaces usable on their own, so a function can accept just <code>io.Reader</code> while a type implementing <code>io.ReadWriteCloser</code> still qualifies.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How are interfaces represented in memory, and what do method calls cost?</summary><div class="answer">
+    <p><b>Short answer:</b> two words (type and data); a method call is one indirect function call, which is cheap but blocks inlining and can cause allocations.</p>
+    <p>A non-empty interface is an <code>iface</code>: a pointer to an <code>itab</code> (concrete type, interface type, and a table of function pointers) plus a data pointer. The empty interface is an <code>eface</code>: a type pointer plus a data pointer. Itabs are computed on first use and cached. A method call is an indirect call through the itab, costing a few nanoseconds, but it usually prevents inlining. Storing a non-pointer value in an interface often allocates it on the heap, though the runtime avoids this for some small values. In hot loops this matters. PGO can devirtualize frequent call sites (since Go 1.21), and generics or concrete types avoid the indirection.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>When would you choose generics over interfaces, and the reverse?</summary><div class="answer">
+    <p><b>Short answer:</b> generics when the same code works the same way for many types; interfaces when different types behave differently.</p>
+    <p>Use interfaces when you want <em>behavior</em> polymorphism: different types doing different things behind one method set (gateways, stores, handlers), possibly chosen at run time. Use generics when the <em>algorithm</em> is the same for many types and you want type safety without boxing: containers, <code>slices.Sort</code>, a <code>Cache[K, V]</code>, map/filter helpers. Generics avoid <code>any</code>-plus-assertions, but they can make APIs harder to read and don't replace interfaces for pluggability. A good heuristic: if you'd write the same code with only the types changing, use generics; if implementations differ, use an interface.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Why can comparing two interface values panic?</summary><div class="answer">
+    <p><b>Short answer:</b> because if both hold a type that can't be compared, like a slice, Go only finds out while running, and panics.</p>
+    <p>Interface <code>==</code> first compares dynamic types, then compares the values using the type's equality. If the dynamic type isn't comparable (slice, map, function), the compiler can't reject it statically, because the types are only known at run time, so it panics with "comparing uncomparable type". The same applies when an interface holding a slice is used as a map key, including <code>map[any]V</code>. Generic code using the <code>comparable</code> constraint with interface type arguments has the same run-time risk.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Interfaces are satisfied implicitly by having the methods. Check it at compile time with <code>var _ I = T{}</code>.</li>
+    <li>Keep them small, define them at the consumer, accept interfaces and return structs.</li>
+    <li><code>any</code> accepts everything. Get values back with comma-ok assertions or type switches.</li>
+    <li>An interface value is a (type, value) pair and is nil only if both are nil. Never return a typed nil pointer as an <code>error</code>.</li>
+    <li>Method calls look up the function in the itab: cheap, but the compiler can't paste the code in place (inline it), and values may need heap memory.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex27">Shapes and interfaces</a>, <a href="../practice.html#ex28">A Stringer</a></p>
+</section>
+</main>
+</body>
+</html>

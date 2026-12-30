@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Variables, Constants &amp; Zero Values · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/zero-values.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="03-variables">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1, topic 3</p>
+  <h1>Variables, Constants &amp; Zero Values</h1>
+  <p class="lede">Four ways to declare a variable, why Go has no "undefined", the shadowing bug that hides errors, and how to make enums with <code>iota</code>.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Declaring variables</h3>
+  <table>
+    <tr><th>Form</th><th>Where</th><th>Use it when</th></tr>
+    <tr><td><code>var n int = 3</code></td><td>anywhere</td><td>You want to write the type out.</td></tr>
+    <tr><td><code>var n = 3</code></td><td>anywhere</td><td>The type is obvious from the value.</td></tr>
+    <tr><td><code>var n int</code></td><td>anywhere</td><td>You want the starting (zero) value now and will set it later.</td></tr>
+    <tr><td><code>n := 3</code></td><td>inside functions only</td><td>Most variables inside functions. It's the everyday form.</td></tr>
+  </table>
+  <p>Every Go variable has one type, fixed when you build. <code>:=</code> doesn't change that. It just asks the compiler to work out (<em>infer</em>) the type from the value on the right. Once <code>port := 8080</code> is an <code>int</code>, putting a string in it is a compile error.</p>
+  <aside class="hook"><p><code>:=</code> is a clerk filling in the type box on a form for you, from what you hand over: hand in <code>42</code> and the box says <code>int</code>. Once written, the box never changes.</p><p><b>Remember:</b> <code>:=</code> works out the type once, and it never changes.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> <code>:=</code> is like <code>let</code>, except the type is locked in by the first value. Go has no hoisting (using a variable before its declaration) and no <code>undefined</code>: a variable you haven't set holds its zero value.</aside>
+
+  <h3>Zero values</h3>
+  <p>A Go variable always has a value. If you don't give it one, Go sets it to that type's <strong>zero value</strong>:</p>
+  <table>
+    <tr><th>Type</th><th>Zero value</th></tr>
+    <tr><td><code>int</code>, <code>float64</code>, other numbers</td><td><code>0</code></td></tr>
+    <tr><td><code>string</code></td><td><code>""</code></td></tr>
+    <tr><td><code>bool</code></td><td><code>false</code></td></tr>
+    <tr><td>pointers, slices, maps, channels, functions, interfaces</td><td><code>nil</code> (meaning "nothing")</td></tr>
+    <tr><td>structs, arrays</td><td>every field or element at its own zero value</td></tr>
+  </table>
+  <p>Good Go code designs types so the zero value is ready to use. A fresh <code>sync.Mutex</code> is unlocked, and a fresh <code>bytes.Buffer</code> is an empty buffer you can write to. You'll hear this called "make the zero value useful".</p>
+  <aside class="hook"><p>Every variable starts like a new notebook: blank, but ready to use. Blank means <code>0</code> for numbers, <code>""</code> for text, <code>false</code> for yes/no, and <code>nil</code> for things that point somewhere else.</p><p><b>Remember:</b> No value given? You get the zero value: 0, "", false or nil.</p></aside>
+
+  <h3>Scope and shadowing</h3>
+  <p>Every pair of braces <code>{ }</code> starts a new <strong>scope</strong>: an area where names you declare are visible. <code>:=</code> always declares in the <em>current</em> scope. So if you use it inside an <code>if</code> or <code>for</code> with a name that already exists outside, you get a brand-new variable that hides the outer one. This is called <strong>shadowing</strong>. With several names on the left, <code>:=</code> needs at least one new name, and it reuses the others only if they were declared <em>in the same scope</em>.</p>
+  <aside class="hook"><p>Shadowing is two people called Ravi in nested rooms. Inside the inner room, "Ravi" means the one in that room. The Ravi outside is untouched and still there when you leave.</p><p><b>Remember:</b> <code>:=</code> inside braces makes a new variable, even if the name is the same.</p></aside>
+
+  <h3>Constants and <code>iota</code></h3>
+  <p>A <code>const</code> value is fixed when you build, and can only be a number, string, boolean or rune. Go has no <code>enum</code> keyword. Instead, you write a <code>const</code> block with <code>iota</code>, a counter that starts at 0 and goes up by one on each line. That gives you a list of named values.</p>
+  <p>A constant written without a type is <strong>untyped</strong>. The compiler keeps it with as much precision as it needs, and it only gets a type when you use it. So <code>const timeout = 5</code> can act as an <code>int</code>, a <code>float64</code> or a <code>time.Duration</code>, depending on where you use it.</p>
+</section>
+
+<section id="animation">
+  <h2>Animation: zero values and shadowing</h2>
+  <div class="anim" data-anim="zero-values" aria-label="Animation of zero values in memory and the err shadowing bug"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>The HTTP client that never times out</h3>
+    <p>A payment service calls another company's API using <code>http.Client{}</code>. The zero value of its <code>Timeout</code> field is <code>0</code>, and for this field 0 means <strong>wait forever</strong>. One day the other API hangs. Every request in the payment service gets stuck waiting, memory keeps growing, and the service crashes.</p>
+    <p>The fix is one line: <code>client := &amp;http.Client{Timeout: 5 * time.Second}</code>. The lesson: always check what a zero value <em>means</em> in a settings struct. Zero values can also help. With order statuses defined as <code>Pending = iota</code>, a new order is automatically <code>Pending</code>, which is exactly the default you want.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Declaration forms</h3>
+  <p><code>%T</code> prints a value's type, so you can see what <code>:=</code> picked.</p>
+  <figure class="code" data-src="03-variables/declare/main.go"><pre><code class="language-go">// The ways to declare variables in Go.
+package main
+
+import &#34;fmt&#34;
+
+var appName = &#34;orders-api&#34; // package level: must use var (no := outside functions)
+
+func main() {
+	var retries int = 3       // full form: name, type, value
+	var region = &#34;ap-south-1&#34; // type inferred from the value (string)
+	var timeoutSec int        // no value: gets the zero value, 0
+
+	port := 8080 // short declaration: only inside functions, type inferred
+
+	var (
+		host  = &#34;localhost&#34;
+		debug = false
+	)
+
+	userID, email := 42, &#34;asha@example.com&#34; // declare several at once
+
+	a, b := 1, 2
+	a, b = b, a // swap without a temp variable: right side is evaluated first
+
+	fmt.Println(appName, retries, region, timeoutSec, port)
+	fmt.Println(host, debug, userID, email)
+	fmt.Println(&#34;swapped:&#34;, a, b)
+	fmt.Printf(&#34;port has type %T, region has type %T\n&#34;, port, region)
+}
+</code></pre><pre class="output" data-run="03-variables/declare">orders-api 3 ap-south-1 0 8080
+localhost false 42 asha@example.com
+swapped: 2 1
+port has type int, region has type string</pre></figure>
+
+  <h3>Zero values in practice</h3>
+  <p><code>%+v</code> prints a struct with its field names. Notice that a nil slice prints as <code>[]</code> but is still <code>nil</code>.</p>
+  <figure class="code" data-src="03-variables/zerovalues/main.go"><pre><code class="language-go">// Every variable starts with a usable &#34;zero value&#34;. There is no undefined.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+type Config struct {
+	Port    int
+	Host    string
+	Debug   bool
+	Timeout time.Duration
+	Tags    []string
+}
+
+func main() {
+	var count int
+	var price float64
+	var name string
+	var active bool
+	var user *Config
+	var tags []string
+	var byID map[int]string
+	var cfg Config
+
+	fmt.Printf(&#34;int=%v float64=%v string=%q bool=%v\n&#34;, count, price, name, active)
+	fmt.Printf(&#34;pointer=%v slice=%v (nil? %v) map=%v (nil? %v)\n&#34;, user, tags, tags == nil, byID, byID == nil)
+	fmt.Printf(&#34;struct=%+v\n&#34;, cfg)
+
+	// Zero values are usable: appending to a nil slice and reading a nil map both work.
+	tags = append(tags, &#34;beta&#34;)
+	fmt.Println(&#34;tags after append:&#34;, tags, &#34;| missing key reads zero:&#34;, byID[7] == &#34;&#34;)
+
+	// The classic trap: a zero Timeout means &#34;no timeout at all&#34;, not &#34;fail fast&#34;.
+	if cfg.Timeout == 0 {
+		fmt.Println(&#34;warning: Timeout is 0, requests could hang forever&#34;)
+	}
+}
+</code></pre><pre class="output" data-run="03-variables/zerovalues">int=0 float64=0 string=&#34;&#34; bool=false
+pointer=&lt;nil&gt; slice=[] (nil? true) map=map[] (nil? true)
+struct={Port:0 Host: Debug:false Timeout:0s Tags:[]}
+tags after append: [beta] | missing key reads zero: true
+warning: Timeout is 0, requests could hang forever</pre></figure>
+
+  <h3>The shadowed <code>err</code></h3>
+  <p>This builds without any complaint and quietly loses the error. It's one of the most common real bugs in Go code.</p>
+  <figure class="code" data-src="03-variables/shadowing/main.go"><pre><code class="language-go">// := inside an inner block declares a NEW variable that hides (shadows) the outer one.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+)
+
+func charge(amount int) (string, error) {
+	if amount &lt;= 0 {
+		return &#34;&#34;, errors.New(&#34;invalid amount&#34;)
+	}
+	return &#34;txn_123&#34;, nil
+}
+
+func buggy(amount int) error {
+	var err error
+	if amount &gt; 0 {
+		id, err := charge(-1) // BUG: this err is a new variable scoped to the if block
+		_ = id
+		_ = err
+	}
+	return err // always the outer err, which is still nil
+}
+
+func fixed(amount int) error {
+	var err error
+	if amount &gt; 0 {
+		var id string
+		id, err = charge(-1) // plain = assigns to the outer err
+		_ = id
+	}
+	return err
+}
+
+func main() {
+	fmt.Println(&#34;buggy returns:&#34;, buggy(100))
+	fmt.Println(&#34;fixed returns:&#34;, fixed(100))
+}
+</code></pre><pre class="output" data-run="03-variables/shadowing">buggy returns: &lt;nil&gt;
+fixed returns: invalid amount</pre></figure>
+
+  <h3>Constants, <code>iota</code> and untyped constants</h3>
+  <p><code>huge</code> is 2<sup>100</sup>, far too big for any integer type. It's still fine as an untyped constant, because the compiler works it out while building.</p>
+  <figure class="code" data-src="03-variables/constants/main.go"><pre><code class="language-go">// Constants, iota enums and untyped constants.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+// OrderStatus is an enum built from iota, which counts 0, 1, 2... inside a const block.
+type OrderStatus int
+
+const (
+	Pending   OrderStatus = iota // 0
+	Paid                         // 1 (the expression repeats: OrderStatus = iota)
+	Shipped                      // 2
+	Delivered                    // 3
+	Cancelled                    // 4
+)
+
+var statusNames = [...]string{&#34;pending&#34;, &#34;paid&#34;, &#34;shipped&#34;, &#34;delivered&#34;, &#34;cancelled&#34;}
+
+// Byte sizes using iota in an expression; _ skips the first value.
+const (
+	_  = iota
+	KB = 1 &lt;&lt; (10 * iota) // 1 &lt;&lt; 10
+	MB                    // 1 &lt;&lt; 20
+	GB                    // 1 &lt;&lt; 30
+)
+
+// Untyped constants have arbitrary precision until they are used.
+const huge = 1 &lt;&lt; 100
+const maxUpload = 25 * MB
+
+const requestTimeout = 3 * time.Second // typed: time.Duration
+
+func main() {
+	s := Shipped
+	fmt.Println(&#34;status:&#34;, s, statusNames[s])
+	fmt.Println(&#34;KB, MB, GB:&#34;, KB, MB, GB)
+	fmt.Println(&#34;maxUpload bytes:&#34;, maxUpload)
+	fmt.Println(&#34;huge &gt;&gt; 98 =&#34;, huge&gt;&gt;98) // fine: computed at compile time
+	fmt.Println(&#34;timeout:&#34;, requestTimeout, &#34;| in ms:&#34;, requestTimeout.Milliseconds())
+
+	var ratio float64 = 1 / 3.0 // untyped constant becomes float64 here
+	fmt.Printf(&#34;ratio: %.4f\n&#34;, ratio)
+}
+</code></pre><pre class="output" data-run="03-variables/constants">status: 2 shipped
+KB, MB, GB: 1024 1048576 1073741824
+maxUpload bytes: 26214400
+huge &gt;&gt; 98 = 4
+timeout: 3s | in ms: 3000
+ratio: 0.3333</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong><code>:=</code> in an inner block hides outer variables</strong><p>This happens most with <code>err</code>, inside <code>if</code> and <code>for</code> blocks. If you mean to set an existing variable, use <code>=</code>.</p></div>
+  <div class="gotcha"><strong><code>:=</code> doesn't work outside functions</strong><p>Outside functions, every declaration must start with a keyword (<code>var</code>, <code>const</code>, <code>func</code>, <code>type</code>). So <code>port := 8080</code> at the top of a file is a syntax error.</p></div>
+  <div class="gotcha"><strong>A zero value can mean "off" or "no limit"</strong><p><code>Timeout: 0</code> often means no timeout, and <code>MaxConns: 0</code> may mean unlimited. Read the docs for settings structs. If you need to tell "not set" apart from "set to zero", use a pointer (<code>*int</code>) or a separate boolean.</p></div>
+  <div class="gotcha"><strong>Adding a value in the middle of an <code>iota</code> list renumbers everything after it</strong><p>Say <code>OrderStatus</code> values are saved in a database as numbers. If you insert <code>Refunded</code> between <code>Paid</code> and <code>Shipped</code>, every saved <code>Shipped</code> now reads as <code>Refunded</code>. Add new values at the end, or save strings.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Give the shop its fixed facts as constants: its name, its currency and the GST rate. Add one variable, a counter that starts at its zero value.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/shopinfo.go</code>:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/shopinfo.go"><pre><code class="language-go">package main
+
+// Facts about the shop that never change while it runs.
+const (
+	shopName   = &#34;dukaan&#34;
+	currency   = &#34;INR&#34;
+	gstPercent = 18 // GST rate, in percent, included in every price
+)
+
+// ordersToday counts orders since the program started.
+// Declared without a value, it starts at its zero value: 0.
+var ordersToday int
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/shopinfo_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/shopinfo_test.go"><pre><code class="language-go">package main
+
+import &#34;testing&#34;
+
+func TestShopConstants(t *testing.T) {
+	if gstPercent != 18 {
+		t.Errorf(&#34;gstPercent = %d, want 18&#34;, gstPercent)
+	}
+	if currency != &#34;INR&#34; {
+		t.Errorf(&#34;currency = %q, want INR&#34;, currency)
+	}
+	if ordersToday != 0 {
+		t.Errorf(&#34;ordersToday starts at %d, want its zero value 0&#34;, ordersToday)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01/cmd/dukaan" data-test-run="TestShopConstants">=== RUN   TestShopConstants
+--- PASS: TestShopConstants
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is the difference between <code>var x = 1</code> and <code>x := 1</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> both declare a variable and work out its type; <code>:=</code> is the short form and only works inside functions.</p>
+    <p><code>var</code> also works outside functions, and lets you declare without a value (<code>var x int</code>) or with a written type. <code>:=</code> needs at least one new variable on the left. That's what lets you write <code>n, err := ...</code> when <code>err</code> already exists in the same scope.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What are zero values? Give examples.</summary><div class="answer">
+    <p><b>Short answer:</b> the value a variable gets when you don't give it one: <code>0</code>, <code>""</code>, <code>false</code> or <code>nil</code>, depending on the type.</p>
+    <p>Numbers start at <code>0</code>, strings at <code>""</code>, booleans at <code>false</code>. Pointers, slices, maps, channels, functions and interfaces start as <code>nil</code>. In structs and arrays, every field or element gets its own zero value. Go never leaves memory uninitialized and has no <code>undefined</code>, which removes a whole family of bugs.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you create an enum in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> make a named type and a <code>const</code> block with <code>iota</code>, which numbers the values 0, 1, 2, ….</p>
+    <p>For example <code>type OrderStatus int</code>, then <code>Pending OrderStatus = iota; Paid; Shipped</code>. You usually add a <code>String()</code> method so the values print nicely; the <code>stringer</code> tool (run with <code>go generate</code>) can write it for you. The named type gives some safety, but any int can still be converted to it on purpose.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Can you change a variable's type after declaring it with <code>:=</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> no. The type is fixed when you build; <code>:=</code> only works it out once.</p>
+    <p>Putting a value of another type into it is a compile error. If you really need one variable to hold different types, you'd use an interface type such as <code>any</code>. That's a deliberate choice with its own costs (Topic 14).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is variable shadowing, and how can it cause bugs?</summary><div class="answer">
+    <p><b>Short answer:</b> it's when an inner block declares a variable with the same name as an outer one and hides it; with <code>err</code>, it can make a function silently ignore an error.</p>
+    <p>In Go it usually happens with <code>:=</code> inside <code>if</code>, <code>for</code> or <code>switch</code> blocks. The classic bug: <code>var err error</code> outside, then <code>x, err := f()</code> inside an <code>if</code>. The error goes into a new, inner <code>err</code>, and the function returns the outer one, which is still nil. The failure disappears. Fix it by using <code>=</code>. The shadow check in golangci-lint can catch it.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is an untyped constant? Why can <code>const big = 1 &lt;&lt; 100</code> compile?</summary><div class="answer">
+    <p><b>Short answer:</b> an untyped constant has no fixed type yet; the compiler keeps it very precisely and only picks a type when you use it.</p>
+    <p>The compiler stores untyped constants with at least 256 bits of precision for integers. <code>1 &lt;&lt; 100</code> is fine as a constant. Using it as an <code>int</code> would fail to compile because it doesn't fit, but something like <code>big &gt;&gt; 98</code> fits and works. The same flexibility is why <code>time.Sleep(2 * time.Second)</code> works: the <code>2</code> becomes a <code>time.Duration</code> automatically.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does "make the zero value useful" mean? Give examples from the standard library.</summary><div class="answer">
+    <p><b>Short answer:</b> design types so a plain <code>var x T</code> already works correctly, with no setup call needed.</p>
+    <p>Examples: <code>var mu sync.Mutex</code> is an unlocked mutex, <code>var buf bytes.Buffer</code> is an empty buffer ready for writing, <code>var wg sync.WaitGroup</code> is ready to use, and you can append to a nil slice. This means less setup code and no "forgot to call New()" bugs. When the zero value can't work, for example a struct that holds a map, you provide a <code>New...</code> function or create the map on first use.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is the zero value of a struct, and how do you check whether one is "empty"?</summary><div class="answer">
+    <p><b>Short answer:</b> every field at its own zero value; you can compare with <code>cfg == Config{}</code> if all the fields can be compared.</p>
+    <p>If a field can't be compared (a slice, map or function), that comparison won't compile. Then you check specific fields, use <code>reflect.ValueOf(cfg).IsZero()</code>, or better, add an explicit <code>IsSet</code> or <code>Valid</code> field.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>In a JSON PATCH endpoint, how do you tell a field that was "not sent" from one sent as the zero value?</summary><div class="answer">
+    <p><b>Short answer:</b> use pointer fields (nil means "not sent"), a wrapper type that records whether the field was set, or check which keys were in the JSON.</p>
+    <p>With a plain field you can't tell: <code>{"quantity": 0}</code> and <code>{}</code> both give <code>Quantity == 0</code>. Common fixes: pointer fields (<code>Quantity *int</code>, where nil means absent); a generic "optional" wrapper type with a <code>Set bool</code> field and its own <code>UnmarshalJSON</code>; or decoding into <code>map[string]json.RawMessage</code> to see which keys were sent. Pointers are the simplest, but you end up with nil checks everywhere. Wrapper types are clearer for APIs with many optional fields.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What are the risks of using <code>iota</code> values that get persisted or sent over the wire?</summary><div class="answer">
+    <p><b>Short answer:</b> the numbers depend on the order you wrote them in, so reordering or inserting a value silently changes the meaning of saved or sent data.</p>
+    <p>This affects data already in a database, in a cache, or sent to other services. Also, 0 is often a real status, so you can't tell "not set" from the first value. Ways to stay safe: start real values at 1 and keep 0 for <code>Unknown</code> or <code>Invalid</code>; give saved enums explicit numbers; only ever add at the end; or save the string form and convert with <code>String()</code> and a parse function. Protobuf enums follow the same rule: value 0 is reserved for UNSPECIFIED.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Does Go have <code>const</code> for slices, maps or structs? How do you get immutability?</summary><div class="answer">
+    <p><b>Short answer:</b> no; constants can only be booleans, numbers, strings and runes. You protect other data by hiding it and handing out copies.</p>
+    <p>The language has no way to make other values fully unchangeable. To get close: keep the variable unexported and offer a function that returns a copy (for example with <code>slices.Clone</code> or <code>maps.Clone</code>); use arrays, which are copied when assigned, for small fixed tables; or offer read-only methods. A package-level "constant" like <code>var DefaultRoles = []string{...}</code> is risky, because any package that imports it can change it while the program runs.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>:=</code> declares a variable and works out its type, inside functions only. <code>var</code> works everywhere.</li>
+    <li>Every variable starts at its zero value: <code>0</code>, <code>""</code>, <code>false</code> or <code>nil</code>. There is no undefined.</li>
+    <li>Check what a zero value <em>means</em> in settings: <code>Timeout: 0</code> can mean "never time out".</li>
+    <li><code>:=</code> in an inner block hides (shadows) outer variables. Watch out with <code>err</code>.</li>
+    <li>Enums are a named type plus a <code>const</code> block with <code>iota</code>. Never reorder values that are saved.</li>
+    <li>Untyped constants are very precise and take the type of wherever you use them.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

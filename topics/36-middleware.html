@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Middleware · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/middleware-onion.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="36-middleware">
+<main class="topic">
+<header>
+  <p class="kicker">Part 7, topic 36</p>
+  <h1>Middleware</h1>
+  <p class="lede">Request IDs, access logs, catching panics, login checks, CORS, rate limits and timeouts apply to every endpoint, so they don't belong inside every handler. In Go they're <em>middleware</em>: plain functions that wrap an <code>http.Handler</code> and return another one.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <figure class="code"><pre><code class="language-go">type Middleware func(http.Handler) http.Handler
+
+func logging(next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        // before: runs on the way in
+        next.ServeHTTP(w, r)   // call the next layer (or don't, to short-circuit)
+        // after: runs on the way out
+    })
+}</code></pre></figure>
+  <ul>
+    <li><strong>Order matters.</strong> <code>a(b(c(handler)))</code> runs a → b → c → handler → c → b → a. A typical order, outermost first: request ID → access log/metrics/tracing → recovery → CORS → rate limit → auth → handler.</li>
+    <li><strong>Stop early</strong> by writing a response and returning without calling <code>next</code> (for a 401, a 429, or a CORS preflight).</li>
+    <li><strong>Pass data inward</strong> through the request context: <code>r.WithContext(context.WithValue(…))</code> with a private key type (Topic 25). Use it for the request ID, the logged-in user and the trace span.</li>
+    <li><strong>Read the response</strong> by wrapping the <code>ResponseWriter</code> in a struct that records the status and size. Give it an <code>Unwrap()</code> method, so <code>http.ResponseController</code> can still reach <code>Flush</code>, deadlines and hijacking underneath.</li>
+    <li>Middleware with settings is a function that <em>returns</em> middleware: <code>accessLog(logger)</code>, <code>rateLimit(10, 20)</code>.</li>
+  </ul>
+  <aside class="hook"><p>Middleware is the security line at an airport. Every passenger goes through the same gates in the same order (ID check, bag scan, boarding pass) before reaching their own gate, the handler. Each gate can wave you on or stop you right there.</p><p><b>Remember:</b> <code>func(http.Handler) http.Handler</code>. The outermost wrapper runs first.</p></aside>
+
+  <h3>Built-in helpers in <code>net/http</code></h3>
+  <table>
+    <tr><th>Helper</th><th>Use</th></tr>
+    <tr><td><code>http.TimeoutHandler(h, d, msg)</code></td><td>Returns 503 after <code>d</code>, and cancels the handler's context.</td></tr>
+    <tr><td><code>http.MaxBytesHandler(h, n)</code></td><td>Caps the request body size for every route.</td></tr>
+    <tr><td><code>http.StripPrefix(prefix, h)</code></td><td>Puts a handler under a path prefix.</td></tr>
+    <tr><td><code>http.NewCrossOriginProtection()</code> (Go 1.25)</td><td>CSRF protection: rejects requests that change data and come from another site, using the <code>Sec-Fetch-Site</code>/<code>Origin</code> headers.</td></tr>
+    <tr><td><code>http.NewResponseController(w)</code></td><td>Flush, read/write deadlines per request, and full duplex, even through wrappers that have <code>Unwrap</code>.</td></tr>
+  </table>
+
+  <aside class="js-note"><b>In JS →</b> Express middleware is <code>(req, res, next) =&gt; { …; next(); }</code>, and Koa's <code>await next()</code> is the closest match to Go's "code before and after <code>next.ServeHTTP</code>". Go has no <code>app.use()</code>: you wrap handlers yourself (or use a small helper, or chi's <code>r.Use</code>). Data for one request goes in <code>context</code>, instead of being stuck onto <code>req</code>.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: the middleware onion</h2>
+  <div class="anim" data-anim="middleware-onion" aria-label="Animation of a request passing through request ID, access log, recovery and auth layers to the handler, then back out"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Making an API debuggable and safe in one afternoon</h3>
+    <p>An on-call engineer couldn't match a customer's "500 error at 14:02" to any log line. Logs had no request IDs, panics killed connections without leaving a trace, and one endpoint had forgotten its login check. The team added one middleware stack in <code>main.go</code>:</p>
+    <ul>
+      <li><strong>Request ID</strong>: reuses the gateway's <code>X-Request-ID</code> or makes a new one, returns it in the response, and puts it in every log line. Support now asks customers for the ID.</li>
+      <li><strong>Access log</strong> with the status, bytes and duration of every request, which also feeds the latency charts.</li>
+      <li><strong>Recovery</strong>: a panic becomes a logged 500 with the request ID and an alert, not a dropped connection.</li>
+      <li><strong>Auth</strong> applied to everything under <code>/api/</code> at once, so new endpoints are protected by default.</li>
+      <li><strong>CORS</strong> for the web app's own site only, <strong>rate limits</strong> per API key with <code>Retry-After</code>, and a 10-second <code>TimeoutHandler</code> on report endpoints.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>The onion: the order things run in</h3>
+  <figure class="code" data-src="36-middleware/onion/main.go"><pre><code class="language-go">// Middleware is func(http.Handler) http.Handler. Each layer can act before
+// and after the next one, like layers of an onion.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+)
+
+func layer(name string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Println(&#34;→ enter&#34;, name)
+			next.ServeHTTP(w, r)
+			fmt.Println(&#34;← leave&#34;, name)
+		})
+	}
+}
+
+// chain applies middleware so the first listed is the outermost layer.
+func chain(h http.Handler, mws ...func(http.Handler) http.Handler) http.Handler {
+	for i := len(mws) - 1; i &gt;= 0; i-- {
+		h = mws[i](h)
+	}
+	return h
+}
+
+func main() {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Println(&#34;   handler runs&#34;)
+	})
+	h := chain(handler, layer(&#34;requestID&#34;), layer(&#34;logging&#34;), layer(&#34;recover&#34;), layer(&#34;auth&#34;))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(&#34;GET&#34;, &#34;/&#34;, nil))
+}
+</code></pre><pre class="output" data-run="36-middleware/onion">→ enter requestID
+→ enter logging
+→ enter recover
+→ enter auth
+   handler runs
+← leave auth
+← leave recover
+← leave logging
+← leave requestID</pre></figure>
+
+  <h3>A production-style stack</h3>
+  <figure class="code" data-src="36-middleware/chain/main.go"><pre><code class="language-go">// A realistic stack: request ID → access log → panic recovery → auth → handler.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;os&#34;
+	&#34;sync/atomic&#34;
+	&#34;time&#34;
+)
+
+type ctxKey struct{}
+
+// --- request ID: reuse the caller&#39;s or create one, store it in the context ---
+var seq atomic.Int64 // demo only: real code uses crypto/rand.Text() or a UUID
+
+func requestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get(&#34;X-Request-ID&#34;)
+		if id == &#34;&#34; {
+			id = fmt.Sprintf(&#34;req-%03d&#34;, seq.Add(1))
+		}
+		w.Header().Set(&#34;X-Request-ID&#34;, id)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, id)))
+	})
+}
+
+func idFrom(ctx context.Context) string { s, _ := ctx.Value(ctxKey{}).(string); return s }
+
+// --- access log: needs the status code, so wrap the ResponseWriter ---
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int
+}
+
+func (s *statusRecorder) WriteHeader(code int) { s.status = code; s.ResponseWriter.WriteHeader(code) }
+func (s *statusRecorder) Write(b []byte) (int, error) {
+	if s.status == 0 {
+		s.status = http.StatusOK
+	}
+	n, err := s.ResponseWriter.Write(b)
+	s.bytes += n
+	return n, err
+}
+
+// Unwrap lets http.ResponseController reach Flush/SetWriteDeadline underneath.
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+func accessLog(log *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+			rec := &amp;statusRecorder{ResponseWriter: w}
+			next.ServeHTTP(rec, r)
+			log.Info(&#34;request&#34;, &#34;id&#34;, idFrom(r.Context()), &#34;method&#34;, r.Method, &#34;path&#34;, r.URL.Path,
+				&#34;status&#34;, rec.status, &#34;bytes&#34;, rec.bytes, &#34;duration&#34;, time.Since(start))
+		})
+	}
+}
+
+// --- recovery: turn a panic into a logged 500 instead of a dropped connection ---
+func recoverer(log *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() {
+				if v := recover(); v != nil {
+					if v == http.ErrAbortHandler {
+						panic(v) // deliberate abort: let net/http handle it
+					}
+					log.Error(&#34;panic&#34;, &#34;id&#34;, idFrom(r.Context()), &#34;value&#34;, v)
+					http.Error(w, &#34;internal error&#34;, http.StatusInternalServerError)
+				}
+			}()
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// --- auth: reject early, before the handler does any work ---
+func requireToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(&#34;Authorization&#34;) != &#34;Bearer demo-token&#34; {
+			http.Error(w, &#34;unauthorized&#34;, http.StatusUnauthorized)
+			return // not calling next: the request stops here
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	// Drop time and duration so the demo prints the same thing every run.
+	log := slog.New(slog.NewTextHandler(os.Stdout, &amp;slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey || a.Key == &#34;duration&#34; {
+				return slog.Attr{}
+			}
+			return a
+		},
+	}))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(&#34;GET /orders&#34;, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[{&#34;id&#34;:&#34;A1&#34;}]`)
+	})
+	mux.HandleFunc(&#34;GET /boom&#34;, func(w http.ResponseWriter, r *http.Request) {
+		var m map[string]int
+		m[&#34;x&#34;] = 1 // nil map write: panics
+	})
+
+	api := requestID(accessLog(log)(recoverer(log)(requireToken(mux))))
+
+	send := func(path, token, id string) {
+		req := httptest.NewRequest(&#34;GET&#34;, path, nil)
+		if token != &#34;&#34; {
+			req.Header.Set(&#34;Authorization&#34;, &#34;Bearer &#34;+token)
+		}
+		if id != &#34;&#34; {
+			req.Header.Set(&#34;X-Request-ID&#34;, id)
+		}
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, req)
+		fmt.Printf(&#34;  ⇒ %d, X-Request-ID: %s\n&#34;, rec.Code, rec.Header().Get(&#34;X-Request-ID&#34;))
+	}
+	send(&#34;/orders&#34;, &#34;demo-token&#34;, &#34;&#34;)
+	send(&#34;/orders&#34;, &#34;&#34;, &#34;&#34;)
+	send(&#34;/boom&#34;, &#34;demo-token&#34;, &#34;from-gateway-7&#34;)
+}
+</code></pre><pre class="output" data-run="36-middleware/chain">level=INFO msg=request id=req-001 method=GET path=/orders status=200 bytes=13
+  ⇒ 200, X-Request-ID: req-001
+level=INFO msg=request id=req-002 method=GET path=/orders status=401 bytes=13
+  ⇒ 401, X-Request-ID: req-002
+level=ERROR msg=panic id=from-gateway-7 value=&#34;assignment to entry in nil map&#34;
+level=INFO msg=request id=from-gateway-7 method=GET path=/boom status=500 bytes=15
+  ⇒ 500, X-Request-ID: from-gateway-7</pre></figure>
+  <ul>
+    <li>The 401 request is still logged, because the logger sits outside auth.</li>
+    <li>The panic is logged by recovery <em>and</em> shows in the access log as a 500, with the gateway's request ID on both lines.</li>
+    <li>The demo removes <code>time</code> and <code>duration</code> from the log so the output is the same on every run. Real logs keep them.</li>
+  </ul>
+
+  <h3>CORS and CSRF protection</h3>
+  <figure class="code" data-src="36-middleware/cors/main.go"><pre><code class="language-go">// CORS lets a browser app on another origin call your API. Separately,
+// http.CrossOriginProtection (Go 1.25+) blocks cross-site form posts (CSRF).
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;slices&#34;
+)
+
+var allowedOrigins = []string{&#34;https://shop.example.com&#34;}
+
+func cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get(&#34;Origin&#34;)
+		w.Header().Add(&#34;Vary&#34;, &#34;Origin&#34;) // responses differ per origin: tell caches
+		if slices.Contains(allowedOrigins, origin) {
+			w.Header().Set(&#34;Access-Control-Allow-Origin&#34;, origin)
+			w.Header().Set(&#34;Access-Control-Allow-Credentials&#34;, &#34;true&#34;)
+		}
+		// Preflight: the browser asks before sending a non-simple request.
+		if r.Method == http.MethodOptions &amp;&amp; r.Header.Get(&#34;Access-Control-Request-Method&#34;) != &#34;&#34; {
+			w.Header().Set(&#34;Access-Control-Allow-Methods&#34;, &#34;GET, POST, PATCH, DELETE&#34;)
+			w.Header().Set(&#34;Access-Control-Allow-Headers&#34;, &#34;Authorization, Content-Type&#34;)
+			w.Header().Set(&#34;Access-Control-Max-Age&#34;, &#34;600&#34;)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, &#34;ok&#34;) })
+	h := cors(api)
+
+	try := func(method, origin string, preflight bool) {
+		req := httptest.NewRequest(method, &#34;/api/cart&#34;, nil)
+		req.Header.Set(&#34;Origin&#34;, origin)
+		if preflight {
+			req.Header.Set(&#34;Access-Control-Request-Method&#34;, &#34;PATCH&#34;)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		allow := rec.Header().Get(&#34;Access-Control-Allow-Origin&#34;)
+		if allow == &#34;&#34; {
+			allow = &#34;(none: browser blocks the response)&#34;
+		}
+		fmt.Printf(&#34;%-7s from %-28s → %d, Allow-Origin: %s\n&#34;, method, origin, rec.Code, allow)
+	}
+	try(&#34;OPTIONS&#34;, &#34;https://shop.example.com&#34;, true)
+	try(&#34;GET&#34;, &#34;https://shop.example.com&#34;, false)
+	try(&#34;GET&#34;, &#34;https://evil.example.net&#34;, false)
+
+	// CSRF protection: a browser sends Sec-Fetch-Site on every request.
+	csrf := http.NewCrossOriginProtection()
+	protected := csrf.Handler(api)
+	for _, site := range []string{&#34;same-origin&#34;, &#34;cross-site&#34;} {
+		req := httptest.NewRequest(&#34;POST&#34;, &#34;/account/email&#34;, nil)
+		req.Header.Set(&#34;Sec-Fetch-Site&#34;, site)
+		rec := httptest.NewRecorder()
+		protected.ServeHTTP(rec, req)
+		fmt.Printf(&#34;POST with Sec-Fetch-Site: %-11s → %d\n&#34;, site, rec.Code)
+	}
+}
+</code></pre><pre class="output" data-run="36-middleware/cors">OPTIONS from https://shop.example.com     → 204, Allow-Origin: https://shop.example.com
+GET     from https://shop.example.com     → 200, Allow-Origin: https://shop.example.com
+GET     from https://evil.example.net     → 200, Allow-Origin: (none: browser blocks the response)
+POST with Sec-Fetch-Site: same-origin → 200
+POST with Sec-Fetch-Site: cross-site  → 403</pre></figure>
+  <p>CORS doesn't block the request: the server still answered 200 to the evil site. It only tells the <em>browser</em> whether the page may read the response. Real protection for endpoints that change data comes from authentication plus CSRF protection like <code>CrossOriginProtection</code>.</p>
+
+  <h3>Rate limiting per client</h3>
+  <figure class="code" data-src="36-middleware/ratelimit/main.go"><pre><code class="language-go">// Per-client rate limiting: a token bucket per API key, refilled over time.
+// (golang.org/x/time/rate provides a production-grade limiter; see Topic 26.)
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strconv&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+type limiter struct {
+	mu      sync.Mutex
+	buckets map[string]*bucket
+	rate    float64 // tokens per second
+	burst   float64
+	now     func() time.Time
+}
+
+func (l *limiter) allow(key string) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	b, ok := l.buckets[key]
+	if !ok {
+		b = &amp;bucket{tokens: l.burst, last: now}
+		l.buckets[key] = b
+	}
+	b.tokens = min(l.burst, b.tokens+now.Sub(b.last).Seconds()*l.rate)
+	b.last = now
+	if b.tokens &lt; 1 {
+		wait := time.Duration((1 - b.tokens) / l.rate * float64(time.Second))
+		return false, wait
+	}
+	b.tokens--
+	return true, 0
+}
+
+func (l *limiter) middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get(&#34;X-API-Key&#34;) // or the client IP for anonymous traffic
+		if ok, wait := l.allow(key); !ok {
+			w.Header().Set(&#34;Retry-After&#34;, strconv.Itoa(int(wait.Seconds()+0.999)))
+			http.Error(w, &#34;rate limit exceeded&#34;, http.StatusTooManyRequests)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	clock := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC) // a fake clock keeps the demo exact
+	l := &amp;limiter{buckets: map[string]*bucket{}, rate: 1, burst: 3, now: func() time.Time { return clock }}
+	h := l.middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+
+	call := func(key string) {
+		req := httptest.NewRequest(&#34;GET&#34;, &#34;/search&#34;, nil)
+		req.Header.Set(&#34;X-API-Key&#34;, key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		extra := &#34;&#34;
+		if ra := rec.Header().Get(&#34;Retry-After&#34;); ra != &#34;&#34; {
+			extra = &#34; Retry-After: &#34; + ra
+		}
+		fmt.Printf(&#34;  %s → %d%s\n&#34;, key, rec.Code, extra)
+	}
+	fmt.Println(&#34;burst of 4 from one client (burst=3, 1 token/s):&#34;)
+	for range 4 {
+		call(&#34;client-a&#34;)
+	}
+	fmt.Println(&#34;another client has its own bucket:&#34;)
+	call(&#34;client-b&#34;)
+	clock = clock.Add(2 * time.Second)
+	fmt.Println(&#34;2 seconds later:&#34;)
+	call(&#34;client-a&#34;)
+}
+</code></pre><pre class="output" data-run="36-middleware/ratelimit">burst of 4 from one client (burst=3, 1 token/s):
+  client-a → 200
+  client-a → 200
+  client-a → 200
+  client-a → 429 Retry-After: 1
+another client has its own bucket:
+  client-b → 200
+2 seconds later:
+  client-a → 200</pre></figure>
+  <p>The in-memory map of buckets grows with every new key. Production limiters remove idle entries. Services with many copies running keep the counters in Redis (Topic 40), so the limit applies across all of them.</p>
+
+  <h3>Timeouts per handler</h3>
+  <figure class="code" data-src="36-middleware/timeout/main.go"><pre><code class="language-go">// http.TimeoutHandler gives a handler a deadline: past it, the client gets a
+// 503 and the handler&#39;s context is cancelled so its work can stop.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;time&#34;
+)
+
+func main() {
+	stopped := make(chan error, 1)
+	slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case &lt;-time.After(2 * time.Second): // a slow report query
+			fmt.Fprint(w, &#34;report&#34;)
+		case &lt;-r.Context().Done():
+			stopped &lt;- r.Context().Err() // stop work nobody is waiting for
+		}
+	})
+	h := http.TimeoutHandler(slow, 50*time.Millisecond, &#34;report took too long, try again later&#34;)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(&#34;GET&#34;, &#34;/reports/annual&#34;, nil))
+	fmt.Println(&#34;status:&#34;, rec.Code)
+	fmt.Println(&#34;body:  &#34;, rec.Body.String())
+	fmt.Println(&#34;handler saw:&#34;, &lt;-stopped)
+}
+</code></pre><pre class="output" data-run="36-middleware/timeout">status: 503
+body:   report took too long, try again later
+handler saw: context deadline exceeded</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Wrong order</strong><p>Recovery outside the logger means panics never get an access-log line. Auth after an expensive body parser wastes work on requests that aren't logged in. The request ID must be outermost to show up everywhere.</p></div>
+  <aside class="hook"><p>Put the guard who catches falling things (<code>recoverer</code>) inside the one who writes the logbook (<code>accessLog</code>). Otherwise a crash happens where nobody is writing it down.</p><p><b>Remember:</b> requestID → log → recover → your handlers.</p></aside>
+  <div class="gotcha"><strong>Wrappers hiding methods</strong><p>A <code>ResponseWriter</code> wrapper without <code>Unwrap()</code> hides <code>Flush</code> and <code>Hijack</code> from code that checks for them or uses <code>ResponseController</code>. That breaks streaming (SSE) and WebSockets.</p></div>
+  <div class="gotcha"><strong>Status never set</strong><p>Handlers that only call <code>Write</code> never call <code>WriteHeader</code>, so a recorder must treat the first <code>Write</code> as status 200.</p></div>
+  <div class="gotcha"><strong>CORS with <code>*</code> and credentials</strong><p><code>Access-Control-Allow-Origin: *</code> can't be used with cookies or credentials. Echoing back whatever <code>Origin</code> arrives is as bad as allowing everyone. Use an allow-list, and add <code>Vary: Origin</code>.</p></div>
+  <div class="gotcha"><strong>Goroutines inside handlers</strong><p>Recovery middleware only catches panics on the request's own goroutine. A goroutine started by a handler needs its own <code>recover</code>, or a panic there crashes the whole server.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Three things every request needs, written once instead of in every handler: an ID to find its log lines by, one log line saying how it went, and a safety net so a panic in one handler returns a 500 instead of killing the connection.</p>
+  <ol class="build-files">
+    <li>Add <code>httpapi/middleware.go</code>. A client may send its own <code>X-Request-ID</code>, but only if it's short and plain, because it ends up in your logs. <code>statusRecorder</code> wraps the ResponseWriter to see the status code the handler chose:
+      <figure class="code" data-src="shop/part-07/httpapi/middleware.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;context&#34;
+	&#34;crypto/rand&#34;
+	&#34;encoding/hex&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+	&#34;regexp&#34;
+	&#34;runtime/debug&#34;
+	&#34;time&#34;
+)
+
+// Middleware is a function that wraps a handler to add something to
+// every request. They nest like layers: the outermost runs first.
+
+type ctxKey int
+
+const requestIDKey ctxKey = iota
+
+var safeID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+// requestID gives every request an ID, so one request&#39;s log lines can be
+// found among thousands. A caller&#39;s X-Request-ID is kept if it&#39;s safe
+// (it goes into our logs); otherwise a new one is made.
+func requestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get(&#34;X-Request-ID&#34;)
+		if !safeID.MatchString(id) {
+			b := make([]byte, 8)
+			rand.Read(b)
+			id = hex.EncodeToString(b)
+		}
+		w.Header().Set(&#34;X-Request-ID&#34;, id)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey, id)))
+	})
+}
+
+// RequestIDFrom returns the request&#39;s ID, or &#34;&#34; outside a request.
+func RequestIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey).(string)
+	return id
+}
+
+// statusRecorder remembers the status code a handler sent.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	if s.status == 0 {
+		s.status = code
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Write(b []byte) (int, error) {
+	if s.status == 0 {
+		s.status = http.StatusOK // Write without WriteHeader means 200
+	}
+	return s.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.ResponseController reach the real writer.
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+// accessLog writes one line per request: what was asked, the answer&#39;s
+// status code and how long it took.
+func accessLog(log *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &amp;statusRecorder{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		log.InfoContext(r.Context(), &#34;request&#34;,
+			&#34;method&#34;, r.Method, &#34;path&#34;, r.URL.Path, &#34;status&#34;, rec.status,
+			&#34;duration&#34;, time.Since(start), &#34;request_id&#34;, RequestIDFrom(r.Context()))
+	})
+}
+
+// recoverer turns a panic in a handler into a 500 for that one request,
+// and logs the panic with its stack. Without it, net/http would still
+// keep the server running, but the client gets a dropped connection.
+func recoverer(log *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			v := recover()
+			if v == nil {
+				return
+			}
+			if v == http.ErrAbortHandler { // a deliberate abort: let net/http handle it
+				panic(v)
+			}
+			log.ErrorContext(r.Context(), &#34;panic&#34;, &#34;err&#34;, v, &#34;stack&#34;, string(debug.Stack()),
+				&#34;request_id&#34;, RequestIDFrom(r.Context()))
+			writeProblem(w, http.StatusInternalServerError, &#34;something went wrong on our side&#34;)
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+</code></pre></figure></li>
+    <li>Wrap the mux in <code>New</code> in <code>httpapi/server.go</code>. Add this line just before <code>return h</code>:
+      <figure class="code" data-in="shop/part-07/httpapi/server.go"><pre><code class="language-go">var h http.Handler = mux
+	// requestID is outermost, so the log and the recoverer both see the ID.
+	h = requestID(accessLog(log, recoverer(log, h)))
+return h
+</code></pre></figure></li>
+    <li>Add <code>httpapi/middleware_test.go</code> and run it. One test makes a handler panic on purpose:
+      <figure class="code" data-src="shop/part-07/httpapi/middleware_test.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;bytes&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/checkout&#34;
+)
+
+func TestRequestIDEchoed(t *testing.T) {
+	s := newShop(t)
+	if got := s.do(t, &#34;GET&#34;, &#34;/healthz&#34;, &#34;&#34;, &#34;X-Request-ID&#34;, &#34;abc-123&#34;).Header().Get(&#34;X-Request-ID&#34;); got != &#34;abc-123&#34; {
+		t.Errorf(&#34;X-Request-ID = %q, want the caller&#39;s abc-123&#34;, got)
+	}
+	if got := s.do(t, &#34;GET&#34;, &#34;/healthz&#34;, &#34;&#34;).Header().Get(&#34;X-Request-ID&#34;); len(got) != 16 {
+		t.Errorf(&#34;X-Request-ID = %q, want a new 16-character ID&#34;, got)
+	}
+	// A caller can&#39;t put anything they like into our logs.
+	if got := s.do(t, &#34;GET&#34;, &#34;/healthz&#34;, &#34;&#34;, &#34;X-Request-ID&#34;, &#34;bad id\nINFO fake&#34;).Header().Get(&#34;X-Request-ID&#34;); strings.ContainsAny(got, &#34; \n&#34;) {
+		t.Errorf(&#34;X-Request-ID = %q: unsafe value was kept&#34;, got)
+	}
+}
+
+func TestRecoverReturns500(t *testing.T) {
+	var logs bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&amp;logs, nil))
+	h := recoverer(log, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		var m map[string]int
+		m[&#34;x&#34;] = 1 // panics
+	}))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(&#34;GET&#34;, &#34;/boom&#34;, nil))
+	if w.Code != http.StatusInternalServerError || strings.Contains(w.Body.String(), &#34;nil map&#34;) {
+		t.Errorf(&#34;status = %d body %q: want 500 without the panic&#39;s details&#34;, w.Code, w.Body)
+	}
+	if !strings.Contains(logs.String(), &#34;nil map&#34;) || !strings.Contains(logs.String(), `&#34;stack&#34;`) {
+		t.Errorf(&#34;log should record the panic and its stack: %s&#34;, logs.String())
+	}
+}
+
+func TestAccessLogHasStatus(t *testing.T) {
+	s := newShop(t)
+	var logs bytes.Buffer
+	svc := &amp;checkout.Service{Store: s.store, Payments: s.pay}
+	s.h = New(svc, s.store, slog.New(slog.NewJSONHandler(&amp;logs, nil)))
+	s.do(t, &#34;GET&#34;, &#34;/v1/products/NOPE-1&#34;, &#34;&#34;, &#34;X-Request-ID&#34;, &#34;req-7&#34;)
+	line := logs.String()
+	for _, want := range []string{`&#34;msg&#34;:&#34;request&#34;`, `&#34;method&#34;:&#34;GET&#34;`, `&#34;path&#34;:&#34;/v1/products/NOPE-1&#34;`, `&#34;status&#34;:404`, `&#34;request_id&#34;:&#34;req-7&#34;`} {
+		if !strings.Contains(line, want) {
+			t.Errorf(&#34;access log %s is missing %s&#34;, line, want)
+		}
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/httpapi" data-test-run="TestRequestIDEchoed|TestRecoverReturns500|TestAccessLogHasStatus">=== RUN   TestRequestIDEchoed
+--- PASS: TestRequestIDEchoed
+=== RUN   TestRecoverReturns500
+--- PASS: TestRecoverReturns500
+=== RUN   TestAccessLogHasStatus
+--- PASS: TestAccessLogHasStatus
+PASS
+ok  	github.com/you/dukaan/httpapi</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-07</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is middleware in Go, and what's its signature?</summary><div class="answer">
+    <p><b>Short answer:</b> a function that takes an <code>http.Handler</code> and returns a new one that wraps it: <code>func(http.Handler) http.Handler</code>.</p>
+    <p>A function that takes an <code>http.Handler</code> and returns a new <code>http.Handler</code> wrapping it: <code>func(next http.Handler) http.Handler</code>. The returned handler can run code before calling <code>next.ServeHTTP</code>, after it, or skip it entirely. It's used for cross-cutting concerns like logging, auth, recovery, CORS and rate limiting, so handlers contain only business logic.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you chain multiple middleware?</summary><div class="answer">
+    <p><b>Short answer:</b> wrap them inside each other, <code>a(b(c(h)))</code>, or with a small helper that loops over a list.</p>
+    <p>Nest them: <code>h := requestID(logging(recoverer(auth(mux))))</code>, or write a helper that loops over a slice in reverse so the first listed is outermost. Routers like chi provide <code>r.Use(mw…)</code>. The outermost runs first on the way in and last on the way out.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How does middleware stop a request, for example when unauthenticated?</summary><div class="answer">
+    <p><b>Short answer:</b> it writes the response itself (like a 401) and returns without calling <code>next</code>.</p>
+    <p>It writes a response (<code>http.Error(w, "unauthorized", 401)</code>) and returns <em>without</em> calling <code>next.ServeHTTP</code>. The inner layers and handler never run. The same pattern handles rate limits (429) and CORS preflights (204).</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you pass data from middleware to the handler?</summary><div class="answer">
+    <p><b>Short answer:</b> put it in the request context with <code>context.WithValue</code> and a private key type, then read it in the handler.</p>
+    <p>Through the request context: <code>ctx := context.WithValue(r.Context(), userKey{}, user)</code>, then <code>next.ServeHTTP(w, r.WithContext(ctx))</code>. Use an unexported key type to avoid collisions, and a typed helper like <code>UserFrom(ctx)</code> to read it. Keep context values to request-scoped data (user, request ID, trace span), not optional function parameters.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you log the response status code in middleware?</summary><div class="answer">
+    <p><b>Short answer:</b> wrap the <code>ResponseWriter</code> in a struct that records the status passed to <code>WriteHeader</code> (200 if only <code>Write</code> is called).</p>
+    <p><code>http.ResponseWriter</code> has no getter for the status, so wrap it in a struct that embeds the original, overrides <code>WriteHeader</code> to record the code, and overrides <code>Write</code> to default to 200 and count bytes. Pass the wrapper to <code>next</code> and read the fields afterwards. Add <code>Unwrap() http.ResponseWriter</code> so <code>http.ResponseController</code> can still flush and set deadlines.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>In what order would you put request ID, logging, recovery and auth, and why?</summary><div class="answer">
+    <p><b>Short answer:</b> request ID first so everything can use it, then logging, then recovery so panics get logged, then auth just before the handler.</p>
+    <p>Request ID outermost, so every log line, including errors from other layers, carries it. Then logging/metrics, so every request is measured, including rejected and panicking ones. Then recovery, inside logging, so a panic becomes a 500 that the logger records. Then CORS and rate limiting, cheap rejections before expensive work. Then auth. Then the handler. Route-specific middleware (an admin-only check) wraps only those routes.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How does CORS work, and what is a preflight request?</summary><div class="answer">
+    <p><b>Short answer:</b> the browser asks the server whether a page from another site may read its responses; for risky requests it first sends an OPTIONS "preflight" to ask.</p>
+    <p>Browsers block a page from reading responses from another origin unless the server opts in with <code>Access-Control-Allow-Origin</code>. For "non-simple" requests (methods like PATCH/DELETE, JSON content type, custom headers like Authorization), the browser first sends an <code>OPTIONS</code> preflight with <code>Access-Control-Request-Method</code>/<code>Headers</code>. The server answers with allowed methods, headers and a max-age. Then the browser sends the real request. CORS is enforced by browsers, not servers: it's not an access-control mechanism for non-browser clients.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How would you implement per-client rate limiting?</summary><div class="answer">
+    <p><b>Short answer:</b> keep a token bucket per API key or IP (for example with <code>golang.org/x/time/rate</code>), return 429 with <code>Retry-After</code> when it's empty, and remove idle buckets.</p>
+    <p>Identify the client (API key, user ID, or IP behind trusted proxy headers), keep a token bucket per client (<code>golang.org/x/time/rate.Limiter</code> in a mutex-protected map with idle eviction), and in middleware call <code>Allow()</code>. Reject with 429 and <code>Retry-After</code>. With multiple instances, use a shared store: Redis with a Lua script or <code>INCR</code>+<code>EXPIRE</code> fixed windows, or a sliding-window algorithm. Expose limits in headers so clients can back off.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does recovery middleware do that net/http doesn't already?</summary><div class="answer">
+    <p><b>Short answer:</b> it turns a panic into a logged 500 with the request ID, instead of net/http's dropped connection and bare stack trace.</p>
+    <p>net/http already recovers handler panics so the server survives, but it just logs a stack trace and closes the connection, and the client gets no response. Recovery middleware returns a proper 500, logs with request context (ID, route, user), increments error metrics and alerts. It should re-panic <code>http.ErrAbortHandler</code>, and it can't catch panics in goroutines the handler started.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Why must a ResponseWriter wrapper implement <code>Unwrap</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> so <code>http.ResponseController</code> can reach methods like <code>Flush</code> and <code>Hijack</code> on the real writer underneath.</p>
+    <p>Extra capabilities (<code>http.Flusher</code>, <code>http.Hijacker</code>, deadlines) are discovered by type assertion on the writer. An embedding wrapper hides them because the wrapper's type doesn't implement those interfaces. Since Go 1.20, <code>http.ResponseController</code> calls <code>Unwrap()</code> repeatedly to find the underlying writer, so a wrapper with <code>Unwrap() http.ResponseWriter</code> keeps streaming (SSE), WebSocket upgrades and per-request deadlines working through any number of middleware layers.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you protect cookie-authenticated endpoints from CSRF in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> use <code>http.CrossOriginProtection</code> (Go 1.25), SameSite cookies, or CSRF tokens.</p>
+    <p>Use <code>SameSite=Lax</code> or <code>Strict</code> cookies, and since Go 1.25 wrap the handler with <code>http.NewCrossOriginProtection()</code>, which rejects cross-origin non-safe (POST/PUT/PATCH/DELETE) browser requests based on <code>Sec-Fetch-Site</code> or <code>Origin</code> vs <code>Host</code>, with allow-lists for trusted origins. Make sure GET and HEAD never change state. Token-based CSRF (synchronizer tokens) is still an option for older clients. APIs using bearer tokens in headers aren't vulnerable to classic CSRF.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do <code>http.TimeoutHandler</code> and context deadlines differ?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>TimeoutHandler</code> sends a 503 after a deadline and cancels the handler's context; a context deadline only cancels work, and you send the response yourself.</p>
+    <p><code>TimeoutHandler</code> buffers the handler's output and, after the duration, sends 503 with your message and cancels the request context. The handler goroutine keeps running until it notices the cancellation, and its later writes go nowhere. Because it buffers, it breaks streaming and Flush. Alternatively, set a context deadline in middleware (<code>context.WithTimeout(r.Context(), d)</code>) and let handlers and downstream calls honor it, combined with server-level <code>WriteTimeout</code> or <code>ResponseController.SetWriteDeadline</code> for streaming endpoints.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Middleware is <code>func(http.Handler) http.Handler</code>: code before and after <code>next.ServeHTTP</code>, or stopping early.</li>
+    <li>Order, outermost first: request ID → logging → recovery → CORS/rate limit → auth → handler.</li>
+    <li>The context carries data for this request inward. A recorder wrapper (with <code>Unwrap</code>) reads the status on the way out.</li>
+    <li>Built-ins: <code>TimeoutHandler</code>, <code>MaxBytesHandler</code>, <code>CrossOriginProtection</code> (1.25), <code>ResponseController</code>.</li>
+    <li>CORS tells browsers what to allow. It isn't access control.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

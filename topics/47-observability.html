@@ -1,0 +1,1214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Observability · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/trace-spans.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="47-observability">
+<main class="topic">
+<header>
+  <p class="kicker">Part 8, topic 47</p>
+  <h1>Observability</h1>
+  <p class="lede">When production breaks at 3 a.m., you can only fix what you can see. <em>Observability</em> is how a running Go service explains itself: <strong>metrics</strong> tell you <em>that</em> something is wrong, <strong>traces</strong> tell you <em>where</em>, and <strong>logs</strong> tell you <em>why</em>. This topic builds each one by hand, so you see what's actually sent, then shows the same thing with Prometheus and OpenTelemetry.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>The three signals</h3>
+  <table>
+    <tr><th>Signal</th><th>Answers</th><th>Cost and shape</th><th>Go tools</th></tr>
+    <tr><td><strong>Metrics</strong></td><td>Is it healthy? How much, how fast, how often?</td><td>Cheap numbers added up over time, great for dashboards and alerts</td><td>Prometheus <code>client_golang</code>, OpenTelemetry metrics, <code>expvar</code>, <code>runtime/metrics</code></td></tr>
+    <tr><td><strong>Traces</strong></td><td>Where did this request spend its time, across services?</td><td>A tree of timed steps (<em>spans</em>) per request, usually only for a sample of requests</td><td>The OpenTelemetry SDK, plus ready-made wrappers for <code>net/http</code>, gRPC and SQL</td></tr>
+    <tr><td><strong>Logs</strong></td><td>What exactly happened, with which values?</td><td>Detailed events, the most expensive at high volume</td><td><code>log/slog</code> as JSON with <code>trace_id</code> (Topic 39)</td></tr>
+  </table>
+  <p>Profiles (<code>pprof</code> running all the time, Topic 32) are often called the fourth signal.</p>
+
+  <h3>What to measure: RED and USE</h3>
+  <ul>
+    <li><strong>RED</strong>, for every endpoint: <strong>R</strong>ate (requests per second), <strong>E</strong>rrors (failures per second, or the share that fail), <strong>D</strong>uration (a histogram of response times, so you can read p50, p95 and p99: the times that 50%, 95% and 99% of requests beat).</li>
+    <li><strong>USE</strong>, for every resource (CPU, memory, connection pools, queues): <strong>U</strong>tilization (how busy), <strong>S</strong>aturation (work waiting), <strong>E</strong>rrors.</li>
+    <li>Plus Go runtime metrics: goroutines, heap size, GC pause time, scheduling delay.</li>
+  </ul>
+  <aside class="hook"><p>RED is a shop's three questions at closing time: how many customers came (Rate), how many left unhappy (Errors), and how long they waited at the till (Duration). Answer those for every counter and you know whether the day went well.</p><p><b>Remember:</b> Rate, Errors, Duration for every route.</p></aside>
+
+  <h3>The Prometheus model</h3>
+  <ul>
+    <li><strong>Counter</strong> (only goes up: requests, errors), <strong>gauge</strong> (goes up and down: requests in progress, queue length), <strong>histogram</strong> (values counted into buckets, so the server can work out percentiles), and summary (percentiles worked out in your program; rarely the right choice).</li>
+    <li>Each different set of <strong>label</strong> values is a separate time series. Keep labels to a small set of possible values (<em>low cardinality</em>): method, route <em>pattern</em>, status code. Never user ID, raw path or email. One bad label can create millions of series and take Prometheus down.</li>
+    <li>Prometheus <strong>scrapes</strong> (pulls) <code>/metrics</code> on a schedule. You query it with PromQL: <code>histogram_quantile(0.99, sum by (le, route) (rate(http_request_duration_seconds_bucket[5m])))</code>.</li>
+  </ul>
+
+  <h3>Tracing and OpenTelemetry</h3>
+  <ul>
+    <li>A <strong>trace</strong> is a tree of <strong>spans</strong>. Each span has a trace ID, its own span ID, its parent's span ID, a name, start and end times, attributes and a status.</li>
+    <li><strong>Context propagation</strong> carries the trace from one program to the next, in the W3C <code>traceparent</code> header (<code>00-&lt;trace-id&gt;-&lt;parent-span-id&gt;-&lt;flags&gt;</code>). Inside a Go program it travels in <code>context.Context</code>: one more reason to pass <code>ctx</code> everywhere (Topic 25).</li>
+    <li><strong>OpenTelemetry</strong> (OTel) is the standard that works with any vendor: an API, an SDK, ready-made instrumentation, the OTLP protocol, and the <strong>Collector</strong>, which receives data, processes it, and sends it on to Jaeger, Tempo, Datadog, Honeycomb and others.</li>
+    <li><strong>Sampling:</strong> keep every trace in development, and a fraction in busy production (or use tail-based sampling, which keeps errors and slow traces).</li>
+  </ul>
+
+  <h3>SLIs, SLOs and alerting</h3>
+  <p>An <strong>SLI</strong> (service level indicator) is something you measure ("the share of requests under 300 ms and not 5xx"). An <strong>SLO</strong> (objective) is the target ("99.9% over 30 days"). The <strong>error budget</strong> is the 0.1% you're allowed to fail: spend it on releases, and slow down when it runs out. Alert on <em>problems users feel</em> (how fast you're using up the budget, error rate, latency), not on causes like "CPU at 80%", which wake people up for nothing.</p>
+
+  <aside class="js-note"><b>In JS →</b> Node uses <code>prom-client</code>, and <code>@opentelemetry/sdk-node</code> with auto-instrumentation that patches modules while they load. Go can't patch code like that: you wrap handlers and clients yourself (<code>otelhttp.NewHandler</code>, <code>otelhttp.NewTransport</code>) and pass <code>ctx</code>, so the trace flows through your function calls. A missing <code>ctx</code> parameter breaks the trace.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: one request, three services, one trace</h2>
+  <div class="anim" data-anim="trace-spans" aria-label="Animation of a trace crossing gateway, orders and inventory services with traceparent headers and a waterfall revealing the slow span"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Finding why checkout p99 jumped to 2 seconds</h3>
+    <p>After a Friday deploy, the SLO alert fired: checkout p99 went from 300 ms to 2 s. The error rate was flat and CPU was normal. Dashboards showed <em>that</em> it was slow, but not <em>why</em>.</p>
+    <ul>
+      <li>The <code>http_request_duration_seconds</code> histogram, split by <code>route</code>, showed only <code>POST /checkout</code> was affected.</li>
+      <li><em>Exemplars</em> (sample trace links stored with the histogram) led to slow traces. The waterfall showed 1.9 s inside inventory's <code>POST /reserve</code>, with no child spans: the time was spent inside inventory itself.</li>
+      <li>Searching the logs for that <code>trace_id</code> found inventory's "slow stock query" warning. The deploy had added a filter on a column with no index.</li>
+      <li>Adding the index brought p99 back to 280 ms within minutes. The team added a dashboard panel for database time per route. The review afterwards noted that the trace found the cause in 10 minutes, where logs alone would have taken hours.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Metrics: what a scrape returns (standard library)</h3>
+  <figure class="code" data-src="47-observability/metrics/main.go"><pre><code class="language-go">// RED metrics (Rate, Errors, Duration) as Prometheus-format text, written
+// with only the standard library so you can see exactly what a scrape
+// returns. Real services use github.com/prometheus/client_golang (see the
+// ext example); the output format is the same.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;maps&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;os&#34;
+	&#34;slices&#34;
+	&#34;strings&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+var buckets = []float64{0.05, 0.1, 0.25, 0.5, 1} // seconds; +Inf is implicit
+
+type series struct {
+	count   int
+	sum     float64
+	buckets []int // cumulative counts per bucket
+}
+
+type Metrics struct {
+	mu       sync.Mutex
+	requests map[string]int     // key: method|route|status
+	latency  map[string]*series // key: route
+	now      func() time.Time
+}
+
+// statusWriter remembers the status code the handler wrote.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) { w.status = code; w.ResponseWriter.WriteHeader(code) }
+
+// Middleware records every request. The route label is the mux pattern
+// (Request.Pattern, Go 1.23), never the raw path: /links/abc and /links/xyz
+// must be ONE series, or the number of time series explodes.
+func (m *Metrics) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := m.now()
+		sw := &amp;statusWriter{ResponseWriter: w, status: 200}
+		next.ServeHTTP(sw, r)
+		route := r.Pattern
+		if route == &#34;&#34; {
+			route = &#34;unmatched&#34;
+		}
+		secs := m.now().Sub(start).Seconds()
+
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.requests[fmt.Sprintf(&#34;%s|%s|%d&#34;, r.Method, route, sw.status)]++
+		s := m.latency[route]
+		if s == nil {
+			s = &amp;series{buckets: make([]int, len(buckets))}
+			m.latency[route] = s
+		}
+		s.count++
+		s.sum += secs
+		for i, le := range buckets {
+			if secs &lt;= le {
+				s.buckets[i]++
+			}
+		}
+	})
+}
+
+// ServeHTTP renders the Prometheus text exposition format.
+func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	w.Header().Set(&#34;Content-Type&#34;, &#34;text/plain; version=0.0.4&#34;)
+	fmt.Fprintln(w, &#34;# HELP http_requests_total Requests by method, route and status.&#34;)
+	fmt.Fprintln(w, &#34;# TYPE http_requests_total counter&#34;)
+	for _, k := range slices.Sorted(maps.Keys(m.requests)) {
+		p := strings.Split(k, &#34;|&#34;)
+		fmt.Fprintf(w, &#34;http_requests_total{method=%q,route=%q,status=%q} %d\n&#34;, p[0], p[1], p[2], m.requests[k])
+	}
+	fmt.Fprintln(w, &#34;# HELP http_request_duration_seconds Request latency.&#34;)
+	fmt.Fprintln(w, &#34;# TYPE http_request_duration_seconds histogram&#34;)
+	for _, route := range slices.Sorted(maps.Keys(m.latency)) {
+		s := m.latency[route]
+		for i, le := range buckets {
+			fmt.Fprintf(w, &#34;http_request_duration_seconds_bucket{route=%q,le=\&#34;%g\&#34;} %d\n&#34;, route, le, s.buckets[i])
+		}
+		fmt.Fprintf(w, &#34;http_request_duration_seconds_bucket{route=%q,le=\&#34;+Inf\&#34;} %d\n&#34;, route, s.count)
+		fmt.Fprintf(w, &#34;http_request_duration_seconds_sum{route=%q} %g\n&#34;, route, s.sum)
+		fmt.Fprintf(w, &#34;http_request_duration_seconds_count{route=%q} %d\n&#34;, route, s.count)
+	}
+}
+
+func main() {
+	// A fake clock: each handler &#34;takes&#34; a chosen time, so the output is fixed.
+	clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	m := &amp;Metrics{requests: map[string]int{}, latency: map[string]*series{}, now: func() time.Time { return clock }}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(&#34;GET /api/links/{code}&#34;, func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue(&#34;code&#34;) == &#34;missing&#34; {
+			clock = clock.Add(20 * time.Millisecond)
+			http.NotFound(w, r)
+			return
+		}
+		clock = clock.Add(80 * time.Millisecond)
+		fmt.Fprint(w, &#34;ok&#34;)
+	})
+	mux.HandleFunc(&#34;POST /api/links&#34;, func(w http.ResponseWriter, r *http.Request) {
+		clock = clock.Add(400 * time.Millisecond) // slow: writes to the database
+		w.WriteHeader(http.StatusCreated)
+	})
+	app := m.Middleware(mux)
+
+	for _, req := range []struct{ method, path string }{
+		{&#34;GET&#34;, &#34;/api/links/abc&#34;}, {&#34;GET&#34;, &#34;/api/links/xyz&#34;}, {&#34;GET&#34;, &#34;/api/links/missing&#34;},
+		{&#34;POST&#34;, &#34;/api/links&#34;}, {&#34;GET&#34;, &#34;/api/links/q1w2e3&#34;},
+	} {
+		app.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(req.method, req.path, nil))
+	}
+
+	// What Prometheus sees when it scrapes /metrics:
+	rec := httptest.NewRecorder()
+	m.ServeHTTP(rec, httptest.NewRequest(&#34;GET&#34;, &#34;/metrics&#34;, nil))
+	io.Copy(os.Stdout, rec.Body)
+}
+</code></pre><pre class="output" data-run="47-observability/metrics"># HELP http_requests_total Requests by method, route and status.
+# TYPE http_requests_total counter
+http_requests_total{method=&#34;GET&#34;,route=&#34;GET /api/links/{code}&#34;,status=&#34;200&#34;} 3
+http_requests_total{method=&#34;GET&#34;,route=&#34;GET /api/links/{code}&#34;,status=&#34;404&#34;} 1
+http_requests_total{method=&#34;POST&#34;,route=&#34;POST /api/links&#34;,status=&#34;201&#34;} 1
+# HELP http_request_duration_seconds Request latency.
+# TYPE http_request_duration_seconds histogram
+http_request_duration_seconds_bucket{route=&#34;GET /api/links/{code}&#34;,le=&#34;0.05&#34;} 1
+http_request_duration_seconds_bucket{route=&#34;GET /api/links/{code}&#34;,le=&#34;0.1&#34;} 4
+http_request_duration_seconds_bucket{route=&#34;GET /api/links/{code}&#34;,le=&#34;0.25&#34;} 4
+http_request_duration_seconds_bucket{route=&#34;GET /api/links/{code}&#34;,le=&#34;0.5&#34;} 4
+http_request_duration_seconds_bucket{route=&#34;GET /api/links/{code}&#34;,le=&#34;1&#34;} 4
+http_request_duration_seconds_bucket{route=&#34;GET /api/links/{code}&#34;,le=&#34;+Inf&#34;} 4
+http_request_duration_seconds_sum{route=&#34;GET /api/links/{code}&#34;} 0.26
+http_request_duration_seconds_count{route=&#34;GET /api/links/{code}&#34;} 4
+http_request_duration_seconds_bucket{route=&#34;POST /api/links&#34;,le=&#34;0.05&#34;} 0
+http_request_duration_seconds_bucket{route=&#34;POST /api/links&#34;,le=&#34;0.1&#34;} 0
+http_request_duration_seconds_bucket{route=&#34;POST /api/links&#34;,le=&#34;0.25&#34;} 0
+http_request_duration_seconds_bucket{route=&#34;POST /api/links&#34;,le=&#34;0.5&#34;} 1
+http_request_duration_seconds_bucket{route=&#34;POST /api/links&#34;,le=&#34;1&#34;} 1
+http_request_duration_seconds_bucket{route=&#34;POST /api/links&#34;,le=&#34;+Inf&#34;} 1
+http_request_duration_seconds_sum{route=&#34;POST /api/links&#34;} 0.4
+http_request_duration_seconds_count{route=&#34;POST /api/links&#34;} 1</pre></figure>
+  <p>Four requests to different link codes produced one series, because the label is the route <em>pattern</em>. With the raw path as a label, every short code ever requested would become its own series.</p>
+
+  <h3>The same with Prometheus client_golang</h3>
+  <figure class="code" data-src="ext/47-observability/prom/main.go"><pre><code class="language-go">// The same RED metrics with the official Prometheus client library.
+package main
+
+import (
+	&#34;bufio&#34;
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+	&#34;time&#34;
+
+	&#34;github.com/prometheus/client_golang/prometheus&#34;
+	&#34;github.com/prometheus/client_golang/prometheus/promhttp&#34;
+)
+
+type metrics struct {
+	requests *prometheus.CounterVec
+	latency  *prometheus.HistogramVec
+	inflight prometheus.Gauge
+}
+
+func newMetrics(reg prometheus.Registerer) *metrics {
+	m := &amp;metrics{
+		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: &#34;http_requests_total&#34;, Help: &#34;Requests by method, route and status.&#34;,
+		}, []string{&#34;method&#34;, &#34;route&#34;, &#34;status&#34;}),
+		latency: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name: &#34;http_request_duration_seconds&#34;, Help: &#34;Request latency.&#34;,
+			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1},
+		}, []string{&#34;route&#34;}),
+		inflight: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: &#34;http_requests_in_flight&#34;, Help: &#34;Requests being served now.&#34;,
+		}),
+	}
+	reg.MustRegister(m.requests, m.latency, m.inflight)
+	return m
+}
+
+func main() {
+	// A private registry: only our metrics (the default one also adds
+	// go_* and process_* runtime metrics, which you&#39;d normally keep).
+	reg := prometheus.NewRegistry()
+	m := newMetrics(reg)
+
+	// In a real middleware these come from the request (Topic 36). Fixed
+	// durations keep this demo&#39;s output the same on every run.
+	observe := func(method, route string, status int, d time.Duration) {
+		m.requests.WithLabelValues(method, route, fmt.Sprint(status)).Inc()
+		m.latency.WithLabelValues(route).Observe(d.Seconds())
+	}
+	observe(&#34;GET&#34;, &#34;/api/links/{code}&#34;, 200, 80*time.Millisecond)
+	observe(&#34;GET&#34;, &#34;/api/links/{code}&#34;, 200, 80*time.Millisecond)
+	observe(&#34;GET&#34;, &#34;/api/links/{code}&#34;, 404, 20*time.Millisecond)
+	observe(&#34;POST&#34;, &#34;/api/links&#34;, 201, 400*time.Millisecond)
+	m.inflight.Set(2)
+
+	srv := httptest.NewServer(promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		panic(err)
+	}
+	defer resp.Body.Close()
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		line := sc.Text()
+		// Show the counter, the gauge, and the POST route&#39;s histogram.
+		if strings.HasPrefix(line, &#34;http_requests_total&#34;) || strings.HasPrefix(line, &#34;http_requests_in_flight &#34;) ||
+			strings.Contains(line, `route=&#34;/api/links&#34;`) {
+			fmt.Println(line)
+		}
+	}
+}
+</code></pre><pre class="output" data-run="ext/47-observability/prom">http_request_duration_seconds_bucket{route=&#34;/api/links&#34;,le=&#34;0.05&#34;} 0
+http_request_duration_seconds_bucket{route=&#34;/api/links&#34;,le=&#34;0.1&#34;} 0
+http_request_duration_seconds_bucket{route=&#34;/api/links&#34;,le=&#34;0.25&#34;} 0
+http_request_duration_seconds_bucket{route=&#34;/api/links&#34;,le=&#34;0.5&#34;} 1
+http_request_duration_seconds_bucket{route=&#34;/api/links&#34;,le=&#34;1&#34;} 1
+http_request_duration_seconds_bucket{route=&#34;/api/links&#34;,le=&#34;+Inf&#34;} 1
+http_request_duration_seconds_sum{route=&#34;/api/links&#34;} 0.4
+http_request_duration_seconds_count{route=&#34;/api/links&#34;} 1
+http_requests_in_flight 2
+http_requests_total{method=&#34;GET&#34;,route=&#34;/api/links/{code}&#34;,status=&#34;200&#34;} 2
+http_requests_total{method=&#34;GET&#34;,route=&#34;/api/links/{code}&#34;,status=&#34;404&#34;} 1
+http_requests_total{method=&#34;POST&#34;,route=&#34;/api/links&#34;,status=&#34;201&#34;} 1</pre></figure>
+
+  <h3>Tracing by hand: traceparent across three services</h3>
+  <figure class="code" data-src="47-observability/tracing/main.go"><pre><code class="language-go">// Distributed tracing by hand: three HTTP services pass a W3C traceparent
+// header, each records spans with its parent&#39;s ID, and the spans rebuild the
+// request&#39;s path and timing. OpenTelemetry does exactly this for you (see
+// the ext example). A fake clock and seeded IDs keep the output fixed.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;log/slog&#34;
+	&#34;math/rand/v2&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;os&#34;
+	&#34;slices&#34;
+	&#34;strings&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+type Span struct {
+	TraceID, SpanID, ParentID string
+	Service, Name             string
+	Start, End                time.Time
+}
+
+// Tracer records finished spans. One shared recorder stands in for the
+// collector that real services export to.
+type Tracer struct {
+	mu    sync.Mutex
+	spans []Span
+	rng   *rand.Rand
+	clock time.Time
+}
+
+func (t *Tracer) now() time.Time       { t.mu.Lock(); defer t.mu.Unlock(); return t.clock }
+func (t *Tracer) work(d time.Duration) { t.mu.Lock(); t.clock = t.clock.Add(d); t.mu.Unlock() }
+func (t *Tracer) id(n int) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var b strings.Builder
+	for range n {
+		fmt.Fprintf(&amp;b, &#34;%02x&#34;, t.rng.UintN(256))
+	}
+	return b.String()
+}
+
+type ctxKey struct{}
+
+// Start begins a span as a child of the span in ctx (or a new trace).
+func (t *Tracer) Start(ctx context.Context, service, name string) (context.Context, *Span) {
+	s := &amp;Span{SpanID: t.id(8), Service: service, Name: name, Start: t.now()}
+	if parent, ok := ctx.Value(ctxKey{}).(*Span); ok {
+		s.TraceID, s.ParentID = parent.TraceID, parent.SpanID
+	} else {
+		s.TraceID = t.id(16)
+	}
+	return context.WithValue(ctx, ctxKey{}, s), s
+}
+
+func (t *Tracer) End(s *Span) {
+	s.End = t.now()
+	t.mu.Lock()
+	t.spans = append(t.spans, *s)
+	t.mu.Unlock()
+}
+
+// Inject writes traceparent: version-traceid-parentid-flags (01 = sampled).
+func Inject(ctx context.Context, h http.Header) {
+	if s, ok := ctx.Value(ctxKey{}).(*Span); ok {
+		h.Set(&#34;traceparent&#34;, &#34;00-&#34;+s.TraceID+&#34;-&#34;+s.SpanID+&#34;-01&#34;)
+	}
+}
+
+// Extract turns an incoming traceparent into a remote parent span.
+func Extract(ctx context.Context, h http.Header) context.Context {
+	p := strings.Split(h.Get(&#34;traceparent&#34;), &#34;-&#34;)
+	if len(p) != 4 || p[0] != &#34;00&#34; || len(p[1]) != 32 || len(p[2]) != 16 {
+		return ctx // missing or malformed: start a new trace
+	}
+	return context.WithValue(ctx, ctxKey{}, &amp;Span{TraceID: p[1], SpanID: p[2]})
+}
+
+// Middleware: one server span per request, joined to the caller&#39;s trace.
+func (t *Tracer) Middleware(service string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, span := t.Start(Extract(r.Context(), r.Header), service, r.Method+&#34; &#34;+r.URL.Path)
+		defer t.End(span)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// call makes an outgoing request that carries the trace.
+func call(ctx context.Context, method, url string) {
+	req, _ := http.NewRequestWithContext(ctx, method, url, nil)
+	Inject(ctx, req.Header)
+	resp, err := http.DefaultClient.Do(req)
+	if err == nil {
+		resp.Body.Close()
+	}
+}
+
+// logger adds trace_id to every log line, so logs and traces link up.
+func logWith(ctx context.Context, log *slog.Logger) *slog.Logger {
+	if s, ok := ctx.Value(ctxKey{}).(*Span); ok {
+		return log.With(&#34;trace_id&#34;, s.TraceID[:8]+&#34;…&#34;, &#34;span_id&#34;, s.SpanID)
+	}
+	return log
+}
+
+func main() {
+	tr := &amp;Tracer{rng: rand.New(rand.NewPCG(7, 7)), clock: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	noTime := func(_ []string, a slog.Attr) slog.Attr {
+		if a.Key == slog.TimeKey {
+			return slog.Attr{}
+		}
+		return a
+	}
+	log := slog.New(slog.NewTextHandler(os.Stdout, &amp;slog.HandlerOptions{ReplaceAttr: noTime}))
+
+	inventory := httptest.NewServer(tr.Middleware(&#34;inventory&#34;, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tr.work(1900 * time.Millisecond) // a missing index: the slow part
+		logWith(r.Context(), log).Warn(&#34;slow stock query&#34;, &#34;sku&#34;, &#34;KETTLE-1&#34;)
+	})))
+	defer inventory.Close()
+
+	orders := httptest.NewServer(tr.Middleware(&#34;orders&#34;, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tr.work(5 * time.Millisecond)
+		_, db := tr.Start(r.Context(), &#34;orders&#34;, &#34;db INSERT orders&#34;)
+		tr.work(30 * time.Millisecond)
+		tr.End(db)
+		call(r.Context(), &#34;POST&#34;, inventory.URL+&#34;/reserve&#34;) // sibling of the db span
+		tr.work(5 * time.Millisecond)
+	})))
+	defer orders.Close()
+
+	gateway := httptest.NewServer(tr.Middleware(&#34;gateway&#34;, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tr.work(10 * time.Millisecond) // auth, rate limit
+		call(r.Context(), &#34;POST&#34;, orders.URL+&#34;/orders&#34;)
+		logWith(r.Context(), log).Info(&#34;checkout done&#34;)
+	})))
+	defer gateway.Close()
+
+	call(context.Background(), &#34;POST&#34;, gateway.URL+&#34;/checkout&#34;)
+
+	// Rebuild the trace as a waterfall, the way Jaeger or Tempo show it.
+	spans := slices.SortedFunc(slices.Values(tr.spans), func(a, b Span) int { return a.Start.Compare(b.Start) })
+	root := spans[0]
+	depth := map[string]int{root.SpanID: 0}
+	fmt.Printf(&#34;\ntrace %s…: %d spans across 3 services, all sharing one trace ID\n&#34;, root.TraceID[:8], len(spans))
+	for _, s := range spans {
+		if s.SpanID != root.SpanID {
+			depth[s.SpanID] = depth[s.ParentID] + 1
+		}
+		d := s.End.Sub(s.Start)
+		bar := strings.Repeat(&#34; &#34;, int(s.Start.Sub(root.Start)/(100*time.Millisecond))) + strings.Repeat(&#34;█&#34;, max(1, int(d/(100*time.Millisecond))))
+		fmt.Printf(&#34;%-36s %6dms  %s\n&#34;, strings.Repeat(&#34;  &#34;, depth[s.SpanID])+s.Service+&#34;: &#34;+s.Name, d.Milliseconds(), bar)
+	}
+	slowest := slices.MaxFunc(spans[1:], func(a, b Span) int {
+		return int(a.End.Sub(a.Start)-a.childTime(spans)) - int(b.End.Sub(b.Start)-b.childTime(spans))
+	})
+	fmt.Printf(&#34;most self time: %s %s\n&#34;, slowest.Service, slowest.Name)
+}
+
+// childTime is how much of a span was spent in its direct children.
+func (s Span) childTime(all []Span) time.Duration {
+	var d time.Duration
+	for _, c := range all {
+		if c.ParentID == s.SpanID {
+			d += c.End.Sub(c.Start)
+		}
+	}
+	return d
+}
+</code></pre><pre class="output" data-run="47-observability/tracing">level=WARN msg=&#34;slow stock query&#34; trace_id=af1939dc… span_id=43c9155d49d0d7e4 sku=KETTLE-1
+level=INFO msg=&#34;checkout done&#34; trace_id=af1939dc… span_id=befacbdf518e6dba
+
+trace af1939dc…: 4 spans across 3 services, all sharing one trace ID
+gateway: POST /checkout                1950ms  ███████████████████
+  orders: POST /orders                 1940ms  ███████████████████
+    orders: db INSERT orders             30ms  █
+    inventory: POST /reserve           1900ms  ███████████████████
+most self time: inventory POST /reserve</pre></figure>
+  <p>The three services are real HTTP servers, so the trace really did travel between programs in a header. The log lines carry the trace ID too. In a log search tool, that ID is what links "this request was slow" to "here's what it logged".</p>
+
+  <h3>The same with the OpenTelemetry SDK</h3>
+  <figure class="code" data-src="ext/47-observability/otel/main.go"><pre><code class="language-go">// OpenTelemetry tracing and metrics with the real SDK. Spans go to an
+// in-memory exporter here; in production you&#39;d use the OTLP exporter and
+// send them to a collector (then Jaeger, Tempo, Honeycomb, …).
+package main
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;regexp&#34;
+
+	&#34;go.opentelemetry.io/otel&#34;
+	&#34;go.opentelemetry.io/otel/attribute&#34;
+	&#34;go.opentelemetry.io/otel/codes&#34;
+	&#34;go.opentelemetry.io/otel/metric&#34;
+	&#34;go.opentelemetry.io/otel/propagation&#34;
+	sdkmetric &#34;go.opentelemetry.io/otel/sdk/metric&#34;
+	&#34;go.opentelemetry.io/otel/sdk/metric/metricdata&#34;
+	sdktrace &#34;go.opentelemetry.io/otel/sdk/trace&#34;
+	&#34;go.opentelemetry.io/otel/sdk/trace/tracetest&#34;
+	&#34;go.opentelemetry.io/otel/trace&#34;
+)
+
+func main() {
+	ctx := context.Background()
+
+	// Setup, once in main: provider + exporter + propagator.
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	defer tp.Shutdown(ctx)
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	tracer := otel.Tracer(&#34;shop/checkout&#34;)
+
+	// A request: a server span with a child span for the database call.
+	ctx, span := tracer.Start(ctx, &#34;POST /checkout&#34;, trace.WithSpanKind(trace.SpanKindServer))
+	span.SetAttributes(attribute.String(&#34;user.tier&#34;, &#34;gold&#34;))
+
+	_, db := tracer.Start(ctx, &#34;db INSERT orders&#34;, trace.WithSpanKind(trace.SpanKindClient))
+	db.SetAttributes(attribute.String(&#34;db.system&#34;, &#34;postgresql&#34;))
+	db.End()
+
+	// Calling another service: the propagator writes the traceparent header.
+	req, _ := http.NewRequestWithContext(ctx, &#34;POST&#34;, &#34;http://inventory/reserve&#34;, nil)
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
+	hexID := regexp.MustCompile(`[0-9a-f]{16,32}`)
+	fmt.Println(&#34;outgoing traceparent:&#34;, hexID.ReplaceAllStringFunc(req.Header.Get(&#34;traceparent&#34;), func(s string) string {
+		return fmt.Sprintf(&#34;&lt;%d hex&gt;&#34;, len(s))
+	}))
+
+	span.SetStatus(codes.Error, &#34;inventory unavailable&#34;)
+	span.End()
+
+	// What the exporter received.
+	spans := exp.GetSpans()
+	byID := map[trace.SpanID]string{}
+	for _, s := range spans {
+		byID[s.SpanContext.SpanID()] = s.Name
+	}
+	for _, s := range spans {
+		parent := byID[s.Parent.SpanID()]
+		if parent == &#34;&#34; {
+			parent = &#34;(root)&#34;
+		}
+		fmt.Printf(&#34;span %-18q kind=%-6s parent=%-16q status=%-5s attrs=%v\n&#34;,
+			s.Name, s.SpanKind, parent, s.Status.Code, s.Attributes)
+	}
+	fmt.Println(&#34;same trace:&#34;, spans[0].SpanContext.TraceID() == spans[1].SpanContext.TraceID())
+
+	// Metrics: a counter read back through a manual reader.
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	defer mp.Shutdown(ctx)
+	orders, _ := mp.Meter(&#34;shop/checkout&#34;).Int64Counter(&#34;orders.placed&#34;)
+	orders.Add(ctx, 3, metric.WithAttributes(attribute.String(&#34;tier&#34;, &#34;gold&#34;)))
+	orders.Add(ctx, 1, metric.WithAttributes(attribute.String(&#34;tier&#34;, &#34;free&#34;)))
+
+	var rm metricdata.ResourceMetrics
+	reader.Collect(ctx, &amp;rm)
+	sum := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.Sum[int64])
+	total := int64(0)
+	for _, dp := range sum.DataPoints {
+		total += dp.Value
+	}
+	fmt.Printf(&#34;metric %s: %d data points (one per tier), total %d\n&#34;, rm.ScopeMetrics[0].Metrics[0].Name, len(sum.DataPoints), total)
+}
+</code></pre><pre class="output" data-run="ext/47-observability/otel">outgoing traceparent: 00-&lt;32 hex&gt;-&lt;16 hex&gt;-01
+span &#34;db INSERT orders&#34; kind=client parent=&#34;POST /checkout&#34; status=Unset attrs=[{db.system postgresql}]
+span &#34;POST /checkout&#34;   kind=server parent=&#34;(root)&#34;         status=Error attrs=[{user.tier gold}]
+same trace: true
+metric orders.placed: 2 data points (one per tier), total 4</pre></figure>
+  <p>In a real service, the setup creates an OTLP exporter (<code>otlptracegrpc.New</code>) that sends to a collector. HTTP handlers and clients are wrapped with <code>otelhttp</code> from <code>go.opentelemetry.io/contrib</code>, which creates server and client spans and passes <code>traceparent</code> along by itself. Those two packages aren't used here, to keep the downloads small.</p>
+
+  <h3>Built in: expvar and runtime/metrics</h3>
+  <figure class="code" data-src="47-observability/runtimevars/main.go"><pre><code class="language-go">// Built-in observability with no dependencies: expvar publishes counters as
+// JSON on /debug/vars, and runtime/metrics exposes the runtime&#39;s own
+// measurements (GC, scheduler, memory) by stable name.
+package main
+
+import (
+	&#34;encoding/json&#34;
+	&#34;expvar&#34;
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;runtime/metrics&#34;
+)
+
+var (
+	linksCreated = expvar.NewInt(&#34;links_created&#34;)
+	cacheHits    = expvar.NewMap(&#34;cache&#34;)
+)
+
+func main() {
+	linksCreated.Add(3)
+	cacheHits.Add(&#34;hit&#34;, 41)
+	cacheHits.Add(&#34;miss&#34;, 9)
+
+	// expvar registers itself on http.DefaultServeMux at /debug/vars.
+	// In production, serve it (and pprof) on an internal-only port.
+	srv := httptest.NewServer(http.DefaultServeMux)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + &#34;/debug/vars&#34;)
+	if err != nil {
+		panic(err)
+	}
+	defer resp.Body.Close()
+	var vars map[string]json.RawMessage
+	json.NewDecoder(resp.Body).Decode(&amp;vars)
+	fmt.Println(&#34;links_created:&#34;, string(vars[&#34;links_created&#34;]))
+	fmt.Println(&#34;cache:        &#34;, string(vars[&#34;cache&#34;]))
+	_, hasMem := vars[&#34;memstats&#34;]
+	_, hasCmd := vars[&#34;cmdline&#34;]
+	fmt.Println(&#34;also published automatically: memstats&#34;, hasMem, &#34;cmdline&#34;, hasCmd)
+
+	// runtime/metrics: read a few runtime measurements by name.
+	samples := []metrics.Sample{
+		{Name: &#34;/gc/gogc:percent&#34;},
+		{Name: &#34;/sched/goroutines:goroutines&#34;},
+		{Name: &#34;/memory/classes/heap/objects:bytes&#34;},
+	}
+	metrics.Read(samples)
+	fmt.Println(&#34;GOGC:&#34;, samples[0].Value.Uint64(), &#34;(the default)&#34;)
+	fmt.Println(&#34;goroutines &gt; 0:&#34;, samples[1].Value.Uint64() &gt; 0)
+	fmt.Println(&#34;heap object bytes &gt; 0:&#34;, samples[2].Value.Uint64() &gt; 0)
+
+	n := 0
+	for _, d := range metrics.All() {
+		if d.Name != &#34;&#34; {
+			n++
+		}
+	}
+	fmt.Println(&#34;runtime/metrics publishes&#34;, map[bool]string{true: &#34;over 50&#34;, false: &#34;fewer than 50&#34;}[n &gt; 50], &#34;metrics&#34;)
+}
+</code></pre><pre class="output" data-run="47-observability/runtimevars">links_created: 3
+cache:         {&#34;hit&#34;: 41, &#34;miss&#34;: 9}
+also published automatically: memstats true cmdline true
+GOGC: 100 (the default)
+goroutines &gt; 0: true
+heap object bytes &gt; 0: true
+runtime/metrics publishes over 50 metrics</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Labels with too many values</strong><p>A <code>user_id</code> or raw URL label creates endless series, and memory and query times explode. Use route patterns and small fixed sets of values. Put per-request detail in traces and logs instead.</p></div>
+  <aside class="hook"><p>Each label value is a new drawer in the filing cabinet. A <code>route</code> label with 15 values is 15 drawers. A raw URL label adds a drawer for every SKU, every typo and every bot, until the cabinet falls over.</p><p><b>Remember:</b> Label with the route pattern, never the real path.</p></aside>
+  <div class="gotcha"><strong>Averages hide pain</strong><p>The average response time can look fine while 1% of users wait 5 seconds. Record histograms, and alert on high percentiles or on SLO burn.</p></div>
+  <div class="gotcha"><strong>Broken trace context</strong><p>Using <code>context.Background()</code> deep in a chain of calls, or making HTTP calls without the wrapped transport, starts a new trace and cuts off the spans below it. Pass the request's <code>ctx</code> all the way down.</p></div>
+  <div class="gotcha"><strong>Making /metrics and pprof public</strong><p>They reveal internals, and can be expensive to call. Serve them on a separate internal port, or behind a login.</p></div>
+  <div class="gotcha"><strong>Logging instead of measuring</strong><p>Counting events by searching logs is slow and expensive at scale. If you'll chart it or alert on it, make it a metric.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Logs say what happened to one request. Metrics say how the whole shop is doing: requests per route, error rates, how long requests take, how orders turn out, and whether receipts are piling up. Prometheus reads them from <code>/metrics</code> on a separate port.</p>
+  <ol class="build-files">
+    <li>Add the Prometheus client:
+      <figure class="code"><pre><code class="language-sh">$ go get github.com/prometheus/client_golang@v1.25.0</code></pre></figure>
+      <figure class="code" data-src="shop/part-08/go.mod"><pre><code class="language-text">module github.com/you/dukaan
+
+go 1.27
+
+require (
+	github.com/jackc/pgx/v5 v5.11.0
+	github.com/prometheus/client_golang v1.25.0
+	github.com/redis/go-redis/v9 v9.14.1
+	golang.org/x/crypto v0.58.0
+	golang.org/x/sync v0.24.0
+	golang.org/x/time v0.16.0
+)
+
+require (
+	github.com/beorn7/perks v1.0.1 // indirect
+	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/puddle/v2 v2.2.2 // indirect
+	github.com/kylelemons/godebug v1.1.0 // indirect
+	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
+	github.com/prometheus/client_model v0.6.3 // indirect
+	github.com/prometheus/common v0.72.0 // indirect
+	github.com/prometheus/procfs v0.22.0 // indirect
+	golang.org/x/sys v0.49.0 // indirect
+	golang.org/x/text v0.43.0 // indirect
+	google.golang.org/protobuf v1.36.12 // indirect
+)
+</code></pre></figure></li>
+    <li>Add <code>obs/metrics.go</code>. A nil <code>*Metrics</code> does nothing, so tests can pass <code>nil</code>. Made-up HTTP methods are counted as "other", and the outbox gauge is NaN (unknown) when the count fails, not a misleading 0:
+      <figure class="code" data-src="shop/part-08/obs/metrics.go"><pre><code class="language-go">// Package obs holds the shop&#39;s Prometheus metrics. A nil *Metrics means
+// &#34;no metrics&#34;: every method does nothing, so tests and tools can skip them.
+package obs
+
+import (
+	&#34;context&#34;
+	&#34;math&#34;
+	&#34;net/http&#34;
+	&#34;strconv&#34;
+	&#34;time&#34;
+
+	&#34;github.com/prometheus/client_golang/prometheus&#34;
+	&#34;github.com/prometheus/client_golang/prometheus/collectors&#34;
+	&#34;github.com/prometheus/client_golang/prometheus/promauto&#34;
+	&#34;github.com/prometheus/client_golang/prometheus/promhttp&#34;
+)
+
+// Metrics is everything the shop measures.
+type Metrics struct {
+	// Registry holds only the shop&#39;s metrics plus the Go runtime&#39;s, not
+	// whatever some library registered globally.
+	Registry *prometheus.Registry
+	Requests *prometheus.CounterVec   // dukaan_http_requests_total{route,method,code}
+	Duration *prometheus.HistogramVec // dukaan_http_request_duration_seconds{route}
+	Orders   *prometheus.CounterVec   // dukaan_orders_total{status}
+}
+
+func New() *Metrics {
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	f := promauto.With(reg)
+	return &amp;Metrics{
+		Registry: reg,
+		Requests: f.NewCounterVec(prometheus.CounterOpts{
+			Name: &#34;dukaan_http_requests_total&#34;,
+			Help: &#34;HTTP requests, by route pattern, method and status code.&#34;,
+		}, []string{&#34;route&#34;, &#34;method&#34;, &#34;code&#34;}),
+		Duration: f.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    &#34;dukaan_http_request_duration_seconds&#34;,
+			Help:    &#34;How long HTTP requests took, by route pattern.&#34;,
+			Buckets: prometheus.DefBuckets, // 5ms … 10s
+		}, []string{&#34;route&#34;}),
+		Orders: f.NewCounterVec(prometheus.CounterOpts{
+			Name: &#34;dukaan_orders_total&#34;,
+			Help: &#34;Order attempts, by outcome: paid, out_of_stock, payment_failed or rejected.&#34;,
+		}, []string{&#34;status&#34;}),
+	}
+}
+
+// Handler serves the metrics in Prometheus&#39;s text format, for /metrics.
+func (m *Metrics) Handler() http.Handler {
+	return promhttp.HandlerFor(m.Registry, promhttp.HandlerOpts{})
+}
+
+// ObserveRequest records one finished request. route must be a pattern
+// like &#34;/v1/products/{sku}&#34;, never the real path: every distinct label
+// value is a new time series, and real paths never stop growing.
+func (m *Metrics) ObserveRequest(route, method string, code int, d time.Duration) {
+	if m == nil {
+		return
+	}
+	switch method {
+	case &#34;GET&#34;, &#34;HEAD&#34;, &#34;POST&#34;, &#34;PUT&#34;, &#34;PATCH&#34;, &#34;DELETE&#34;, &#34;OPTIONS&#34;:
+	default:
+		method = &#34;other&#34; // clients can send any method name; don&#39;t let them add series
+	}
+	m.Requests.WithLabelValues(route, method, strconv.Itoa(code)).Inc()
+	m.Duration.WithLabelValues(route).Observe(d.Seconds())
+}
+
+// OrderPlaced counts one order attempt by its outcome.
+func (m *Metrics) OrderPlaced(status string) {
+	if m == nil {
+		return
+	}
+	m.Orders.WithLabelValues(status).Inc()
+}
+
+// WatchOutbox adds dukaan_outbox_pending, which calls pending each time
+// Prometheus scrapes. A growing number means receipts aren&#39;t going out.
+func (m *Metrics) WatchOutbox(pending func(context.Context) (int, error)) {
+	m.Registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: &#34;dukaan_outbox_pending&#34;,
+		Help: &#34;Receipts waiting to be sent.&#34;,
+	}, func() float64 {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		n, err := pending(ctx)
+		if err != nil {
+			return math.NaN() // &#34;unknown&#34;, which alerts can tell apart from 0
+		}
+		return float64(n)
+	}))
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-08/obs/metrics_test.go"><pre><code class="language-go">package obs
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;math&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/prometheus/client_golang/prometheus/testutil&#34;
+)
+
+func TestObserveRequest(t *testing.T) {
+	m := New()
+	m.ObserveRequest(&#34;/v1/products/{sku}&#34;, &#34;GET&#34;, 200, 0)
+	m.ObserveRequest(&#34;/v1/products/{sku}&#34;, &#34;GET&#34;, 200, 0)
+	m.ObserveRequest(&#34;/v1/products/{sku}&#34;, &#34;BREW&#34;, 405, 0)
+	if n := testutil.ToFloat64(m.Requests.WithLabelValues(&#34;/v1/products/{sku}&#34;, &#34;GET&#34;, &#34;200&#34;)); n != 2 {
+		t.Errorf(&#34;GET 200 count = %v, want 2&#34;, n)
+	}
+	// Methods a client makes up are one label value, not one per invention.
+	if n := testutil.ToFloat64(m.Requests.WithLabelValues(&#34;/v1/products/{sku}&#34;, &#34;other&#34;, &#34;405&#34;)); n != 1 {
+		t.Errorf(&#34;made-up method count = %v, want 1 under \&#34;other\&#34;&#34;, n)
+	}
+	var nilMetrics *Metrics
+	nilMetrics.ObserveRequest(&#34;/x&#34;, &#34;GET&#34;, 200, 0) // nil means &#34;no metrics&#34;: no panic
+	nilMetrics.OrderPlaced(&#34;paid&#34;)
+}
+
+func TestOutboxPendingGauge(t *testing.T) {
+	m := New()
+	n, err := 3, error(nil)
+	m.WatchOutbox(func(context.Context) (int, error) { return n, err })
+	if got := gauge(t, m, &#34;dukaan_outbox_pending&#34;); got != 3 {
+		t.Errorf(&#34;pending = %v, want 3&#34;, got)
+	}
+	err = errors.New(&#34;database down&#34;)
+	if got := gauge(t, m, &#34;dukaan_outbox_pending&#34;); !math.IsNaN(got) {
+		t.Errorf(&#34;pending when the count fails = %v, want NaN (unknown, not 0)&#34;, got)
+	}
+}
+
+func TestHandlerServesText(t *testing.T) {
+	m := New()
+	m.OrderPlaced(&#34;paid&#34;)
+	w := httptest.NewRecorder()
+	m.Handler().ServeHTTP(w, httptest.NewRequest(&#34;GET&#34;, &#34;/metrics&#34;, nil))
+	body := w.Body.String()
+	for _, want := range []string{`dukaan_orders_total{status=&#34;paid&#34;} 1`, &#34;go_goroutines&#34;, &#34;# HELP dukaan_orders_total&#34;} {
+		if !strings.Contains(body, want) {
+			t.Errorf(&#34;/metrics is missing %q&#34;, want)
+		}
+	}
+}
+
+// gauge reads one gauge&#39;s current value from the registry.
+func gauge(t *testing.T, m *Metrics, name string) float64 {
+	t.Helper()
+	families, err := m.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() == name {
+			return f.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	t.Fatalf(&#34;no metric %s&#34;, name)
+	return 0
+}
+</code></pre>
+<pre class="output" data-test="shop/part-08/obs" data-test-run="TestObserveRequest|TestOutboxPendingGauge|TestHandlerServesText">=== RUN   TestObserveRequest
+--- PASS: TestObserveRequest
+=== RUN   TestOutboxPendingGauge
+--- PASS: TestOutboxPendingGauge
+=== RUN   TestHandlerServesText
+--- PASS: TestHandlerServesText
+PASS
+ok  	github.com/you/dukaan/obs</pre></figure></li>
+    <li>The gauge needs one more store method. Add a case to <code>internal/storetest/outbox.go</code> (and the method to the <code>OutboxStore</code> interface), then <code>OutboxPending</code> at the end of <code>memstore/outbox.go</code> and <code>pgstore/outbox.go</code>:
+      <figure class="code" data-in="shop/part-08/internal/storetest/outbox.go"><pre><code class="language-go">	receipt.Outbox
+	// OutboxPending counts messages not yet sent (Topic 47&#x27;s metric).
+	OutboxPending(ctx context.Context) (int, error)
+}
+// ...
+	t.Run(&quot;PendingCount&quot;, func(t *testing.T) {
+		s := setup(t)
+		pending := func() int {
+			t.Helper()
+			n, err := s.OutboxPending(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		if n := pending(); n != 0 {
+			t.Fatalf(&quot;before payment: %d pending, want 0&quot;, n)
+		}
+		s.SetStatus(ctx, &quot;ord_1&quot;, order.Paid)
+		collect(t, s, errors.New(&quot;mail server down&quot;))
+		if n := pending(); n != 1 {
+			t.Errorf(&quot;after a failed send: %d pending, want 1&quot;, n)
+		}
+		collect(t, s, nil)
+		if n := pending(); n != 0 {
+			t.Errorf(&quot;after sending: %d pending, want 0&quot;, n)
+</code></pre></figure>
+      <figure class="code" data-in="shop/part-08/memstore/outbox.go"><pre><code class="language-go">func (s *Store) ProcessOutbox(ctx context.Context, limit int, fn func(context.Context, receipt.Message) error) (int, error) {
+// ...
+// OutboxPending counts messages not yet sent.
+func (s *Store) OutboxPending(ctx context.Context) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, r := range s.outbox {
+		if !r.sent {
+			n++
+		}
+	}
+	return n, nil
+}
+</code></pre></figure>
+      <figure class="code" data-in="shop/part-08/pgstore/outbox.go"><pre><code class="language-go">func (s *Store) ProcessOutbox(ctx context.Context, limit int, fn func(context.Context, receipt.Message) error) (int, error) {
+// ...
+// OutboxPending counts messages not yet sent. The partial index from
+// 003_outbox.sql keeps this cheap however many sent rows pile up.
+func (s *Store) OutboxPending(ctx context.Context) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, &quot;SELECT count(*) FROM outbox WHERE sent_at IS NULL&quot;).Scan(&amp;n)
+	return n, err
+}
+</code></pre></figure></li>
+    <li>Add <code>httpapi/metrics.go</code>. <code>measure</code> reads <code>r.Pattern</code> (Go 1.23+), the pattern the mux matched, so <code>/v1/products/TEA-01</code> and <code>/v1/products/MUG-02</code> are one series:
+      <figure class="code" data-src="shop/part-08/httpapi/metrics.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;errors&#34;
+	&#34;net/http&#34;
+	&#34;strings&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/checkout&#34;
+)
+
+// measure records every request in the metrics. It must wrap the mux
+// directly: the mux writes the matched pattern into r.Pattern (Go 1.23+),
+// and a layer that copies the request (r.WithContext) never sees it.
+func (a *api) measure(next http.Handler) http.Handler {
+	if a.metrics == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &amp;statusRecorder{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		// &#34;GET /v1/products/{sku}&#34; → &#34;/v1/products/{sku}&#34;; no match (404) → &#34;unmatched&#34;.
+		route := &#34;unmatched&#34;
+		if r.Pattern != &#34;&#34; {
+			_, route, _ = strings.Cut(r.Pattern, &#34; &#34;)
+		}
+		a.metrics.ObserveRequest(route, r.Method, status, time.Since(start))
+	})
+}
+
+// orderOutcome names a failed checkout for dukaan_orders_total.
+func orderOutcome(err error) string {
+	var oos *checkout.OutOfStockError
+	switch {
+	case errors.As(err, &amp;oos):
+		return &#34;out_of_stock&#34;
+	case errors.Is(err, checkout.ErrPayment):
+		return &#34;payment_failed&#34;
+	default:
+		return &#34;rejected&#34;
+	}
+}
+</code></pre></figure></li>
+    <li>In <code>httpapi/server.go</code>, <code>New</code> takes the metrics as a fourth argument and wraps the mux directly. A fourth argument that every test passes as <code>nil</code> is a smell; Topic 54 fixes it with options. Add <code>nil</code> to the <code>New</code> calls in <code>helpers_test.go</code>, <code>middleware_test.go</code>, <code>security_test.go</code> and <code>cmd/dukaan/cache_test.go</code>:
+      <figure class="code" data-in="shop/part-08/httpapi/server.go"><pre><code class="language-go">&quot;github.com/you/dukaan/obs&quot;
+// ...
+	logins  *loginLimiter // Topic 44
+	metrics *obs.Metrics  // Topic 47; nil means no metrics
+}
+// ...
+// New returns the shop&#x27;s whole API as one http.Handler. m may be nil.
+func New(svc *checkout.Service, store Store, log *slog.Logger, m *obs.Metrics) http.Handler {
+	a := &amp;api{svc: svc, store: store, log: log, metrics: m}
+// ...
+	var h http.Handler = mux
+	h = a.measure(h)                               // Topic 47: right around the mux, to see r.Pattern
+</code></pre></figure></li>
+    <li>Count order outcomes in <code>createOrder</code> in <code>httpapi/orders.go</code>:
+      <figure class="code" data-in="shop/part-08/httpapi/orders.go"><pre><code class="language-go">	o, err := a.svc.Checkout(r.Context(), customerID(r), lines, r.Header.Get(&quot;Idempotency-Key&quot;))
+	if err != nil {
+		a.metrics.OrderPlaced(orderOutcome(err)) // Topic 47
+		a.checkoutProblem(w, r, err)
+		return
+	}
+	a.metrics.OrderPlaced(&quot;paid&quot;) // Topic 47
+</code></pre></figure></li>
+    <li>Add <code>httpapi/metrics_test.go</code> and run it. When I changed <code>measure</code> to use <code>r.URL.Path</code>, this test failed with three wrong counts:
+      <figure class="code" data-src="shop/part-08/httpapi/metrics_test.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;log/slog&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/prometheus/client_golang/prometheus/testutil&#34;
+
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/obs&#34;
+)
+
+func TestMetricsCountRequests(t *testing.T) {
+	s := newShop(t)
+	m := obs.New()
+	svc := &amp;checkout.Service{Store: s.store, Payments: s.pay, Keys: s.store}
+	s.h = New(svc, s.store, slog.New(slog.DiscardHandler), m)
+
+	s.do(t, &#34;GET&#34;, &#34;/v1/products/TEA-01&#34;, &#34;&#34;)
+	s.do(t, &#34;GET&#34;, &#34;/v1/products/MUG-02&#34;, &#34;&#34;)
+	s.do(t, &#34;GET&#34;, &#34;/v1/products/NOPE-99&#34;, &#34;&#34;)
+	s.do(t, &#34;GET&#34;, &#34;/no/such/page&#34;, &#34;&#34;)
+	s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;TEA-01&#34;,&#34;qty&#34;:1}]}`)
+	s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;MUG-02&#34;,&#34;qty&#34;:5}]}`) // only 1 mug
+
+	for _, c := range []struct {
+		route, method, code string
+		want                float64
+	}{
+		// The label is the route pattern, never the real path: two SKUs, one series.
+		{&#34;/v1/products/{sku}&#34;, &#34;GET&#34;, &#34;200&#34;, 2},
+		{&#34;/v1/products/{sku}&#34;, &#34;GET&#34;, &#34;404&#34;, 1},
+		{&#34;unmatched&#34;, &#34;GET&#34;, &#34;404&#34;, 1},
+		{&#34;/v1/orders&#34;, &#34;POST&#34;, &#34;201&#34;, 1},
+		{&#34;/v1/orders&#34;, &#34;POST&#34;, &#34;409&#34;, 1},
+	} {
+		if got := testutil.ToFloat64(m.Requests.WithLabelValues(c.route, c.method, c.code)); got != c.want {
+			t.Errorf(&#34;requests{%s %s %s} = %v, want %v&#34;, c.route, c.method, c.code, got, c.want)
+		}
+	}
+	if n := testutil.CollectAndCount(m.Requests); n != 5 {
+		t.Errorf(&#34;%d request series, want 5 (a series per real path would grow forever)&#34;, n)
+	}
+	if got := testutil.ToFloat64(m.Orders.WithLabelValues(&#34;paid&#34;)); got != 1 {
+		t.Errorf(&#34;orders{paid} = %v, want 1&#34;, got)
+	}
+	if got := testutil.ToFloat64(m.Orders.WithLabelValues(&#34;out_of_stock&#34;)); got != 1 {
+		t.Errorf(&#34;orders{out_of_stock} = %v, want 1&#34;, got)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-08/httpapi" data-test-run="TestMetricsCountRequests">=== RUN   TestMetricsCountRequests
+--- PASS: TestMetricsCountRequests
+PASS
+ok  	github.com/you/dukaan/httpapi</pre></figure></li>
+    <li>Wire it up in <code>cmd/dukaan/main.go</code>: <code>build</code> makes the metrics, and <code>run</code> serves them on <code>DUKAAN_METRICS_ADDR</code> (default <code>:9090</code>), never on the public API port:
+      <figure class="code" data-in="shop/part-08/cmd/dukaan/main.go"><pre><code class="language-go">&quot;github.com/you/dukaan/obs&quot;
+// ...
+	log.Info(&quot;listening&quot;, &quot;addr&quot;, cfg.Addr)
+
+	// Metrics get their own port, so /metrics is never on the public API.
+	metricsMux := http.NewServeMux()
+	metricsMux.Handle(&quot;GET /metrics&quot;, app.metrics.Handler())
+	metricsSrv := &amp;http.Server{Addr: cfg.MetricsAddr, Handler: metricsMux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		if err := metricsSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Error(&quot;metrics server stopped&quot;, &quot;err&quot;, err)
+		}
+	}()
+	log.Info(&quot;metrics&quot;, &quot;addr&quot;, cfg.MetricsAddr)
+
+	select {
+// ...
+	if err := &lt;-serveErr; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	metricsSrv.Shutdown(sctx) // after the API: the last requests still get counted
+// ...
+	receipt.Outbox
+	OutboxPending(ctx context.Context) (int, error)
+}
+// ...
+	worker  *receipt.Worker
+	metrics *obs.Metrics
+// ...
+		Payments: &amp;payment.Retry{Next: &amp;payment.Breaker{Next: &amp;payment.Fake{}}},
+	}
+	a.metrics = obs.New()
+	a.metrics.WatchOutbox(store.OutboxPending)
+	a.health = &amp;httpapi.Health{Ping: ping}
+	mux := http.NewServeMux()
+	mux.Handle(&quot;GET /readyz&quot;, a.health)
+	mux.Handle(&quot;/&quot;, httpapi.New(svc, apiStore, log, a.metrics))
+</code></pre></figure></li>
+    <li>The end-to-end test checks the numbers too. Add this to the end of <code>TestEndToEnd</code> in <code>cmd/dukaan/e2e_test.go</code>:
+      <figure class="code" data-in="shop/part-08/cmd/dukaan/e2e_test.go"><pre><code class="language-go">&quot;github.com/prometheus/client_golang/prometheus/testutil&quot;
+// ...
+	step(&quot;shop is ready&quot;, code, 200, body)
+
+	// Topic 47: the metrics saw it all.
+	if got := testutil.ToFloat64(app.metrics.Orders.WithLabelValues(&quot;paid&quot;)); got != 1 {
+		t.Errorf(&quot;orders{paid} = %v, want 1&quot;, got)
+	}
+	if got := testutil.ToFloat64(app.metrics.Requests.WithLabelValues(&quot;/v1/login&quot;, &quot;POST&quot;, &quot;204&quot;)); got != 2 {
+		t.Errorf(&quot;successful logins counted = %v, want 2&quot;, got)
+	}
+}
+</code></pre></figure></li>
+    <li>Run the shop, make a few requests, and read the metrics (here from my run, Go runtime metrics left out). <code>/metrics</code> on the API port is a 404:
+      <figure class="code"><pre><code class="language-sh">$ go run ./cmd/dukaan
+
+$ curl -s localhost:9090/metrics | grep &#x27;^dukaan_&#x27;
+dukaan_http_request_duration_seconds_count{route=&quot;/v1/products/{sku}&quot;} 3
+dukaan_http_requests_total{code=&quot;200&quot;,method=&quot;GET&quot;,route=&quot;/v1/products/{sku}&quot;} 2
+dukaan_http_requests_total{code=&quot;404&quot;,method=&quot;GET&quot;,route=&quot;/v1/products/{sku}&quot;} 1
+dukaan_http_requests_total{code=&quot;404&quot;,method=&quot;GET&quot;,route=&quot;unmatched&quot;} 2
+dukaan_outbox_pending 0
+…</code></pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-08</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What's the difference between logs, metrics and traces?</summary><div class="answer">
+    <p><b>Short answer:</b> metrics are cheap numbers over time (is something wrong?), traces follow one request across services (where?), and logs record detailed events (why?).</p>
+    <p>Metrics are numeric time series (request rate, error rate, latency histograms, memory), cheap to store and ideal for dashboards and alerts. Traces follow one request through services as a tree of timed spans, showing where time went. Logs are detailed timestamped events with context, for understanding exactly what happened. You use metrics to detect, traces to locate, and logs to explain, linked by a shared trace ID.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What are the RED metrics?</summary><div class="answer">
+    <p><b>Short answer:</b> Rate, Errors and Duration: how many requests, how many fail, and how long they take, for every endpoint.</p>
+    <p>Rate (requests per second), Errors (failed requests per second, or the error ratio) and Duration (a latency distribution, usually a histogram for percentiles). They're the standard minimum for any request-driven service, recorded per endpoint. USE (utilization, saturation, errors) is the companion method for resources like CPU, pools and queues.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is the difference between a counter, a gauge and a histogram?</summary><div class="answer">
+    <p><b>Short answer:</b> a counter only goes up, a gauge goes up and down, and a histogram counts values into buckets so you can work out percentiles.</p>
+    <p>A counter only increases (resetting on restart): total requests, errors. You query its rate. A gauge is a current value that goes up and down: in-flight requests, queue length, temperature. A histogram counts observations into configurable buckets plus a sum and count, letting Prometheus compute percentiles and averages across instances, which is why latency should be a histogram.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is label cardinality, and why does it matter?</summary><div class="answer">
+    <p><b>Short answer:</b> how many different values a label can have; each combination is a separate series, so labels like user ID can swamp Prometheus.</p>
+    <p>Each distinct combination of label values is a separate time series. Labels like method, route pattern and status have small fixed sets. Labels like user ID, email, raw path or request ID are unbounded, creating millions of series that blow up Prometheus memory, slow queries and raise costs. Keep metric labels bounded and put high-cardinality detail in traces and logs. In Go, label HTTP metrics with <code>r.Pattern</code> (Go 1.23), not <code>r.URL.Path</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How does trace context propagate between services?</summary><div class="answer">
+    <p><b>Short answer:</b> in the W3C <code>traceparent</code> header between services, and in <code>context.Context</code> inside a Go program.</p>
+    <p>The caller injects the current span's context into outgoing request metadata, as the W3C <code>traceparent</code> header (<code>00-traceid-spanid-flags</code>) for HTTP or gRPC metadata. The callee extracts it and starts its server span as a child with the same trace ID. Within a Go process the active span lives in <code>context.Context</code>, so every function and client call must receive and pass <code>ctx</code>. OpenTelemetry propagators and <code>otelhttp</code> or <code>otelgrpc</code> do the inject and extract.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How would you instrument a Go HTTP service with OpenTelemetry?</summary><div class="answer">
+    <p><b>Short answer:</b> set up a tracer provider with an exporter, wrap handlers and clients with <code>otelhttp</code>, pass <code>ctx</code> everywhere, and add your own spans where useful.</p>
+    <p>In <code>main</code>: create a resource (service name and version), an OTLP trace exporter, a <code>TracerProvider</code> with a batch span processor and sampler, and a <code>MeterProvider</code>. Set them globally with the TraceContext propagator, and shut them down on exit to flush. Wrap the router with <code>otelhttp.NewHandler</code> and outgoing clients with <code>otelhttp.NewTransport</code>, use instrumented database and gRPC drivers, add manual spans around important business steps, and add <code>trace_id</code> to <code>slog</code> output via a handler that reads the span from <code>ctx</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why are percentiles better than averages for latency?</summary><div class="answer">
+    <p><b>Short answer:</b> an average hides the slow requests; p95 and p99 show what your unluckiest users actually feel.</p>
+    <p>Latency distributions are skewed. An average of 100 ms can hide a p99 of 3 s that 1 in 100 users, or most users in a multi-call page, experience. Percentiles (p50, p95, p99) describe what users actually feel. Histograms let you compute percentiles aggregated across instances. Averaging per-instance percentiles is mathematically wrong.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What are SLIs, SLOs and error budgets, and how do they change alerting?</summary><div class="answer">
+    <p><b>Short answer:</b> an SLI is what you measure, an SLO is the target, and the error budget is how much failure you can afford; alert when the budget is being used up fast.</p>
+    <p>An SLI is a measured ratio of good events (requests that succeed under 300 ms). An SLO is the target for that SLI over a window (99.9% over 30 days). The error budget is the allowed failure (0.1%, about 43 minutes a month). Alert on <em>burn rate</em>, how fast the budget is being consumed, with multi-window rules (fast burn pages, slow burn files a ticket). This replaces noisy cause-based alerts (CPU, single errors) with alerts tied to user impact, and the budget guides release pace.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you handle tracing costs at high traffic?</summary><div class="answer">
+    <p><b>Short answer:</b> sample: keep a fraction of traces, or use tail-based sampling that keeps errors and slow requests, and limit how many attributes you record.</p>
+    <p>Sampling. Head-based sampling decides at the root (keep 1–10%) and propagates the decision in the flags. Tail-based sampling in the OTel Collector waits for the whole trace and keeps all errors and slow traces plus a sample of normal ones, which is more useful but needs collector resources. Also limit attributes, avoid spans in tight loops, use batch processors, and link metrics to traces with exemplars so you can still find example traces for latency spikes.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Which Go runtime metrics would you watch, and what do they tell you?</summary><div class="answer">
+    <p><b>Short answer:</b> goroutine count, heap size, GC CPU and pause time, and scheduling delay; they reveal leaks, memory pressure and overload.</p>
+    <p>Goroutine count (a steady climb means a leak, Topic 27), heap in use against <code>GOMEMLIMIT</code> or the container limit, GC CPU fraction and pause times (allocation pressure, Topic 49), scheduler latency (<code>/sched/latencies:seconds</code>, showing CPU starvation or throttling), GOMAXPROCS against the CPU limit, and file descriptor and thread counts. Prometheus' Go collector and <code>runtime/metrics</code> expose them, and continuous profiling explains the "why".</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Metrics show errors spiking but logs look normal. How do you investigate?</summary><div class="answer">
+    <p><b>Short answer:</b> break the errors down by route, status and instance, follow a sample trace from a failing request, and search the logs by its trace ID.</p>
+    <p>Slice the error metric by labels (route, status, instance, version) to find the scope: one endpoint, one pod or one release. Check whether errors come from us or a dependency (client-side metrics and spans), pick failing traces via exemplars or trace search on <code>status=error</code>, and follow them to the failing span. Logs may look normal because errors are logged at debug level, sampled, or written by another service. Use the trace ID to find the right ones. Correlate with deploys and config changes, and roll back first if the budget burns fast.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Push or pull for metrics, and why does Prometheus pull?</summary><div class="answer">
+    <p><b>Short answer:</b> Prometheus pulls, so it controls the load, knows when a target is down, and needs no client config; use push only for short-lived jobs.</p>
+    <p>Pull (scraping) means Prometheus controls the rate, knows when a target is down (failed scrape), and service discovery provides the target list. Push suits short-lived jobs and networks where the server can't reach targets, via the Pushgateway or OTLP push to a collector. OpenTelemetry usually pushes OTLP to a nearby collector, which can expose a Prometheus endpoint or remote-write. Many systems mix both.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Metrics detect, traces locate, logs explain. Link them with <code>trace_id</code>.</li>
+    <li>RED per endpoint, USE per resource. Latency goes in histograms. Labels stay small (route patterns).</li>
+    <li>Trace context travels in <code>traceparent</code> between services, and in <code>ctx</code> inside Go.</li>
+    <li>OpenTelemetry is the standard: SDK, instrumentation, OTLP and the Collector. Prometheus scrapes <code>/metrics</code>.</li>
+    <li>Alert on SLO burn rate, not on causes. Keep observability endpoints internal.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

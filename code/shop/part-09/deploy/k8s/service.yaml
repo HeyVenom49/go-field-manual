@@ -1,0 +1,14 @@
+# One stable name and address for all the dukaan pods. Only ready pods
+# (readinessProbe passing) get traffic. Metrics (9090) stay inside the
+# cluster: Prometheus scrapes the pods directly.
+apiVersion: v1
+kind: Service
+metadata:
+  name: dukaan
+spec:
+  selector:
+    app: dukaan
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

@@ -1,0 +1,877 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Coding-Round Patterns in Go · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/bfs-grid.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="54-coding-patterns">
+<main class="topic">
+<header>
+  <p class="kicker">Part 10, topic 54</p>
+  <h1>Coding-Round Patterns in Go</h1>
+  <p class="lede">Most coding-round problems are versions of about ten patterns. Spot the pattern, say how fast it is, write clean Go, and test the edge cases. This topic gives you the Go toolkit for interviews (stacks, queues, sets, heaps, sorting) and ten classic problems, each solved in normal Go style and checked by table-driven tests you can run.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>The Go toolkit for interviews</h3>
+  <table>
+    <tr><th>Need</th><th>How to do it in Go</th></tr>
+    <tr><td>Stack</td><td><code>s = append(s, x)</code>; <code>top := s[len(s)-1]; s = s[:len(s)-1]</code></td></tr>
+    <tr><td>Queue</td><td><code>q = append(q, x)</code>; <code>x := q[0]; q = q[1:]</code> (fine for interviews; use <code>container/list</code> or a ring buffer for queues that live a long time)</td></tr>
+    <tr><td>Set</td><td><code>map[T]struct{}</code> or <code>map[T]bool</code>; <code>_, ok := set[x]</code></td></tr>
+    <tr><td>Counter</td><td><code>count := map[string]int{}</code>; <code>count[w]++</code> (missing keys start at 0)</td></tr>
+    <tr><td>Sorting</td><td><code>slices.Sort(xs)</code>, <code>slices.SortFunc(xs, func(a, b T) int { return cmp.Compare(a.X, b.X) })</code></td></tr>
+    <tr><td>Binary search</td><td><code>slices.BinarySearch</code>, <code>sort.Search(n, func(i int) bool { … })</code></td></tr>
+    <tr><td>Heap / priority queue</td><td><code>container/heap</code>, with a type that has <code>Len, Less, Swap, Push, Pop</code></td></tr>
+    <tr><td>Linked list / LRU</td><td><code>container/list</code> plus a map</td></tr>
+    <tr><td>Strings</td><td><code>strings.Builder</code>; <code>[]rune(s)</code> to index characters; <code>for i, r := range s</code> gives runes</td></tr>
+    <tr><td>Min, max, abs</td><td>Built-in <code>min</code>/<code>max</code> (Go 1.21); write <code>abs</code> yourself for ints</td></tr>
+    <tr><td>2D grid</td><td><code>[][]int</code> made row by row; neighbors from a <code>[4][2]int</code> table of directions</td></tr>
+  </table>
+  <aside class="hook"><p>The toolkit table is your knife roll: a slice is a stack, a map is a set, <code>container/heap</code> is a priority queue. Reach for the right knife without thinking, and the interview time goes on the problem.</p><p><b>Remember:</b> Slice = stack/queue, map = set/counter, heap = priority queue.</p></aside>
+
+  <h3>Spotting the pattern</h3>
+  <p>Complexity here uses "big O": O(n) means the work grows in step with the input size n.</p>
+  <table>
+    <tr><th>Clue in the problem</th><th>Pattern</th><th>Typical complexity</th></tr>
+    <tr><td>"Pair" or "complement", "seen before"</td><td>Hash map</td><td>O(n)</td></tr>
+    <tr><td>Sorted array, pairs or triplets</td><td>Two pointers</td><td>O(n)</td></tr>
+    <tr><td>Longest or shortest run of neighbors in a string or array</td><td>Sliding window</td><td>O(n)</td></tr>
+    <tr><td>Range sums, "subarray sums to k"</td><td>Prefix sums (+ map)</td><td>O(n)</td></tr>
+    <tr><td>Sorted, or only ever rising, "smallest X such that…"</td><td>Binary search (on the index, or on the answer)</td><td>O(log n)</td></tr>
+    <tr><td>Fewest steps, levels, grid</td><td>BFS (breadth-first search)</td><td>O(V+E)</td></tr>
+    <tr><td>Explore everything, connected groups, paths</td><td>DFS (depth-first search) / recursion</td><td>O(V+E)</td></tr>
+    <tr><td>Dependencies, ordering</td><td>Topological sort</td><td>O(V+E)</td></tr>
+    <tr><td>"Top k", "k-th largest", merge k sorted lists</td><td>Heap</td><td>O(n log k)</td></tr>
+    <tr><td>Overlapping ranges, meetings</td><td>Sort + sweep</td><td>O(n log n)</td></tr>
+    <tr><td>All combinations or orderings, with rules</td><td>Backtracking</td><td>Exponential</td></tr>
+    <tr><td>Matching brackets, "next greater"</td><td>Stack (monotonic stack)</td><td>O(n)</td></tr>
+    <tr><td>The same smaller problems repeat, "number of ways", best choice</td><td>Dynamic programming</td><td>Usually O(n·m)</td></tr>
+  </table>
+  <p>In graph complexities, V is the number of nodes (vertices) and E the number of connections (edges).</p>
+
+  <h3>How to run the round</h3>
+  <ol>
+    <li>Say the problem back in your own words, and confirm the inputs, outputs and edge cases (empty, one item, duplicates, negatives, Unicode).</li>
+    <li>Describe the brute-force answer and its complexity, then the better pattern.</li>
+    <li>Write it cleanly, with good names and small helpers.</li>
+    <li>Walk through an example by hand, then the edge cases.</li>
+    <li>Give the time and space complexity, and what you'd change at scale.</li>
+  </ol>
+  <aside class="hook"><p>Coding out loud is a driving test: the examiner cares as much about you checking the mirrors (edge cases, complexity) as about reaching the destination.</p><p><b>Remember:</b> Restate, examples, plan with complexity, code, test out loud.</p></aside>
+  <p>Talking while you work is part of what's being judged.</p>
+
+  <aside class="js-note"><b>In JS →</b> JS gives you <code>Array.push/pop/shift</code>, <code>Set</code>, <code>Map</code> and <code>sort</code> with a comparator. Go is more explicit: slices for stacks and queues, <code>map[T]struct{}</code> for sets, and <code>container/heap</code> for priority queues (JS has none built in). Two traps come with you, in reverse. JS's default <code>sort()</code> compares as strings, while Go's <code>slices.Sort</code> uses the real type. And JS strings index UTF-16 units, while Go strings index bytes, so use <code>[]rune</code> for characters.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: BFS versus DFS on a grid</h2>
+  <div class="anim" data-anim="bfs-grid" aria-label="Animation of breadth-first search expanding in rings over a grid to find the shortest path, compared with depth-first search's visit order and longer path"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>The patterns behind everyday backend code</h3>
+    <p>These aren't only puzzles. The same patterns show up in production Go:</p>
+    <ul>
+      <li><strong>Topological sort</strong> puts database migrations, build steps and service startup in dependency order (and finds loops).</li>
+      <li><strong>LRU</strong> (least recently used) caches popular short links in memory, in front of Redis (Topic 40).</li>
+      <li><strong>Sliding windows</strong> power rate limiters (Topic 53) and "errors in the last 5 minutes" alerts.</li>
+      <li><strong>Heaps</strong> drive schedulers and timers. Go's runtime keeps its timers in a heap.</li>
+      <li><strong>BFS</strong> walks dependency graphs and permission hierarchies.</li>
+      <li><strong>Merging intervals</strong> works out on-call coverage and booking availability.</li>
+      <li><strong>Binary search</strong> finds the first bad commit (<code>git bisect</code>), or the right capacity in a load test.</li>
+    </ul>
+    <p>Practicing them sharpens exactly the thinking you use when reading or writing code where speed matters.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <p>Ten problems, one file each, in <code>54-coding-patterns/patterns</code>. All the tests run together at the end.</p>
+  <h3>1. Hash map: two sum</h3>
+  <figure class="code" data-src="54-coding-patterns/patterns/twosum.go"><pre><code class="language-go">package patterns
+
+// TwoSum returns the indices of two numbers that add up to target.
+// Pattern: hash map of &#34;value → index seen so far&#34;. O(n) time, O(n) space,
+// instead of O(n²) checking every pair.
+func TwoSum(nums []int, target int) []int {
+	seen := make(map[int]int, len(nums))
+	for i, n := range nums {
+		if j, ok := seen[target-n]; ok {
+			return []int{j, i}
+		}
+		seen[n] = i
+	}
+	return nil
+}
+</code></pre></figure>
+  <h3>2. Sliding window: longest substring with no repeats</h3>
+  <figure class="code" data-src="54-coding-patterns/patterns/window.go"><pre><code class="language-go">package patterns
+
+// LongestUniqueSubstring returns the length (in runes) of the longest
+// substring without a repeated character.
+// Pattern: sliding window. Grow the right edge; when a repeat enters, jump
+// the left edge past the previous occurrence. O(n) time.
+func LongestUniqueSubstring(s string) int {
+	last := map[rune]int{} // rune → index of its last occurrence
+	best, left := 0, 0
+	for right, r := range []rune(s) { // runes, so &#34;é&#34; counts as one character
+		if i, ok := last[r]; ok &amp;&amp; i &gt;= left {
+			left = i + 1
+		}
+		last[r] = right
+		best = max(best, right-left+1)
+	}
+	return best
+}
+</code></pre></figure>
+  <h3>3. Sort and sweep: merge intervals</h3>
+  <figure class="code" data-src="54-coding-patterns/patterns/intervals.go"><pre><code class="language-go">package patterns
+
+import (
+	&#34;cmp&#34;
+	&#34;slices&#34;
+)
+
+// MergeIntervals merges overlapping or touching [start, end] intervals.
+// Pattern: sort by start, then sweep once, extending the last merged
+// interval or starting a new one. O(n log n).
+func MergeIntervals(in [][2]int) [][2]int {
+	if len(in) == 0 {
+		return nil
+	}
+	slices.SortFunc(in, func(a, b [2]int) int { return cmp.Compare(a[0], b[0]) })
+	out := [][2]int{in[0]}
+	for _, iv := range in[1:] {
+		last := &amp;out[len(out)-1]
+		if iv[0] &lt;= last[1] {
+			last[1] = max(last[1], iv[1])
+		} else {
+			out = append(out, iv)
+		}
+	}
+	return out
+}
+</code></pre></figure>
+  <h3>4. Binary search: search a rotated sorted array</h3>
+  <figure class="code" data-src="54-coding-patterns/patterns/binsearch.go"><pre><code class="language-go">package patterns
+
+// SearchRotated finds target in a sorted array that was rotated at an
+// unknown pivot (e.g. [4 5 6 7 0 1 2]), or returns -1.
+// Pattern: binary search. At every step one half is still sorted; check
+// whether the target lies in that half. O(log n).
+func SearchRotated(nums []int, target int) int {
+	lo, hi := 0, len(nums)-1
+	for lo &lt;= hi {
+		mid := lo + (hi-lo)/2 // avoids overflow of (lo+hi) on huge arrays
+		switch {
+		case nums[mid] == target:
+			return mid
+		case nums[lo] &lt;= nums[mid]: // left half sorted
+			if nums[lo] &lt;= target &amp;&amp; target &lt; nums[mid] {
+				hi = mid - 1
+			} else {
+				lo = mid + 1
+			}
+		default: // right half sorted
+			if nums[mid] &lt; target &amp;&amp; target &lt;= nums[hi] {
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+	}
+	return -1
+}
+</code></pre></figure>
+  <h3>5. BFS: shortest path in a grid</h3>
+  <figure class="code" data-src="54-coding-patterns/patterns/bfs.go"><pre><code class="language-go">package patterns
+
+// ShortestPathGrid returns the fewest moves (up, down, left, right) from
+// the top-left to the bottom-right cell, avoiding &#39;#&#39; walls, or -1.
+// Pattern: BFS with a queue. It explores in rings of increasing distance,
+// so the first time it reaches the target is the shortest path. O(rows×cols).
+func ShortestPathGrid(grid []string) int {
+	rows, cols := len(grid), len(grid[0])
+	if grid[0][0] == &#39;#&#39; || grid[rows-1][cols-1] == &#39;#&#39; {
+		return -1
+	}
+	type cell struct{ r, c int }
+	dist := map[cell]int{{0, 0}: 0}
+	queue := []cell{{0, 0}} // a slice as a FIFO queue
+	for len(queue) &gt; 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur == (cell{rows - 1, cols - 1}) {
+			return dist[cur]
+		}
+		for _, d := range [4]cell{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
+			next := cell{cur.r + d.r, cur.c + d.c}
+			if next.r &lt; 0 || next.r &gt;= rows || next.c &lt; 0 || next.c &gt;= cols || grid[next.r][next.c] == &#39;#&#39; {
+				continue
+			}
+			if _, seen := dist[next]; !seen {
+				dist[next] = dist[cur] + 1
+				queue = append(queue, next)
+			}
+		}
+	}
+	return -1
+}
+</code></pre></figure>
+  <h3>6. Topological sort: course order</h3>
+  <figure class="code" data-src="54-coding-patterns/patterns/topo.go"><pre><code class="language-go">package patterns
+
+// CourseOrder returns an order to take n courses given {course, prereq}
+// pairs, or nil if there&#39;s a cycle.
+// Pattern: topological sort (Kahn&#39;s algorithm). Repeatedly take a course
+// with no remaining prerequisites. Leftover courses mean a cycle. O(V+E).
+func CourseOrder(n int, prereq [][2]int) []int {
+	after := make([][]int, n) // prereq → courses it unlocks
+	indegree := make([]int, n)
+	for _, p := range prereq {
+		after[p[1]] = append(after[p[1]], p[0])
+		indegree[p[0]]++
+	}
+	var queue, order []int
+	for c := range n {
+		if indegree[c] == 0 {
+			queue = append(queue, c)
+		}
+	}
+	for len(queue) &gt; 0 {
+		c := queue[0]
+		queue = queue[1:]
+		order = append(order, c)
+		for _, next := range after[c] {
+			if indegree[next]--; indegree[next] == 0 {
+				queue = append(queue, next)
+			}
+		}
+	}
+	if len(order) &lt; n {
+		return nil // some courses never reached indegree 0: a cycle
+	}
+	return order
+}
+</code></pre></figure>
+  <h3>7. Heap: top k most frequent words</h3>
+  <figure class="code" data-src="54-coding-patterns/patterns/heap.go"><pre><code class="language-go">package patterns
+
+import &#34;container/heap&#34;
+
+// TopKFrequent returns the k most frequent words, most frequent first,
+// ties broken alphabetically.
+// Pattern: count with a map, keep a min-heap of size k (the weakest of the
+// current top k on top, so it&#39;s cheap to evict). O(n log k).
+func TopKFrequent(words []string, k int) []string {
+	count := map[string]int{}
+	for _, w := range words {
+		count[w]++
+	}
+	h := &amp;wordHeap{count: count}
+	for w := range count {
+		heap.Push(h, w)
+		if h.Len() &gt; k {
+			heap.Pop(h) // drop the weakest
+		}
+	}
+	out := make([]string, h.Len())
+	for i := len(out) - 1; i &gt;= 0; i-- { // pop weakest first, fill from the back
+		out[i] = heap.Pop(h).(string)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// wordHeap implements heap.Interface: a min-heap by (count, then reverse
+// alphabetical), so the &#34;weakest&#34; word is at index 0.
+type wordHeap struct {
+	words []string
+	count map[string]int
+}
+
+func (h wordHeap) Len() int { return len(h.words) }
+func (h wordHeap) Less(i, j int) bool {
+	a, b := h.words[i], h.words[j]
+	if h.count[a] != h.count[b] {
+		return h.count[a] &lt; h.count[b]
+	}
+	return a &gt; b
+}
+func (h wordHeap) Swap(i, j int) { h.words[i], h.words[j] = h.words[j], h.words[i] }
+func (h *wordHeap) Push(x any)   { h.words = append(h.words, x.(string)) }
+func (h *wordHeap) Pop() any {
+	last := h.words[len(h.words)-1]
+	h.words = h.words[:len(h.words)-1]
+	return last
+}
+</code></pre></figure>
+  <h3>8. Map + linked list: LRU cache</h3>
+  <figure class="code" data-src="54-coding-patterns/patterns/lru.go"><pre><code class="language-go">package patterns
+
+import &#34;container/list&#34;
+
+// LRU is a fixed-size cache that evicts the least recently used entry.
+// Pattern: hash map for O(1) lookup + doubly linked list for O(1) &#34;move to
+// front&#34; and &#34;remove oldest&#34;. (Not safe for concurrent use: add a mutex.)
+type LRU struct {
+	cap   int
+	order *list.List               // front = most recently used
+	items map[string]*list.Element // key → its list element
+}
+
+type entry struct {
+	key   string
+	value int
+}
+
+func NewLRU(capacity int) *LRU {
+	return &amp;LRU{cap: capacity, order: list.New(), items: map[string]*list.Element{}}
+}
+
+func (c *LRU) Get(key string) (int, bool) {
+	el, ok := c.items[key]
+	if !ok {
+		return 0, false
+	}
+	c.order.MoveToFront(el)
+	return el.Value.(*entry).value, true
+}
+
+func (c *LRU) Put(key string, value int) {
+	if el, ok := c.items[key]; ok {
+		el.Value.(*entry).value = value
+		c.order.MoveToFront(el)
+		return
+	}
+	c.items[key] = c.order.PushFront(&amp;entry{key, value})
+	if c.order.Len() &gt; c.cap {
+		oldest := c.order.Back()
+		c.order.Remove(oldest)
+		delete(c.items, oldest.Value.(*entry).key)
+	}
+}
+
+func (c *LRU) Len() int { return c.order.Len() }
+</code></pre></figure>
+  <h3>9. Stack: valid parentheses</h3>
+  <figure class="code" data-src="54-coding-patterns/patterns/stack.go"><pre><code class="language-go">package patterns
+
+// ValidParens reports whether every (, [ and { is closed in the right order.
+// Pattern: a stack (a slice: append to push, s[:len(s)-1] to pop). O(n).
+func ValidParens(s string) bool {
+	pairs := map[rune]rune{&#39;)&#39;: &#39;(&#39;, &#39;]&#39;: &#39;[&#39;, &#39;}&#39;: &#39;{&#39;}
+	var stack []rune
+	for _, r := range s {
+		switch r {
+		case &#39;(&#39;, &#39;[&#39;, &#39;{&#39;:
+			stack = append(stack, r)
+		case &#39;)&#39;, &#39;]&#39;, &#39;}&#39;:
+			if len(stack) == 0 || stack[len(stack)-1] != pairs[r] {
+				return false
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	return len(stack) == 0
+}
+</code></pre></figure>
+  <h3>10. Backtracking: permutations</h3>
+  <figure class="code" data-src="54-coding-patterns/patterns/backtrack.go"><pre><code class="language-go">package patterns
+
+import &#34;slices&#34;
+
+// Permutations returns every ordering of nums, in lexical order of choice.
+// Pattern: backtracking. Choose an unused element, recurse, un-choose.
+// O(n · n!): there are n! results of length n.
+func Permutations(nums []int) [][]int {
+	var out [][]int
+	cur := make([]int, 0, len(nums))
+	used := make([]bool, len(nums))
+	var walk func()
+	walk = func() {
+		if len(cur) == len(nums) {
+			out = append(out, slices.Clone(cur)) // copy: cur keeps changing
+			return
+		}
+		for i, n := range nums {
+			if used[i] {
+				continue
+			}
+			used[i] = true
+			cur = append(cur, n)
+			walk()
+			cur = cur[:len(cur)-1] // un-choose
+			used[i] = false
+		}
+	}
+	walk()
+	return out
+}
+</code></pre></figure>
+
+  <h3>The tests (table-driven, edge cases included)</h3>
+  <figure class="code" data-src="54-coding-patterns/patterns/bfs_test.go"><pre><code class="language-go">package patterns
+
+import &#34;testing&#34;
+
+func TestShortestPathGrid(t *testing.T) {
+	tests := []struct {
+		name string
+		grid []string
+		want int
+	}{
+		{&#34;open&#34;, []string{
+			&#34;S..&#34;,
+			&#34;...&#34;,
+			&#34;..E&#34;}, 4},
+		{&#34;walls force a detour&#34;, []string{
+			&#34;S.#.&#34;,
+			&#34;.##.&#34;,
+			&#34;...E&#34;}, 5},
+		{&#34;blocked&#34;, []string{
+			&#34;S#E&#34;,
+			&#34;##.&#34;,
+			&#34;...&#34;}, -1},
+		{&#34;start is end&#34;, []string{&#34;X&#34;}, 0},
+	}
+	for _, tt := range tests {
+		if got := ShortestPathGrid(tt.grid); got != tt.want {
+			t.Errorf(&#34;%s: ShortestPathGrid = %d, want %d&#34;, tt.name, got, tt.want)
+		}
+	}
+}
+</code></pre></figure>
+  <figure class="code" data-src="54-coding-patterns/patterns/backtrack_test.go"><pre><code class="language-go">package patterns
+
+import (
+	&#34;fmt&#34;
+	&#34;testing&#34;
+)
+
+func TestPermutations(t *testing.T) {
+	tests := []struct {
+		in   []int
+		want string
+	}{
+		{[]int{1, 2, 3}, &#34;[[1 2 3] [1 3 2] [2 1 3] [2 3 1] [3 1 2] [3 2 1]]&#34;},
+		{[]int{0, 1}, &#34;[[0 1] [1 0]]&#34;},
+		{[]int{7}, &#34;[[7]]&#34;},
+		{nil, &#34;[[]]&#34;}, // one way to arrange nothing
+	}
+	for _, tt := range tests {
+		if got := fmt.Sprint(Permutations(tt.in)); got != tt.want {
+			t.Errorf(&#34;Permutations(%v) = %s, want %s&#34;, tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestPermutationsDoNotAlias(t *testing.T) {
+	ps := Permutations([]int{1, 2, 3})
+	ps[0][0] = 99 // each result must be its own slice
+	if ps[1][0] == 99 {
+		t.Fatal(&#34;permutations share a backing array&#34;)
+	}
+}
+</code></pre><pre class="output" data-test="54-coding-patterns/patterns">=== RUN   TestPermutations
+--- PASS: TestPermutations
+=== RUN   TestPermutationsDoNotAlias
+--- PASS: TestPermutationsDoNotAlias
+=== RUN   TestShortestPathGrid
+--- PASS: TestShortestPathGrid
+=== RUN   TestSearchRotated
+--- PASS: TestSearchRotated
+=== RUN   TestTopKFrequent
+--- PASS: TestTopKFrequent
+=== RUN   TestMergeIntervals
+--- PASS: TestMergeIntervals
+=== RUN   TestLRUCache
+--- PASS: TestLRUCache
+=== RUN   TestValidParens
+--- PASS: TestValidParens
+=== RUN   TestCourseOrder
+--- PASS: TestCourseOrder
+=== RUN   TestTwoSum
+--- PASS: TestTwoSum
+=== RUN   TestLongestUniqueSubstring
+--- PASS: TestLongestUniqueSubstring
+PASS
+ok  	goguide/54-coding-patterns/patterns</pre></figure>
+  <p>Two of these tests catch real bugs. Appending <code>cur</code> without <code>slices.Clone</code> makes <code>TestPermutationsDoNotAlias</code> fail, because every result shares one underlying array (Topic 9). Looping over bytes instead of runes makes <code>"héllo wörld"</code> return 8 instead of 7. The other test files sit next to each solution, in the same folder.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Appending a reused slice to the results</strong><p><code>out = append(out, cur)</code> in backtracking stores the same underlying array every time, so all the results end up identical. Append <code>slices.Clone(cur)</code>.</p></div>
+  <div class="gotcha"><strong>Indexing strings by byte</strong><p><code>s[i]</code> is a byte. For "characters", convert with <code>[]rune(s)</code> or range over the string. Ask the interviewer whether the input is plain ASCII, and say why it matters.</p></div>
+  <div class="gotcha"><strong>Integer overflow in binary search</strong><p><code>(lo+hi)/2</code> can overflow for huge indexes. Use <code>lo + (hi-lo)/2</code>. Being off by one with <code>lo &lt;= hi</code> versus <code>lo &lt; hi</code> is the classic bug, so test inputs with one and two items.</p></div>
+  <div class="gotcha"><strong>Map order</strong><p>Go shuffles the order you loop over a map. If output order matters (ties in top-k), sort it yourself, with a tie-breaker.</p></div>
+  <div class="gotcha"><strong>Very deep recursion</strong><p>Go stacks grow as needed, so deep recursion rarely crashes, but a DFS a million calls deep still uses lots of memory. Switch to your own stack when the depth has no limit.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>One pattern from real Go code rather than puzzles: functional options. <code>httpapi.New</code> has grown a fourth argument (Topic 47) that every test passes as <code>nil</code>, and a login limit hard-coded to 5. Options fix both: callers name only the settings they change, and adding a setting never breaks an existing call.</p>
+  <ol class="build-files">
+    <li>Add <code>httpapi/options_test.go</code>. With no options at all, <code>New</code> must work and keep the default limit; <code>WithLoginLimit(0)</code> turns the limit off:
+      <figure class="code" data-src="shop/part-10/httpapi/options_test.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;bytes&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/memstore&#34;
+	&#34;github.com/you/dukaan/payment&#34;
+)
+
+// logins sends n wrong-password logins from one address and returns the
+// last status code.
+func logins(h http.Handler, n int) int {
+	code := 0
+	for range n {
+		req := httptest.NewRequest(&#34;POST&#34;, &#34;/v1/login&#34;, strings.NewReader(`{&#34;email&#34;:&#34;x@example.com&#34;,&#34;password&#34;:&#34;not the password&#34;}`))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		code = w.Code
+	}
+	return code
+}
+
+func TestOptionsDefaults(t *testing.T) {
+	var logs bytes.Buffer // catch the default logger&#39;s lines instead of printing them
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&amp;logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	store := memstore.New(catalog.Product{SKU: &#34;TEA-01&#34;, Name: &#34;Assam tea&#34;, Price: 25000, Stock: 5})
+	h := New(&amp;checkout.Service{Store: store, Payments: &amp;payment.Fake{}}, store) // no options at all
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(&#34;GET&#34;, &#34;/v1/products/TEA-01&#34;, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf(&#34;GET with no options = %d, want 200&#34;, w.Code)
+	}
+	if code := logins(h, 5); code != http.StatusUnauthorized {
+		t.Errorf(&#34;5th login = %d, want 401: the default allows 5 a minute&#34;, code)
+	}
+	if code := logins(h, 1); code != http.StatusTooManyRequests {
+		t.Errorf(&#34;6th login = %d, want 429&#34;, code)
+	}
+	if !strings.Contains(logs.String(), &#34;path=/v1/products/TEA-01&#34;) {
+		t.Errorf(&#34;no access log in slog.Default(); got:\n%s&#34;, logs.String())
+	}
+}
+
+func TestWithLoginLimit(t *testing.T) {
+	store := memstore.New()
+	svc := &amp;checkout.Service{Store: store, Payments: &amp;payment.Fake{}}
+	quiet := WithLogger(slog.New(slog.DiscardHandler))
+
+	h := New(svc, store, quiet, WithLoginLimit(2))
+	if code := logins(h, 2); code != http.StatusUnauthorized {
+		t.Errorf(&#34;2nd login = %d, want 401&#34;, code)
+	}
+	if code := logins(h, 1); code != http.StatusTooManyRequests {
+		t.Errorf(&#34;3rd login with a limit of 2 = %d, want 429&#34;, code)
+	}
+
+	h = New(svc, store, quiet, WithLoginLimit(0)) // 0 turns the limit off (for load tests, say)
+	if code := logins(h, 20); code != http.StatusUnauthorized {
+		t.Errorf(&#34;20th login with no limit = %d, want 401&#34;, code)
+	}
+}
+</code></pre></figure></li>
+    <li>Add <code>httpapi/options.go</code>. An <code>Option</code> is a function that changes the <code>api</code> being built:
+      <figure class="code" data-src="shop/part-10/httpapi/options.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;log/slog&#34;
+
+	&#34;github.com/you/dukaan/obs&#34;
+)
+
+// An Option changes one setting of New. Options make New easy to call
+// (most callers need none) and easy to grow: adding a setting adds an
+// option, and no existing call has to change.
+type Option func(*api)
+
+// WithLogger sets where the API logs. The default is slog.Default().
+func WithLogger(log *slog.Logger) Option {
+	return func(a *api) { a.log = log }
+}
+
+// WithLoginLimit sets how many login tries each IP address gets a minute.
+// The default is 5; 0 turns the limit off.
+func WithLoginLimit(perMinute int) Option {
+	return func(a *api) { a.loginLimit = perMinute }
+}
+
+// WithMetrics records Prometheus metrics (Topic 47). The default is none.
+func WithMetrics(m *obs.Metrics) Option {
+	return func(a *api) { a.metrics = m }
+}
+</code></pre></figure></li>
+    <li>Replace <code>httpapi/server.go</code>. <code>New</code> sets the defaults, then applies each option in order. The limiter only exists if there's a limit:
+      <figure class="code" data-src="shop/part-10/httpapi/server.go"><pre><code class="language-go">// Package httpapi is the shop&#39;s JSON web API.
+package httpapi
+
+import (
+	&#34;context&#34;
+	&#34;encoding/json&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+
+	&#34;github.com/you/dukaan/auth&#34;
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/obs&#34;
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// Store is everything the API needs from storage. It starts as just a
+// checkout.Store; Topic 38 adds accounts, sessions and admin updates.
+type Store interface {
+	checkout.Store
+	auth.Users
+	UpsertProduct(ctx context.Context, p catalog.Product) error
+	ListOrders(ctx context.Context, customerID string, limit int) ([]order.Order, error)
+}
+
+// api holds what every handler needs.
+type api struct {
+	svc   *checkout.Service
+	store Store
+	log   *slog.Logger
+
+	loginLimit int           // tries per minute per IP; 0 means no limit
+	logins     *loginLimiter // Topic 44; nil when loginLimit is 0
+	metrics    *obs.Metrics  // Topic 47; nil means no metrics
+}
+
+// New returns the shop&#39;s whole API as one http.Handler. With no options
+// it logs to slog.Default(), allows 5 login tries a minute per IP address
+// and records no metrics; see options.go.
+func New(svc *checkout.Service, store Store, opts ...Option) http.Handler {
+	a := &amp;api{svc: svc, store: store, log: slog.Default(), loginLimit: 5}
+	for _, opt := range opts {
+		opt(a)
+	}
+	if a.loginLimit &gt; 0 {
+		a.logins = newLoginLimiter(a.loginLimit)
+	}
+	log := a.log
+	mux := http.NewServeMux()
+	// Go 1.22+ patterns: a method, then a path with {wildcards}.
+	mux.HandleFunc(&#34;GET /healthz&#34;, a.healthz)
+	mux.HandleFunc(&#34;GET /v1/products/{sku}&#34;, a.getProduct)
+	mux.HandleFunc(&#34;GET /v1/products&#34;, a.listProducts)
+	mux.HandleFunc(&#34;POST /v1/orders&#34;, a.requireUser(a.createOrder))
+	mux.HandleFunc(&#34;GET /v1/orders/{id}&#34;, a.requireUser(a.getOrder))
+	mux.HandleFunc(&#34;POST /v1/signup&#34;, a.signup)
+	mux.HandleFunc(&#34;POST /v1/login&#34;, a.login)
+	mux.HandleFunc(&#34;POST /v1/logout&#34;, a.logout)
+	mux.HandleFunc(&#34;GET /v1/orders&#34;, a.requireUser(a.listOrders))
+	mux.HandleFunc(&#34;POST /v1/admin/products&#34;, a.requireAdmin(a.createProduct))
+	mux.HandleFunc(&#34;PATCH /v1/admin/products/{sku}&#34;, a.requireAdmin(a.patchProduct))
+
+	// Each line wraps h in one more layer. The last one added is the
+	// outermost, so it runs first on every request.
+	var h http.Handler = mux
+	h = a.measure(h)                               // Topic 47: right around the mux, to see r.Pattern
+	h = securityHeaders(h)                         // Topic 44
+	h = http.NewCrossOriginProtection().Handler(h) // Topic 44: Go 1.25+, refuses cross-site POSTs (CSRF)
+	h = a.limitLogins(h)                           // Topic 44
+	// requestID is outermost, so the log and the recoverer both see the ID.
+	h = requestID(accessLog(log, recoverer(log, h)))
+	return h
+}
+
+func (a *api) healthz(w http.ResponseWriter, r *http.Request) {
+	w.Write([]byte(&#34;ok\n&#34;))
+}
+
+// writeJSON sends v as JSON with the given status code.
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set(&#34;Content-Type&#34;, &#34;application/json&#34;)
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v) // the status is already sent, so an error here can&#39;t change it
+}
+</code></pre></figure></li>
+    <li>With no limiter, <code>limitLogins</code> lets every request through. In <code>httpapi/security.go</code>:
+      <figure class="code" data-in="shop/part-10/httpapi/security.go"><pre><code class="language-go">		if a.logins != nil &amp;&amp; r.Method == http.MethodPost &amp;&amp; r.URL.Path == &quot;/v1/login&quot; {
+</code></pre></figure></li>
+    <li>Update the callers. <code>main</code> names its options; every test call <code>New(svc, store, log, nil)</code> becomes <code>New(svc, store, WithLogger(log))</code>, in <code>helpers_test.go</code>, <code>middleware_test.go</code>, <code>security_test.go</code>, <code>metrics_test.go</code> (which adds <code>WithMetrics(m)</code>), <code>bench_test.go</code> and <code>cmd/dukaan/cache_test.go</code>:
+      <figure class="code" data-in="shop/part-10/cmd/dukaan/main.go"><pre><code class="language-go">	mux.Handle(&quot;/&quot;, httpapi.New(svc, apiStore, httpapi.WithLogger(log), httpapi.WithMetrics(a.metrics)))
+</code></pre></figure>
+      <figure class="code" data-in="shop/part-10/httpapi/helpers_test.go"><pre><code class="language-go">	s := &amp;testShop{h: New(svc, store, WithLogger(slog.New(slog.DiscardHandler))), store: store, pay: pay}
+</code></pre></figure></li>
+    <li>Run the new tests, then everything:
+      <figure class="code" data-src="shop/part-10/httpapi/options_test.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;bytes&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/memstore&#34;
+	&#34;github.com/you/dukaan/payment&#34;
+)
+
+// logins sends n wrong-password logins from one address and returns the
+// last status code.
+func logins(h http.Handler, n int) int {
+	code := 0
+	for range n {
+		req := httptest.NewRequest(&#34;POST&#34;, &#34;/v1/login&#34;, strings.NewReader(`{&#34;email&#34;:&#34;x@example.com&#34;,&#34;password&#34;:&#34;not the password&#34;}`))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		code = w.Code
+	}
+	return code
+}
+
+func TestOptionsDefaults(t *testing.T) {
+	var logs bytes.Buffer // catch the default logger&#39;s lines instead of printing them
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&amp;logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	store := memstore.New(catalog.Product{SKU: &#34;TEA-01&#34;, Name: &#34;Assam tea&#34;, Price: 25000, Stock: 5})
+	h := New(&amp;checkout.Service{Store: store, Payments: &amp;payment.Fake{}}, store) // no options at all
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(&#34;GET&#34;, &#34;/v1/products/TEA-01&#34;, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf(&#34;GET with no options = %d, want 200&#34;, w.Code)
+	}
+	if code := logins(h, 5); code != http.StatusUnauthorized {
+		t.Errorf(&#34;5th login = %d, want 401: the default allows 5 a minute&#34;, code)
+	}
+	if code := logins(h, 1); code != http.StatusTooManyRequests {
+		t.Errorf(&#34;6th login = %d, want 429&#34;, code)
+	}
+	if !strings.Contains(logs.String(), &#34;path=/v1/products/TEA-01&#34;) {
+		t.Errorf(&#34;no access log in slog.Default(); got:\n%s&#34;, logs.String())
+	}
+}
+
+func TestWithLoginLimit(t *testing.T) {
+	store := memstore.New()
+	svc := &amp;checkout.Service{Store: store, Payments: &amp;payment.Fake{}}
+	quiet := WithLogger(slog.New(slog.DiscardHandler))
+
+	h := New(svc, store, quiet, WithLoginLimit(2))
+	if code := logins(h, 2); code != http.StatusUnauthorized {
+		t.Errorf(&#34;2nd login = %d, want 401&#34;, code)
+	}
+	if code := logins(h, 1); code != http.StatusTooManyRequests {
+		t.Errorf(&#34;3rd login with a limit of 2 = %d, want 429&#34;, code)
+	}
+
+	h = New(svc, store, quiet, WithLoginLimit(0)) // 0 turns the limit off (for load tests, say)
+	if code := logins(h, 20); code != http.StatusUnauthorized {
+		t.Errorf(&#34;20th login with no limit = %d, want 401&#34;, code)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-10/httpapi" data-test-run="TestOptionsDefaults|TestWithLoginLimit">=== RUN   TestOptionsDefaults
+--- PASS: TestOptionsDefaults
+=== RUN   TestWithLoginLimit
+--- PASS: TestWithLoginLimit
+PASS
+ok  	github.com/you/dukaan/httpapi</pre></figure>
+      <figure class="code"><pre><code class="language-sh">$ make check</code></pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-10</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How do you implement a stack and a queue in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> both are slices: a stack appends and removes from the end; a queue appends to the end and removes from the front.</p>
+    <p>Both with slices. Stack: push <code>s = append(s, x)</code>, pop <code>x := s[len(s)-1]; s = s[:len(s)-1]</code>. Queue: enqueue <code>q = append(q, x)</code>, dequeue <code>x := q[0]; q = q[1:]</code>. The dequeued prefix stays in the backing array until the slice is reallocated, which is fine for interviews. For long-lived queues use <code>container/list</code>, a ring buffer, or a buffered channel when goroutines are involved.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you make a set in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> use a map with empty values, <code>map[T]struct{}</code>, and check membership with <code>_, ok := set[x]</code>.</p>
+    <p>Go has no set type. Use <code>map[T]struct{}</code> (the empty struct takes no space) or <code>map[T]bool</code> for readability. Add with <code>set[x] = struct{}{}</code>, check with <code>_, ok := set[x]</code>, remove with <code>delete(set, x)</code>. T must be comparable, so use strings, ints, structs of comparables or arrays, but not slices.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you sort a slice of structs by a field?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>slices.SortFunc(xs, func(a, b T) int { return cmp.Compare(a.Field, b.Field) })</code>.</p>
+    <p><code>slices.SortFunc(people, func(a, b Person) int { return cmp.Compare(a.Age, b.Age) })</code>. For multiple keys, use <code>cmp.Or(cmp.Compare(a.Last, b.Last), cmp.Compare(a.First, b.First))</code>. <code>slices.SortStableFunc</code> keeps equal elements in original order. Older code uses <code>sort.Slice(xs, func(i, j int) bool { return xs[i].Age &lt; xs[j].Age })</code>.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>When do you use BFS and when DFS?</summary><div class="answer">
+    <p><b>Short answer:</b> BFS for the fewest steps or level-by-level work; DFS to explore everything, find paths, or detect loops.</p>
+    <p>BFS (a queue) explores level by level, so in unweighted graphs and grids it finds the shortest path or minimum number of steps first. It also suits "nearest" and level-order problems. DFS (recursion or a stack) goes deep first and suits reachability, connected components, cycle detection, topological order, and backtracking over all possibilities. Both are O(V+E) with a visited set. For weighted shortest paths, use Dijkstra (a heap).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Explain the sliding window technique with an example.</summary><div class="answer">
+    <p><b>Short answer:</b> keep a window over the input, growing the right edge and shrinking the left edge when a rule breaks, so each item is handled about twice.</p>
+    <p>Keep a window <code>[left, right]</code> over a sequence and move both ends forward only, maintaining some state (counts, sum, last positions) incrementally. For "longest substring without repeating characters", extend <code>right</code>. When the new character was seen inside the window, move <code>left</code> past its previous position, and track the best length. Each element enters and leaves once, so it's O(n) instead of O(n²) checking all substrings.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you use container/heap?</summary><div class="answer">
+    <p><b>Short answer:</b> write a type with <code>Len, Less, Swap, Push, Pop</code>, then use <code>heap.Init</code>, <code>heap.Push</code> and <code>heap.Pop</code>.</p>
+    <p>Define a type, usually a slice, implementing <code>heap.Interface</code>: <code>Len</code>, <code>Less</code>, <code>Swap</code> from <code>sort.Interface</code>, plus <code>Push(x any)</code> and <code>Pop() any</code> on a pointer receiver that append and remove the last element. Then call <code>heap.Init</code>, <code>heap.Push(h, x)</code> and <code>heap.Pop(h)</code> (not your methods directly). <code>Less</code> defines a min-heap, so reverse it for a max-heap. For top-k, keep a min-heap of size k and pop when it grows past k: O(n log k).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Implement an LRU cache. What data structures, and what complexity?</summary><div class="answer">
+    <p><b>Short answer:</b> a map from key to a node in a doubly linked list (<code>container/list</code>); get and put are both O(1).</p>
+    <p>A hash map from key to node, plus a doubly linked list ordered by recency (<code>container/list</code>). Get: look up the node, move it to the front, return the value, O(1). Put: if the key exists, update and move it to the front. Otherwise push a new node to the front, store it in the map, and if over capacity remove the back node and delete its key from the map, O(1). For concurrent use, add a mutex, or shard for throughput. Production code might use a library with TTLs and size-based eviction.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How does topological sort work and what does it detect?</summary><div class="answer">
+    <p><b>Short answer:</b> it orders tasks so each comes after the ones it depends on, and it detects loops in the dependencies.</p>
+    <p>Kahn's algorithm: compute in-degrees, queue all nodes with in-degree 0, and repeatedly pop one, append it to the order, and decrement its neighbors' in-degrees, queueing any that reach 0. If the result has fewer nodes than the graph, there's a cycle. Alternatively, DFS with post-order and three-color marking detects back edges. Uses: build systems, task scheduling, migrations, course prerequisites. O(V+E).</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you find the k largest elements in a stream too big for memory?</summary><div class="answer">
+    <p><b>Short answer:</b> keep a min-heap of size k: add each item, and drop the smallest when the heap grows past k.</p>
+    <p>Keep a min-heap of size k: for each element, if the heap has fewer than k items push it, else if it's larger than the heap's minimum replace the top and fix. Memory is O(k), time O(n log k). For distributed data, compute top-k per partition and merge (top-k of top-ks). For approximate heavy hitters with bounded memory, use Count-Min Sketch with a heap, or the Space-Saving algorithm.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you approach a dynamic programming problem?</summary><div class="answer">
+    <p><b>Short answer:</b> define the state and its meaning, write how it's built from smaller states, set the base cases, then fill a table or use memoization.</p>
+    <p>Define the state (what subproblem <code>dp[i][j]</code> represents), the recurrence (how it's built from smaller states), base cases, and evaluation order. Then decide top-down (recursion plus a memo map, easy to write) or bottom-up (a table, often with O(n) space by keeping only the last row). Example: coin change, where <code>dp[a] = min(dp[a-c] + 1)</code> over coins c. Always state time as states × transitions and look for space reductions.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you handle Unicode correctly in string problems in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> loop with <code>range</code> or convert to <code>[]rune</code> to work with characters, because indexing a string gives bytes.</p>
+    <p>Go strings are UTF-8 bytes. <code>len(s)</code> counts bytes, <code>s[i]</code> is a byte, and <code>for i, r := range s</code> decodes runes (i is the byte offset). For character-based logic, convert to <code>[]rune</code> or iterate with range, and count with <code>utf8.RuneCountInString</code>. Even runes aren't user-perceived characters: emoji with modifiers and combining accents span several runes, so grapheme clusters need a library. Comparing case-insensitively uses <code>strings.EqualFold</code>.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>You finished a working solution early. What do you discuss next?</summary><div class="answer">
+    <p><b>Short answer:</b> edge cases, complexity and other ways to solve it, how it behaves at scale, and tests.</p>
+    <p>Complexity, and whether it's optimal (lower bounds). Edge cases you tested and any you didn't. Memory improvements (in-place, streaming). How it behaves at scale (inputs that don't fit in memory, concurrency: could work be partitioned across goroutines and merged?). Testability (table-driven tests, fuzzing for parsers). And trade-offs between readability and speed. Interviewers value this as much as the code.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Slices are stacks and queues, <code>map[T]struct{}</code> is a set, <code>container/heap</code> is a priority queue, and <code>container/list</code> plus a map is an LRU.</li>
+    <li>Match the clue to the pattern: window, two pointers, prefix sums, binary search, BFS/DFS, topological sort, heap, sweep, backtracking, DP.</li>
+    <li>Talk through the brute force, then improve it. Give the time and space.</li>
+    <li>Test the edges: empty, one item, duplicates, Unicode, loops.</li>
+    <li>Go traps: clone slices before storing them, use runes not bytes, and sort map output.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

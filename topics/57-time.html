@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dates, Times &amp; Durations · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/time-layout.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="57-time">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1B, topic 57</p>
+  <h1>Dates, Times &amp; Durations</h1>
+  <p class="lede">Almost every backend stores timestamps, computes expiry times, schedules jobs or shows dates to users. Go's <code>time</code> package handles all of it, with one famous oddity: you format dates by writing an example date, not codes like <code>YYYY</code>. This topic covers formatting and parsing, durations, time zones and daylight saving, comparing times correctly, and a month-end billing bug that catches real companies.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Three types to know</h3>
+  <ul>
+    <li><b><code>time.Time</code></b>: a moment in time (an <em>instant</em>), plus a location used when printing it. Create one with <code>time.Now()</code> or <code>time.Date(2026, time.March, 7, 14, 5, 9, 0, time.UTC)</code>. Its zero value is January 1, year 1, and <code>IsZero()</code> tests for it.</li>
+    <li><b><code>time.Duration</code></b>: elapsed time as an <code>int64</code> count of nanoseconds, with constants <code>time.Second</code>, <code>time.Minute</code>, <code>time.Hour</code>. It prints as <code>1h30m0s</code>. There's no "day" unit, because a calendar day isn't always 24 hours.</li>
+    <li><b><code>*time.Location</code></b>: a time zone, from <code>time.UTC</code>, <code>time.Local</code>, <code>time.LoadLocation("Asia/Kolkata")</code> or <code>time.FixedZone</code>.</li>
+  </ul>
+
+  <h3>Layouts: the reference time</h3>
+  <p>Instead of <code>YYYY-MM-DD</code>, you write how one fixed <b>reference time</b> should look: <code>Mon Jan 2 15:04:05 MST 2006</code>. In American order it counts 1 to 7: <code>01/02 03:04:05PM '06 -0700</code>. So <code>"2006-01-02"</code> means year-month-day, <code>"02/01/2006"</code> means day/month/year, and <code>"15:04"</code> is a 24-hour clock. The package has constants for common layouts: <code>time.RFC3339</code> (APIs and JSON), <code>time.DateOnly</code> and <code>time.DateTime</code> (both added in Go 1.20), <code>time.Kitchen</code>.</p>
+  <aside class="hook"><p>A Go layout is one example date written the way you want yours to look, like showing a tailor a shirt instead of describing it. The example is always the same moment, and its parts count 1 to 7: month 1, day 2, hour 3 (15), minute 4, second 5, year 6, zone −7.</p><p><b>Remember:</b> Layouts are <code>2006-01-02 15:04:05</code>, written how you want the result.</p></aside>
+  <p><code>t.Format(layout)</code> turns a time into a string, and <code>time.Parse(layout, s)</code> goes the other way. <code>Parse</code> assumes UTC unless the string has an offset. Use <code>time.ParseInLocation</code> for a wall-clock time a user typed in their own zone.</p>
+
+  <h3>Arithmetic and comparison</h3>
+  <ul>
+    <li><code>t.Add(d)</code> moves by a duration; <code>t.AddDate(y, m, d)</code> moves by calendar units; <code>t2.Sub(t1)</code> gives the duration between them; <code>time.Since(t)</code> and <code>time.Until(t)</code> are shortcuts.</li>
+    <li>Compare with <code>Before</code>, <code>After</code>, <code>Equal</code> or <code>Compare</code>, <b>never <code>==</code></b>: <code>==</code> also compares the location and the monotonic clock reading, so the same instant can be "not equal".</li>
+    <li><code>time.Now()</code> also records a <b>monotonic</b> clock reading (a clock that only moves forward), which <code>Since</code> and <code>Sub</code> use, so measured durations stay correct even if the system clock is changed.</li>
+  </ul>
+  <aside class="hook"><p>Comparing times with <code>==</code> is comparing two photos of the same clock taken in different cities: the moment is the same, but the photos aren't. <code>Equal</code> compares only the moment.</p><p><b>Remember:</b> Compare times with <code>Equal</code>, <code>Before</code> and <code>After</code>, never <code>==</code>.</p></aside>
+  <p>Timers, tickers and <code>time.After</code> belong to concurrency and are covered in Topic 23.</p>
+
+  <aside class="js-note"><b>In JS →</b> JavaScript's <code>Date</code> mixes up instants and local times and counts months from 0; Go's <code>time.Month</code> starts at <code>time.January</code> = 1. Formatting needs a library like date-fns in JS (<code>format(d, "yyyy-MM-dd")</code>); in Go it's built in, with the reference-time layout <code>"2006-01-02"</code>. <code>Date.now()</code> returns milliseconds; Go's <code>Duration</code> is nanoseconds, so <code>time.Duration(5)</code> is 5ns, not 5ms.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: reading a layout</h2>
+  <div class="anim" data-anim="time-layout" aria-label="Animation mapping each part of Go's reference time, Mon Jan 2 15:04:05 MST 2006, to the field it stands for, then building layouts from it"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Subscriptions, reminders and audit logs</h3>
+    <ul>
+      <li><strong>Renewals on the 31st:</strong> a subscription service computed the next renewal with <code>start.AddDate(0, 1, 0)</code>. Customers who signed up on January 31 were billed on March 3, skipping February, and then on the 3rd of every month. The fix was a <code>NextBillingDate</code> that clamps to the last day of the month (below), with a table test covering the 29th, 30th, 31st and leap years.</li>
+      <li><strong>"Remind me at 9 am":</strong> a reminder app stores every timestamp in UTC and keeps each user's zone name (<code>"Asia/Kolkata"</code>). It parses the user's input with <code>ParseInLocation</code> in their zone and converts to UTC for storage, so 9 am stays 9 am across daylight-saving changes and travel.</li>
+      <li><strong>Audit logs that sort correctly:</strong> events are written as RFC 3339 in UTC (<code>2026-12-29T18:30:00Z</code>), which sorts as text in time order and parses in every language.</li>
+      <li><strong>Token expiry:</strong> sessions store <code>expiresAt := now.Add(30 * time.Minute)</code> and check <code>time.Now().After(expiresAt)</code>, never string comparison and never <code>==</code>.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Formatting and parsing</h3>
+  <figure class="code" data-src="57-time/layout/main.go"><pre><code class="language-go">// Formatting and parsing use a reference time instead of codes like YYYY:
+// Mon Jan 2 15:04:05 MST 2006, which is 01/02 03:04:05PM &#39;06 -0700.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+func main() {
+	t := time.Date(2026, time.March, 7, 14, 5, 9, 123456789, time.UTC)
+
+	fmt.Println(&#34;-- format with layouts&#34;)
+	for _, layout := range []string{
+		time.RFC3339,                 // APIs and JSON: 2006-01-02T15:04:05Z07:00
+		time.RFC3339Nano,             // with fractional seconds
+		time.DateOnly,                // 2006-01-02 (Go 1.20+)
+		time.DateTime,                // 2006-01-02 15:04:05 (Go 1.20+)
+		time.Kitchen,                 // 3:04PM
+		&#34;02/01/2006&#34;,                 // day/month/year, common in India and Europe
+		&#34;Mon, 2 Jan 2006 at 3:04 PM&#34;, // for humans
+		&#34;2006-01-02 15:04:05.000&#34;,    // milliseconds
+	} {
+		fmt.Printf(&#34;%-38q %s\n&#34;, layout, t.Format(layout))
+	}
+
+	fmt.Println(&#34;-- the classic mistake: YYYY-MM-DD is not a layout&#34;)
+	fmt.Println(t.Format(&#34;YYYY-MM-DD&#34;))
+	swapped := &#34;2006-02-01&#34; // a variable here; as a literal, go vet flags it
+	fmt.Println(t.Format(swapped), &#34;(02 and 01 swapped: day and month)&#34;)
+
+	fmt.Println(&#34;-- parse&#34;)
+	p, err := time.Parse(time.DateOnly, &#34;2026-12-29&#34;)
+	fmt.Println(p, err)
+	p, err = time.Parse(time.RFC3339, &#34;2026-12-29T10:30:00+05:30&#34;)
+	fmt.Println(p.Format(time.RFC3339), err, &#34;| in UTC:&#34;, p.UTC().Format(time.RFC3339))
+	// (Printing p directly can show a zone name like IST that depends on the
+	// machine: Parse names the offset after the local zone when they match.)
+	_, err = time.Parse(time.DateOnly, &#34;2026-02-30&#34;)
+	fmt.Println(&#34;Feb 30:&#34;, err)
+	_, err = time.Parse(time.DateOnly, &#34;29/12/2026&#34;)
+	fmt.Println(&#34;wrong layout:&#34;, err)
+}
+</code></pre><pre class="output" data-run="57-time/layout">-- format with layouts
+&#34;2006-01-02T15:04:05Z07:00&#34;            2026-03-07T14:05:09Z
+&#34;2006-01-02T15:04:05.999999999Z07:00&#34;  2026-03-07T14:05:09.123456789Z
+&#34;2006-01-02&#34;                           2026-03-07
+&#34;2006-01-02 15:04:05&#34;                  2026-03-07 14:05:09
+&#34;3:04PM&#34;                               2:05PM
+&#34;02/01/2006&#34;                           07/03/2026
+&#34;Mon, 2 Jan 2006 at 3:04 PM&#34;           Sat, 7 Mar 2026 at 2:05 PM
+&#34;2006-01-02 15:04:05.000&#34;              2026-03-07 14:05:09.123
+-- the classic mistake: YYYY-MM-DD is not a layout
+YYYY-MM-DD
+2026-07-03 (02 and 01 swapped: day and month)
+-- parse
+2026-12-29 00:00:00 +0000 UTC &lt;nil&gt;
+2026-12-29T10:30:00+05:30 &lt;nil&gt; | in UTC: 2026-12-29T05:00:00Z
+Feb 30: parsing time &#34;2026-02-30&#34;: day out of range
+wrong layout: parsing time &#34;29/12/2026&#34; as &#34;2006-01-02&#34;: cannot parse &#34;29/12/2026&#34; as &#34;2006&#34;</pre></figure>
+  <p>A swapped layout compiles and prints a believable wrong date, but <code>go vet</code> knows this mistake. Real output of <code>go vet</code> on <code>57-time/testdata/badlayout</code>:</p>
+  <pre class="output">main.go:10:33: 2006-02-01 should be 2006-01-02</pre>
+
+  <h3>Durations</h3>
+  <figure class="code" data-src="57-time/durations/main.go"><pre><code class="language-go">// time.Duration is an int64 count of nanoseconds, with constants and methods.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+func main() {
+	d := 90 * time.Minute
+	fmt.Println(d, d.Hours(), d.Minutes(), int64(d)) // prints as 1h30m0s
+
+	timeout := 2*time.Second + 500*time.Millisecond
+	fmt.Println(timeout, timeout.Seconds())
+
+	// Converting a number to a Duration: multiply a Duration by it.
+	retries := 3
+	backoff := time.Duration(retries) * time.Second // ok
+	fmt.Println(backoff)
+	// backoff = retries * time.Second // compile error: int * Duration (mismatched types)
+	fmt.Println(time.Duration(5), &#34;&lt;- time.Duration(5) is 5 nanoseconds, not 5 seconds&#34;)
+
+	d, err := time.ParseDuration(&#34;1h15m30.5s&#34;)
+	fmt.Println(d, err)
+	_, err = time.ParseDuration(&#34;2 days&#34;)
+	fmt.Println(err, &#34;(no d unit: use 48h)&#34;)
+
+	// Differences between instants are Durations.
+	start := time.Date(2026, 3, 7, 9, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 3, 8, 11, 45, 30, 0, time.UTC)
+	gap := end.Sub(start)
+	fmt.Println(gap, gap.Truncate(time.Hour), gap.Round(time.Hour))
+	fmt.Println(start.Add(36 * time.Hour).Format(time.DateTime))
+	fmt.Println(end.After(start), end.Before(start), start.Compare(end))
+}
+</code></pre><pre class="output" data-run="57-time/durations">1h30m0s 1.5 90 5400000000000
+2.5s 2.5
+3s
+5ns &lt;- time.Duration(5) is 5 nanoseconds, not 5 seconds
+1h15m30.5s &lt;nil&gt;
+time: unknown unit &#34; days&#34; in duration &#34;2 days&#34; (no d unit: use 48h)
+26h45m30s 26h0m0s 27h0m0s
+2026-03-08 21:00:00
+true false -1</pre></figure>
+
+  <h3>Time zones and daylight saving</h3>
+  <figure class="code" data-src="57-time/zones/main.go"><pre><code class="language-go">// A time.Time is an instant plus a location used for display. Store and
+// compare in UTC; convert to the user&#39;s zone only to show it.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;time&#34;
+	_ &#34;time/tzdata&#34; // embed the zone database so this runs the same everywhere
+)
+
+func main() {
+	ist, _ := time.LoadLocation(&#34;Asia/Kolkata&#34;)
+	ny, _ := time.LoadLocation(&#34;America/New_York&#34;)
+
+	order := time.Date(2026, 12, 29, 18, 30, 0, 0, time.UTC)
+	fmt.Println(&#34;UTC     &#34;, order.Format(time.RFC3339))
+	fmt.Println(&#34;Kolkata &#34;, order.In(ist).Format(time.RFC3339))
+	fmt.Println(&#34;New York&#34;, order.In(ny).Format(time.RFC3339))
+	fmt.Println(&#34;same instant:&#34;, order.Equal(order.In(ist)), &#34;| == says:&#34;, order == order.In(ist))
+
+	// Parse a wall-clock time typed by a user in their own zone.
+	local, _ := time.ParseInLocation(time.DateTime, &#34;2026-12-30 09:00:00&#34;, ist)
+	fmt.Println(&#34;9am in Kolkata is&#34;, local.UTC().Format(time.DateTime), &#34;UTC&#34;)
+	plain, _ := time.Parse(time.DateTime, &#34;2026-12-30 09:00:00&#34;)
+	fmt.Println(&#34;time.Parse assumes UTC:&#34;, plain.Location())
+
+	// Daylight saving: a calendar day is not always 24 hours.
+	before := time.Date(2026, 3, 7, 12, 0, 0, 0, ny) // clocks spring forward on Mar 8
+	fmt.Println(&#34;+24h      &#34;, before.Add(24*time.Hour).Format(&#34;Jan 2 15:04 MST&#34;))
+	fmt.Println(&#34;+1 day    &#34;, before.AddDate(0, 0, 1).Format(&#34;Jan 2 15:04 MST&#34;))
+	fmt.Println(&#34;day length&#34;, before.AddDate(0, 0, 1).Sub(before))
+
+	fixed := time.FixedZone(&#34;UTC+5:30&#34;, 5*3600+30*60)
+	fmt.Println(order.In(fixed).Format(time.RFC1123Z))
+}
+</code></pre><pre class="output" data-run="57-time/zones">UTC      2026-12-29T18:30:00Z
+Kolkata  2026-12-30T00:00:00+05:30
+New York 2026-12-29T13:30:00-05:00
+same instant: true | == says: false
+9am in Kolkata is 2026-12-30 03:30:00 UTC
+time.Parse assumes UTC: UTC
++24h       Mar 8 13:00 EDT
++1 day     Mar 8 12:00 EDT
+day length 23h0m0s
+Wed, 30 Dec 2026 00:00:00 +0530</pre></figure>
+  <p>On March 8, 2026, New York's clocks jump from 2:00 to 3:00, so that calendar day is 23 hours long. <code>Add(24*time.Hour)</code> lands at 13:00, while <code>AddDate(0, 0, 1)</code> keeps the wall-clock time, 12:00. Use <code>AddDate</code> for "same time tomorrow" and <code>Add</code> for "in exactly 24 hours". The <code>time/tzdata</code> import embeds the zone database (about 450 KB) so the program also works in a <code>FROM scratch</code> container (Topic 46), which has no <code>/usr/share/zoneinfo</code>.</p>
+
+  <h3>Comparing times, zero values and JSON</h3>
+  <figure class="code" data-src="57-time/monotonic/main.go"><pre><code class="language-go">// time.Now carries a monotonic clock reading for measuring elapsed time.
+// It&#39;s why you compare times with Equal, not ==.
+package main
+
+import (
+	&#34;encoding/json&#34;
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+func main() {
+	start := time.Now()
+	work()
+	elapsed := time.Since(start) // uses the monotonic reading: immune to clock changes
+	fmt.Println(&#34;elapsed is positive:&#34;, elapsed &gt; 0)
+
+	stripped := start.Round(0) // Round(0) removes the monotonic reading
+	fmt.Println(&#34;start == stripped:    &#34;, start == stripped)
+	fmt.Println(&#34;start.Equal(stripped):&#34;, start.Equal(stripped))
+
+	// Zero values: an unset time is Jan 1, year 1, not &#34;null&#34;.
+	var t time.Time
+	fmt.Println(t.IsZero(), t.Format(time.DateOnly))
+
+	// JSON uses RFC 3339, with nanoseconds when they&#39;re present.
+	type Event struct {
+		Name string    `json:&#34;name&#34;`
+		At   time.Time `json:&#34;at&#34;`
+	}
+	b, _ := json.Marshal(Event{&#34;deploy&#34;, time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)})
+	fmt.Println(string(b))
+	var e Event
+	err := json.Unmarshal([]byte(`{&#34;name&#34;:&#34;x&#34;,&#34;at&#34;:&#34;29-12-2026&#34;}`), &amp;e)
+	fmt.Println(err)
+}
+
+func work() {
+	s := 0
+	for i := range 1_000_000 {
+		s += i
+	}
+	_ = s
+}
+</code></pre><pre class="output" data-run="57-time/monotonic">elapsed is positive: true
+start == stripped:     false
+start.Equal(stripped): true
+true 0001-01-01
+{&#34;name&#34;:&#34;deploy&#34;,&#34;at&#34;:&#34;2026-12-29T10:00:00Z&#34;}
+parsing time &#34;29-12-2026&#34; as &#34;2006-01-02T15:04:05Z07:00&#34;: cannot parse &#34;29-12-2026&#34; as &#34;2006&#34;</pre></figure>
+
+  <h3>Month-end billing, tested</h3>
+  <figure class="code" data-src="57-time/billing/billing.go"><pre><code class="language-go">// Package billing computes monthly renewal dates the way customers expect:
+// a subscription started on the 31st renews on the last day of shorter months.
+package billing
+
+import &#34;time&#34;
+
+// NextBillingDate returns start moved forward by months calendar months,
+// clamped to the last day of the target month. It keeps start&#39;s time of day
+// and location. (time.AddDate normalizes instead: Jan 31 + 1 month = Mar 3.)
+func NextBillingDate(start time.Time, months int) time.Time {
+	y, m, d := start.Date()
+	first := time.Date(y, m+time.Month(months), 1, 0, 0, 0, 0, start.Location()) // day 1 never overflows
+	ty, tm, _ := first.Date()
+	if last := daysIn(ty, tm, start.Location()); d &gt; last {
+		d = last
+	}
+	h, mi, s := start.Clock()
+	return time.Date(ty, tm, d, h, mi, s, start.Nanosecond(), start.Location())
+}
+
+// daysIn returns the number of days in month m of year y: day 0 of the next
+// month is the last day of this one.
+func daysIn(y int, m time.Month, loc *time.Location) int {
+	return time.Date(y, m+1, 0, 0, 0, 0, 0, loc).Day()
+}
+</code></pre></figure>
+  <figure class="code" data-src="57-time/billing/billing_test.go"><pre><code class="language-go">package billing
+
+import (
+	&#34;testing&#34;
+	&#34;time&#34;
+)
+
+func d(y int, m time.Month, day int) time.Time { return time.Date(y, m, day, 9, 0, 0, 0, time.UTC) }
+
+func TestNextBillingDate(t *testing.T) {
+	cases := []struct {
+		start  time.Time
+		months int
+		want   time.Time
+	}{
+		{d(2025, 1, 31), 1, d(2025, 2, 28)},  // AddDate would give Mar 3
+		{d(2024, 1, 31), 1, d(2024, 2, 29)},  // leap year
+		{d(2025, 1, 15), 1, d(2025, 2, 15)},  // ordinary day
+		{d(2025, 3, 31), 1, d(2025, 4, 30)},  // 30-day month
+		{d(2025, 12, 31), 2, d(2026, 2, 28)}, // across a year
+		{d(2025, 1, 31), 12, d(2026, 1, 31)}, // a whole year
+	}
+	for _, c := range cases {
+		if got := NextBillingDate(c.start, c.months); !got.Equal(c.want) {
+			t.Errorf(&#34;NextBillingDate(%s, %d) = %s, want %s&#34;, c.start.Format(time.DateOnly), c.months, got.Format(time.DateOnly), c.want.Format(time.DateOnly))
+		}
+	}
+}
+
+func TestNextBillingDateKeepsLocationAndClock(t *testing.T) {
+	ist, err := time.LoadLocation(&#34;Asia/Kolkata&#34;)
+	if err != nil {
+		t.Skip(&#34;no tz database:&#34;, err)
+	}
+	start := time.Date(2025, 1, 31, 23, 30, 0, 0, ist)
+	got := NextBillingDate(start, 1)
+	want := time.Date(2025, 2, 28, 23, 30, 0, 0, ist)
+	if !got.Equal(want) || got.Location() != ist {
+		t.Fatalf(&#34;got %s (%s), want %s (%s)&#34;, got, got.Location(), want, ist)
+	}
+}
+</code></pre><pre class="output" data-test="57-time/billing">=== RUN   TestNextBillingDate
+--- PASS: TestNextBillingDate
+=== RUN   TestNextBillingDateKeepsLocationAndClock
+--- PASS: TestNextBillingDateKeepsLocationAndClock
+PASS
+ok  	goguide/57-time/billing</pre></figure>
+  <figure class="code" data-src="57-time/monthend/main.go"><pre><code class="language-go">// Adding a month to Jan 31: AddDate normalizes (Feb 31 becomes Mar 3),
+// but a billing system must renew on the last day of February.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;time&#34;
+
+	&#34;goguide/57-time/billing&#34;
+)
+
+func main() {
+	start := time.Date(2025, 1, 31, 9, 0, 0, 0, time.UTC)
+	fmt.Printf(&#34;%-8s %-12s %s\n&#34;, &#34;months&#34;, &#34;AddDate&#34;, &#34;billing&#34;)
+	for m := 1; m &lt;= 4; m++ {
+		fmt.Printf(&#34;%-8d %-12s %s\n&#34;, m,
+			start.AddDate(0, m, 0).Format(time.DateOnly),
+			billing.NextBillingDate(start, m).Format(time.DateOnly))
+	}
+}
+</code></pre><pre class="output" data-run="57-time/monthend">months   AddDate      billing
+1        2025-03-03   2025-02-28
+2        2025-03-31   2025-03-31
+3        2025-05-01   2025-04-30
+4        2025-05-31   2025-05-31</pre></figure>
+  <p>The trick in <code>daysIn</code>: day 0 of the next month normalizes to the last day of this month. <code>time.Date</code> accepts out-of-range values and normalizes them (month 13 is January of the next year), which is also why <code>AddDate</code> turns "February 31" into March 3.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <ul>
+    <li><b><code>"YYYY-MM-DD"</code> is not a layout.</b> It prints literally. And <code>"2006-02-01"</code> swaps day and month; <code>go vet</code> catches that one.</li>
+    <li><b>Comparing with <code>==</code>.</b> The same instant in UTC and in IST, or with and without a monotonic reading, is <code>!=</code>. Use <code>Equal</code>. For the same reason, don't use <code>time.Time</code> as a map key without normalizing it (<code>t.UTC().Round(0)</code>).</li>
+    <li><b><code>time.Duration(n)</code> is nanoseconds.</b> <code>time.Sleep(5)</code> sleeps 5ns. Write <code>time.Duration(n) * time.Second</code>. And <code>n * time.Second</code> with an <code>int</code> variable doesn't compile.</li>
+    <li><b>AddDate normalizes.</b> January 31 plus one month is March 3 (or 2 in a leap year). Clamp when the business rule says "last day of the month".</li>
+    <li><b>A day isn't always 24 hours</b>, because of daylight saving. Schedules in local time should use <code>AddDate</code>; store instants in UTC.</li>
+    <li><b><code>time.Parse</code> assumes UTC.</b> A user's "9:00" without an offset needs <code>ParseInLocation</code> with their zone.</li>
+    <li><b>Zero times leak out.</b> An unset <code>time.Time</code> marshals to JSON as <code>"0001-01-01T00:00:00Z"</code>, and <code>t.Sub(time.Time{})</code> gets stuck at the largest possible Duration (about 292 years). Check <code>IsZero()</code>, or use <code>*time.Time</code> or <code>sql.NullTime</code> when "no value" is meaningful.</li>
+    <li><b>Scratch containers have no zone data.</b> <code>LoadLocation</code> fails with "unknown time zone". Import <code>time/tzdata</code> or copy the zoneinfo files into the image.</li>
+    <li><b><code>time.Now()</code> in tests.</b> Code that calls it directly is hard to test. Inject a clock (<code>now func() time.Time</code>), as the rate limiters in Topic 53 do.</li>
+  </ul>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Orders need a time stamp customers understand, and a delivery date. The shop works in India Standard Time, which is always UTC + 5:30, so a fixed time zone is enough. Delivery skips Sundays.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/ordertime.go</code>:
+      <figure class="code" data-src="shop/part-01b/cmd/dukaan/ordertime.go"><pre><code class="language-go">package main
+
+import &#34;time&#34;
+
+// ist is India Standard Time: 5 hours 30 minutes ahead of UTC, all year.
+var ist = time.FixedZone(&#34;IST&#34;, 5*60*60+30*60)
+
+// orderStamp shows when an order was placed, in the shop&#39;s time zone.
+// The layout is Go&#39;s reference time (Jan 2 15:04 2006) written the way
+// the result should look.
+func orderStamp(t time.Time) string {
+	return t.In(ist).Format(&#34;2006-01-02 15:04 MST&#34;)
+}
+
+// deliveryBy is the date an order arrives if it takes `days` working days.
+// The courier doesn&#39;t deliver on Sundays, so Sundays don&#39;t count.
+func deliveryBy(from time.Time, days int) time.Time {
+	d := from.In(ist)
+	for days &gt; 0 {
+		d = d.AddDate(0, 0, 1)
+		if d.Weekday() != time.Sunday {
+			days--
+		}
+	}
+	return d
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/ordertime_test.go</code> and run it. 7 March 2026 is a Saturday:
+      <figure class="code" data-src="shop/part-01b/cmd/dukaan/ordertime_test.go"><pre><code class="language-go">package main
+
+import (
+	&#34;testing&#34;
+	&#34;time&#34;
+)
+
+func TestOrderStamp(t *testing.T) {
+	at := time.Date(2026, 3, 7, 10, 0, 0, 0, time.UTC)
+	if got, want := orderStamp(at), &#34;2026-03-07 15:30 IST&#34;; got != want {
+		t.Errorf(&#34;orderStamp = %q, want %q&#34;, got, want)
+	}
+}
+
+func TestDeliveryBy(t *testing.T) {
+	sat := time.Date(2026, 3, 7, 12, 0, 0, 0, ist) // a Saturday
+	fri := sat.AddDate(0, 0, -1)
+	cases := []struct {
+		from time.Time
+		days int
+		want string
+	}{
+		{sat, 1, &#34;2026-03-09&#34;}, // Sunday is skipped
+		{fri, 2, &#34;2026-03-09&#34;},
+		{fri, 1, &#34;2026-03-07&#34;},
+		{sat, 0, &#34;2026-03-07&#34;},
+	}
+	for _, c := range cases {
+		if got := deliveryBy(c.from, c.days).Format(time.DateOnly); got != c.want {
+			t.Errorf(&#34;deliveryBy(%s, %d) = %s, want %s&#34;, c.from.Format(&#34;Mon 2006-01-02&#34;), c.days, got, c.want)
+		}
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01b/cmd/dukaan" data-test-run="TestOrderStamp|TestDeliveryBy">=== RUN   TestOrderStamp
+--- PASS: TestOrderStamp
+=== RUN   TestDeliveryBy
+--- PASS: TestDeliveryBy
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01b</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How do you format a date as <code>2026-12-29</code> in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>t.Format("2006-01-02")</code>, or the constant <code>time.DateOnly</code>.</p>
+    <p><code>t.Format("2006-01-02")</code>, or the constant <code>time.DateOnly</code> (Go 1.20+). Go layouts are the reference time Mon Jan 2 15:04:05 MST 2006 written the way you want the output, so 2006 means the year, 01 the month and 02 the day. Codes like <code>YYYY-MM-DD</code> don't work; they're printed literally.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is <code>time.Duration</code>, and how do you create five seconds?</summary><div class="answer">
+    <p><b>Short answer:</b> a count of nanoseconds stored in an <code>int64</code>; five seconds is <code>5 * time.Second</code>.</p>
+    <p>An <code>int64</code> number of nanoseconds with helpful methods and a readable <code>String()</code> (<code>1h30m0s</code>). Five seconds is <code>5 * time.Second</code>. From a variable, convert first: <code>time.Duration(n) * time.Second</code>. <code>time.Duration(5)</code> alone is five nanoseconds.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you measure how long a piece of code takes?</summary><div class="answer">
+    <p><b>Short answer:</b> save <code>start := time.Now()</code>, then call <code>time.Since(start)</code> afterwards.</p>
+    <p><code>start := time.Now()</code> before, then <code>elapsed := time.Since(start)</code> after. <code>Since</code> uses the monotonic clock reading inside <code>start</code>, so the result is correct even if the system clock changes meanwhile. For performance work, use benchmarks instead of one-off timings (Topic 32).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why shouldn't you compare two <code>time.Time</code> values with <code>==</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>==</code> also compares the time zone and a hidden clock reading, so the same moment can look "not equal"; use <code>Equal</code>.</p>
+    <p><code>==</code> compares the struct fields: the instant, the location pointer and the monotonic reading. The same instant expressed in UTC and in Asia/Kolkata, or one value with a monotonic reading and one without (after a round trip through a database or JSON), compare unequal. <code>t1.Equal(t2)</code> compares only the instant. The same reasoning applies to map keys: normalize with <code>t.UTC().Round(0)</code> first.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How should a backend store and handle time zones?</summary><div class="answer">
+    <p><b>Short answer:</b> store and calculate in UTC, keep each user's zone name, and convert to their zone only for display.</p>
+    <p>Store instants in UTC (or as RFC 3339 with an offset, or a <code>timestamptz</code> column), compare and compute in UTC, and convert to the user's zone only for display, with <code>t.In(loc)</code>. Keep the user's IANA zone name (<code>"America/New_York"</code>), not a fixed offset, because offsets change with daylight saving. Parse user input with <code>time.ParseInLocation</code> in their zone. In minimal containers, import <code>time/tzdata</code> so <code>LoadLocation</code> works.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What's the difference between <code>t.Add(24*time.Hour)</code> and <code>t.AddDate(0, 0, 1)</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>Add</code> moves by exact elapsed time; <code>AddDate</code> moves by calendar days and keeps the clock time. They differ on daylight-saving days.</p>
+    <p><code>Add</code> moves by exact elapsed time; <code>AddDate</code> moves by calendar units and keeps the wall-clock time in the time's location. They differ across a daylight-saving change: on a 23-hour day, adding 24 hours from noon gives 13:00 the next day, while <code>AddDate</code> gives 12:00. "Same time tomorrow" is <code>AddDate</code>; "expires in 24 hours" is <code>Add</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does <code>time.Date(2025, 1, 31, …).AddDate(0, 1, 0)</code> return, and how would you get the end of February instead?</summary><div class="answer">
+    <p><b>Short answer:</b> March 3, 2025, because "February 31" rolls over into March; to get the end of February, cap the day at the month's last day.</p>
+    <p>March 3, 2025: AddDate produces "February 31", and <code>time.Date</code> normalizes the overflow into March. To clamp, compute the target month from day 1 (which never overflows), find its length with <code>time.Date(y, m+1, 0, …).Day()</code> (day 0 of the next month is the last day of this one), and use <code>min(day, lastDay)</code>. Keep the original time of day and location, and test the 29th, 30th, 31st and leap years.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What is the monotonic clock in Go, and when is it stripped?</summary><div class="answer">
+    <p><b>Short answer:</b> a second clock reading, inside the <code>Time</code> from <code>time.Now()</code>, that only ever moves forward; it's dropped by conversions and by saving the time anywhere.</p>
+    <p><code>time.Now()</code> records both the wall clock and a monotonic clock reading. <code>Sub</code>, <code>Since</code>, <code>Until</code>, <code>Before</code>, <code>After</code> and <code>Equal</code> use the monotonic readings when both times have one, so NTP adjustments or someone changing the clock can't produce negative or huge durations. It's stripped by <code>Round(0)</code>, <code>Truncate</code>, <code>In</code>, <code>UTC</code>, <code>Local</code>, <code>AddDate</code>, and by any serialization (JSON, a database), because it only means something inside the current process. That's one more reason <code>==</code> gives surprising results.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you make code that depends on the current time testable?</summary><div class="answer">
+    <p><b>Short answer:</b> don't call <code>time.Now()</code> deep inside your logic; pass the clock in, so tests can use a fake one.</p>
+    <p>Don't call <code>time.Now()</code> deep inside logic. Inject it: a <code>now func() time.Time</code> field or parameter, defaulting to <code>time.Now</code> in production, and a fixed or advancing fake in tests. For timers and sleeps, either inject a clock interface or, since Go 1.25, run the test inside <code>testing/synctest</code>, whose fake clock advances instantly when all goroutines are blocked. Tests then assert exact expiry and retry behavior without real waiting or flakiness.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>A cron-style job is meant to run at 02:30 every night in New York. What can go wrong, and how do you handle it?</summary><div class="answer">
+    <p><b>Short answer:</b> 02:30 is skipped on the spring-forward night and happens twice on the fall-back night; pick a clear rule, or schedule in UTC, and make the job safe to run twice.</p>
+    <p>On the spring-forward day, 02:30 doesn't exist (clocks jump from 2:00 to 3:00), and on the fall-back day it happens twice. A naive scheduler may skip the run, run it twice, or crash on an invalid time. Options: schedule in UTC if the business allows it; or define the rule explicitly (run at the next valid time, run once on the repeated hour) and implement it yourself. Don't rely on <code>time.Date</code> to pick for you: for a nonexistent local time its documentation only promises a result that is correct in one of the two zones around the transition, not which one. Also make the job safe to run twice (<em>idempotent</em>), keyed by the date it covers, so a duplicate run does no harm (Topic 42).</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Layouts are the reference time <code>Mon Jan 2 15:04:05 MST 2006</code> written as you want the output: <code>"2006-01-02"</code>, <code>time.RFC3339</code>, <code>time.DateOnly</code>.</li>
+    <li><code>Duration</code> is nanoseconds: <code>5 * time.Second</code>, <code>time.Duration(n) * time.Second</code>.</li>
+    <li>Compare with <code>Equal</code>/<code>Before</code>/<code>After</code>, never <code>==</code>. Measure with <code>time.Since</code>.</li>
+    <li>Store UTC; convert with <code>In(loc)</code> for display; parse user input with <code>ParseInLocation</code>; embed <code>time/tzdata</code> in minimal images.</li>
+    <li><code>Add</code> is exact time, <code>AddDate</code> is calendar time. AddDate normalizes month ends; clamp when billing.</li>
+    <li>Inject the clock so time-dependent code is testable.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex17">Days until</a>, <a href="../practice.html#ex18">Time ago</a></p>
+</section>
+</main>
+</body>
+</html>

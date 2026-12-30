@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gRPC &amp; Protocol Buffers · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/grpc-call.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="41-grpc">
+<main class="topic">
+<header>
+  <p class="kicker">Part 7, topic 41</p>
+  <h1>gRPC &amp; Protocol Buffers</h1>
+  <p class="lede">For calls between their own services, many Go teams use <em>gRPC</em> instead of JSON over REST. You write the contract first in a <code>.proto</code> file, and tools generate type-safe clients and servers. Messages are small binary data sent over HTTP/2, with deadlines and streaming built in. Go plus gRPC shows up in a lot of backend job descriptions.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>The workflow</h3>
+  <ol>
+    <li>Describe your messages and services in a <code>.proto</code> file. That file is the contract, shared between teams.</li>
+    <li>Generate Go code: <code>protoc --go_out=. --go-grpc_out=. inventory.proto</code> (or the <code>buf generate</code> tool). This produces message structs, plus a client interface and a server interface.</li>
+    <li>Implement the server interface, register it on a <code>grpc.Server</code>, and listen.</li>
+    <li>Clients connect once (<code>grpc.NewClient</code>), create a <em>stub</em> (the generated client), and call methods like local functions, passing a <code>context</code>.</li>
+  </ol>
+  <aside class="hook"><p>A <code>.proto</code> file is a printed order form that two shops agree on. Each box has a number. You can add new boxes later, but you never reuse or renumber an old one, or old forms get read wrong.</p><p><b>Remember:</b> The .proto is the contract; field numbers are forever.</p></aside>
+
+  <h3>Protocol Buffers rules that matter</h3>
+  <ul>
+    <li>In the bytes sent, each field is <strong>field number + wire type + value</strong>. Field names aren't sent. So messages are usually several times smaller than the same data as JSON (3× in the demo below), and faster to read.</li>
+    <li><strong>Never change or reuse a field number.</strong> Removing a field? Mark its number (and name) <code>reserved</code>.</li>
+    <li>Adding fields is safe: old readers skip fields they don't know, and new readers see default values for missing ones.</li>
+    <li>proto3 fields default to zero values, so <code>0</code> and "not set" look the same. Use <code>optional</code> or wrapper types when you need to tell them apart.</li>
+    <li>Changing a field's type, or renaming a package, service or method, breaks clients. Tools like <code>buf breaking</code> catch it in CI.</li>
+  </ul>
+
+  <h3>Four kinds of call</h3>
+  <p>RPC means "remote procedure call": calling a function that runs on another server.</p>
+  <table>
+    <tr><th>Kind</th><th>Shape</th><th>Example</th></tr>
+    <tr><td>Unary</td><td>one request → one response</td><td><code>Reserve</code>, <code>GetUser</code></td></tr>
+    <tr><td>Server streaming</td><td>one request → a stream of responses</td><td>Watch stock levels, follow logs</td></tr>
+    <tr><td>Client streaming</td><td>a stream of requests → one response</td><td>Upload in chunks, send metrics in batches</td></tr>
+    <tr><td>Bidirectional</td><td>both sides stream, each on its own</td><td>Chat, live order tracking</td></tr>
+  </table>
+
+  <h3>Deadlines, metadata, status codes, interceptors</h3>
+  <ul>
+    <li><strong>Deadlines:</strong> the client's <code>context.WithTimeout</code> becomes the <code>grpc-timeout</code> header. The server's <code>ctx</code> is cancelled when the time passes, and the deadline carries on to the next service automatically.</li>
+    <li><strong>Metadata</strong> is gRPC's version of headers (auth tokens, request IDs). Set it with <code>metadata.AppendToOutgoingContext</code>, and read it with <code>metadata.FromIncomingContext</code>.</li>
+    <li><strong>Status codes:</strong> <code>OK</code>, <code>InvalidArgument</code>, <code>NotFound</code>, <code>AlreadyExists</code>, <code>PermissionDenied</code>, <code>Unauthenticated</code>, <code>ResourceExhausted</code>, <code>FailedPrecondition</code>, <code>Unavailable</code> (safe to retry), <code>DeadlineExceeded</code>, <code>Internal</code>.</li>
+    <li><strong>Interceptors</strong> are gRPC's middleware (for single calls and streams, on clients and servers). Use them for logging, auth, metrics, tracing and catching panics.</li>
+  </ul>
+
+  <h3>gRPC or REST?</h3>
+  <p>gRPC fits <strong>internal</strong> calls between your services: a strict contract, generated clients in many languages, speed, streaming and deadlines. REST/JSON fits <strong>public and browser</strong> APIs: every tool understands it, people can read it, it can be cached, and browsers can't speak raw gRPC (gRPC-Web or Connect fill that gap). <strong>grpc-gateway</strong> generates a REST/JSON proxy from notes in the same <code>.proto</code>, so one service can offer both.</p>
+  <aside class="hook"><p>REST is the shop's front door, open to anyone with a browser. gRPC is the staff corridor between your own buildings: faster, stricter, and not meant for the public.</p><p><b>Remember:</b> gRPC inside, REST (JSON) outside.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> Node uses <code>@grpc/grpc-js</code> with <code>@grpc/proto-loader</code> (or TypeScript generated by Connect/buf). Go's flow is the same idea, but the generated code is plain Go structs and interfaces, checked when you compile. Every call takes a <code>context.Context</code> instead of a deadline in an options object.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: anatomy of a gRPC call</h2>
+  <div class="anim" data-anim="grpc-call" aria-label="Animation of a gRPC unary call encoded as protobuf over an HTTP/2 stream with status in trailers, then a server-streaming call"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Orders calling inventory, thousands of times a second</h3>
+    <p>An orders service called inventory over REST/JSON, with clients written by hand. Field names drifted apart between teams (<code>qty</code> vs <code>quantity</code>). Timeouts weren't passed along, so inventory kept working on requests the caller had already given up on. And JSON encoding showed up in CPU profiles.</p>
+    <ul>
+      <li><code>inventory/v1/inventory.proto</code> lives in a shared repo, with <code>buf lint</code> and <code>buf breaking</code> in CI, so changes that would break clients can't be merged.</li>
+      <li>Both services use generated code. A renamed field is now a compile error, not a production bug.</li>
+      <li>Orders calls <code>Reserve</code> with a 300ms deadline, and inventory's database queries get it through <code>ctx</code>. Abandoned work stops.</li>
+      <li>Interceptors add the request ID from metadata to the logs, record the time per method, and turn panics into <code>codes.Internal</code>.</li>
+      <li>The warehouse dashboard subscribes to <code>WatchStock</code>, a server-streaming call, instead of asking every second.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <p><strong>A note on what runs here:</strong> the gRPC library (<code>google.golang.org/grpc</code>) needs a module that isn't in this guide's offline download cache, and <code>protoc</code> isn't installed. So the gRPC server and client snippets below are shown, but <em>not compiled by the guide</em>. What does run is the important part underneath: the protobuf byte format, built with <code>protowire</code>, and a gRPC call made by hand over real HTTP/2, using only the standard library.</p>
+
+  <h3>The contract</h3>
+  <figure class="code" data-src="ext/41-grpc/proto/inventory.proto"><pre><code class="language-proto">syntax = &#34;proto3&#34;;
+
+package inventory.v1;
+
+option go_package = &#34;example.com/shop/gen/inventory/v1;inventoryv1&#34;;
+
+service Inventory {
+  // Unary: one request, one response.
+  rpc Reserve(ReserveRequest) returns (ReserveResponse);
+  // Server streaming: one request, a stream of responses.
+  rpc WatchStock(WatchStockRequest) returns (stream StockLevel);
+}
+
+message ReserveRequest {
+  string sku = 1;           // field numbers, not names, go on the wire
+  int32 quantity = 2;
+  string order_id = 3;
+  reserved 4;               // a removed field: its number must never be reused
+}
+
+message ReserveResponse {
+  string reservation_id = 1;
+  int32 remaining = 2;
+}
+
+message WatchStockRequest {
+  string sku = 1;
+}
+
+message StockLevel {
+  string sku = 1;
+  int32 available = 2;
+}
+</code></pre></figure>
+
+  <h3>The byte format, by hand (runs)</h3>
+  <figure class="code" data-src="ext/41-grpc/wire/main.go"><pre><code class="language-go">// The protobuf wire format, encoded and decoded by hand with protowire, for
+// the ReserveRequest message in inventory.proto. Generated code does exactly
+// this for you.
+package main
+
+import (
+	&#34;encoding/json&#34;
+	&#34;fmt&#34;
+
+	&#34;google.golang.org/protobuf/encoding/protowire&#34;
+)
+
+func main() {
+	// ReserveRequest{sku: &#34;KETTLE-1&#34;, quantity: 3, order_id: &#34;A1&#34;}
+	var b []byte
+	b = protowire.AppendTag(b, 1, protowire.BytesType) // field 1, length-delimited
+	b = protowire.AppendString(b, &#34;KETTLE-1&#34;)
+	b = protowire.AppendTag(b, 2, protowire.VarintType) // field 2, varint
+	b = protowire.AppendVarint(b, 3)
+	b = protowire.AppendTag(b, 3, protowire.BytesType)
+	b = protowire.AppendString(b, &#34;A1&#34;)
+	fmt.Printf(&#34;protobuf: % x  (%d bytes)\n&#34;, b, len(b))
+
+	j, _ := json.Marshal(map[string]any{&#34;sku&#34;: &#34;KETTLE-1&#34;, &#34;quantity&#34;: 3, &#34;order_id&#34;: &#34;A1&#34;})
+	fmt.Printf(&#34;JSON:     %s  (%d bytes)\n&#34;, j, len(j))
+
+	// Each field starts with a tag byte: (field_number &lt;&lt; 3) | wire_type.
+	fmt.Printf(&#34;tag 0x0a = field %d, type %d (bytes)\n&#34;, 0x0a&gt;&gt;3, 0x0a&amp;7)
+	fmt.Printf(&#34;tag 0x10 = field %d, type %d (varint)\n&#34;, 0x10&gt;&gt;3, 0x10&amp;7)
+
+	// A newer client adds field 5 (say, warehouse). An old server that doesn&#39;t
+	// know field 5 skips it, which is why adding fields is backward compatible.
+	b = protowire.AppendTag(b, 5, protowire.BytesType)
+	b = protowire.AppendString(b, &#34;BLR-2&#34;)
+	decode(b)
+
+	// Varints use 1 byte for small numbers and grow as needed.
+	for _, v := range []uint64{1, 127, 128, 300, 1 &lt;&lt; 20} {
+		fmt.Printf(&#34;varint %-7d → % x\n&#34;, v, protowire.AppendVarint(nil, v))
+	}
+}
+
+// decode reads the fields an &#34;old&#34; server knows (1–3) and skips the rest.
+func decode(b []byte) {
+	for len(b) &gt; 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		b = b[n:]
+		switch {
+		case num == 1 &amp;&amp; typ == protowire.BytesType:
+			v, n := protowire.ConsumeString(b)
+			fmt.Println(&#34;  sku:&#34;, v)
+			b = b[n:]
+		case num == 2 &amp;&amp; typ == protowire.VarintType:
+			v, n := protowire.ConsumeVarint(b)
+			fmt.Println(&#34;  quantity:&#34;, v)
+			b = b[n:]
+		case num == 3 &amp;&amp; typ == protowire.BytesType:
+			v, n := protowire.ConsumeString(b)
+			fmt.Println(&#34;  order_id:&#34;, v)
+			b = b[n:]
+		default:
+			n := protowire.ConsumeFieldValue(num, typ, b)
+			fmt.Printf(&#34;  (skipped unknown field %d, %d bytes)\n&#34;, num, n)
+			b = b[n:]
+		}
+	}
+}
+</code></pre><pre class="output" data-run="ext/41-grpc/wire">protobuf: 0a 08 4b 45 54 54 4c 45 2d 31 10 03 1a 02 41 31  (16 bytes)
+JSON:     {&#34;order_id&#34;:&#34;A1&#34;,&#34;quantity&#34;:3,&#34;sku&#34;:&#34;KETTLE-1&#34;}  (47 bytes)
+tag 0x0a = field 1, type 2 (bytes)
+tag 0x10 = field 2, type 0 (varint)
+  sku: KETTLE-1
+  quantity: 3
+  order_id: A1
+  (skipped unknown field 5, 6 bytes)
+varint 1       → 01
+varint 127     → 7f
+varint 128     → 80 01
+varint 300     → ac 02
+varint 1048576 → 80 80 40</pre></figure>
+
+  <h3>A gRPC call on the wire, with net/http and HTTP/2 (runs)</h3>
+  <figure class="code" data-src="ext/41-grpc/rawcall/main.go"><pre><code class="language-go">// What a gRPC unary call looks like on the wire, built with only net/http
+// (unencrypted HTTP/2, Go 1.24+) and protowire: a POST to
+// /package.Service/Method, a length-prefixed protobuf body, and the status in
+// HTTP trailers. Real code uses google.golang.org/grpc and generated stubs;
+// this shows what they do underneath.
+package main
+
+import (
+	&#34;bytes&#34;
+	&#34;encoding/binary&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;net&#34;
+	&#34;net/http&#34;
+
+	&#34;google.golang.org/protobuf/encoding/protowire&#34;
+)
+
+// frame adds gRPC&#39;s 5-byte prefix: 1 byte &#34;compressed&#34; flag + 4-byte length.
+func frame(msg []byte) []byte {
+	out := make([]byte, 5, 5+len(msg))
+	binary.BigEndian.PutUint32(out[1:], uint32(len(msg)))
+	return append(out, msg...)
+}
+
+func unframe(b []byte) []byte {
+	n := binary.BigEndian.Uint32(b[1:5])
+	return b[5 : 5+n]
+}
+
+var stock = map[string]int32{&#34;KETTLE-1&#34;: 10}
+
+func reserve(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	msg := unframe(body)
+	var sku string
+	var qty int32
+	for len(msg) &gt; 0 { // decode ReserveRequest
+		num, typ, n := protowire.ConsumeTag(msg)
+		msg = msg[n:]
+		switch num {
+		case 1:
+			sku, n = protowire.ConsumeString(msg)
+		case 2:
+			var v uint64
+			v, n = protowire.ConsumeVarint(msg)
+			qty = int32(v)
+		default:
+			n = protowire.ConsumeFieldValue(num, typ, msg)
+		}
+		msg = msg[n:]
+	}
+
+	w.Header().Set(&#34;Content-Type&#34;, &#34;application/grpc&#34;)
+	w.Header().Set(&#34;Trailer&#34;, &#34;Grpc-Status, Grpc-Message&#34;)
+	avail, ok := stock[sku]
+	if !ok {
+		w.Header().Set(&#34;Grpc-Status&#34;, &#34;5&#34;) // NOT_FOUND
+		w.Header().Set(&#34;Grpc-Message&#34;, &#34;sku &#34;+sku+&#34; unknown&#34;)
+		return
+	}
+	if avail &lt; qty {
+		w.Header().Set(&#34;Grpc-Status&#34;, &#34;9&#34;) // FAILED_PRECONDITION
+		w.Header().Set(&#34;Grpc-Message&#34;, &#34;insufficient stock&#34;)
+		return
+	}
+	stock[sku] -= qty
+	var resp []byte // ReserveResponse{reservation_id: &#34;R-1&#34;, remaining: …}
+	resp = protowire.AppendTag(resp, 1, protowire.BytesType)
+	resp = protowire.AppendString(resp, &#34;R-1&#34;)
+	resp = protowire.AppendTag(resp, 2, protowire.VarintType)
+	resp = protowire.AppendVarint(resp, uint64(stock[sku]))
+	w.Write(frame(resp))
+	w.Header().Set(&#34;Grpc-Status&#34;, &#34;0&#34;) // OK, sent as a trailer after the body
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc(&#34;POST /inventory.v1.Inventory/Reserve&#34;, reserve)
+
+	var protos http.Protocols
+	protos.SetUnencryptedHTTP2(true) // gRPC requires HTTP/2
+	srv := &amp;http.Server{Handler: mux, Protocols: &amp;protos}
+	ln, _ := net.Listen(&#34;tcp&#34;, &#34;127.0.0.1:0&#34;)
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	client := &amp;http.Client{Transport: &amp;http.Transport{Protocols: &amp;protos}}
+	call := func(sku string, qty uint64) {
+		var req []byte
+		req = protowire.AppendTag(req, 1, protowire.BytesType)
+		req = protowire.AppendString(req, sku)
+		req = protowire.AppendTag(req, 2, protowire.VarintType)
+		req = protowire.AppendVarint(req, qty)
+
+		hreq, _ := http.NewRequest(&#34;POST&#34;, &#34;http://&#34;+ln.Addr().String()+&#34;/inventory.v1.Inventory/Reserve&#34;, bytes.NewReader(frame(req)))
+		hreq.Header.Set(&#34;Content-Type&#34;, &#34;application/grpc&#34;)
+		hreq.Header.Set(&#34;Te&#34;, &#34;trailers&#34;)
+		resp, err := client.Do(hreq)
+		if err != nil {
+			fmt.Println(&#34;error:&#34;, err)
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body) // trailers are available after the body is read
+		fmt.Printf(&#34;Reserve(%s, %d) over %s: grpc-status=%s&#34;, sku, qty, resp.Proto, resp.Trailer.Get(&#34;Grpc-Status&#34;))
+		if m := resp.Trailer.Get(&#34;Grpc-Message&#34;); m != &#34;&#34; {
+			fmt.Printf(&#34; message=%q&#34;, m)
+		}
+		if len(body) &gt; 0 {
+			fmt.Printf(&#34; response=% x&#34;, unframe(body))
+		}
+		fmt.Println()
+	}
+	call(&#34;KETTLE-1&#34;, 3)
+	call(&#34;KETTLE-1&#34;, 50)
+	call(&#34;TOASTER-9&#34;, 1)
+}
+</code></pre><pre class="output" data-run="ext/41-grpc/rawcall">Reserve(KETTLE-1, 3) over HTTP/2.0: grpc-status=0 response=0a 03 52 2d 31 10 07
+Reserve(KETTLE-1, 50) over HTTP/2.0: grpc-status=9 message=&#34;insufficient stock&#34;
+Reserve(TOASTER-9, 1) over HTTP/2.0: grpc-status=5 message=&#34;sku TOASTER-9 unknown&#34;</pre></figure>
+  <p>That's all gRPC is on the network: HTTP/2, a path that names the method, protobuf messages each starting with their length, and a status in the trailers (headers sent at the end). The response bytes decode to <code>reservation_id: "R-1", remaining: 7</code>.</p>
+
+  <h3>The same service with grpc-go (shown, not compiled)</h3>
+  <p>The generated code (shortened) gives you message structs and these interfaces:</p>
+  <figure class="code"><pre><code class="language-go">// inventory_grpc.pb.go (generated by protoc-gen-go-grpc, abridged)
+type InventoryClient interface {
+    Reserve(ctx context.Context, in *ReserveRequest, opts ...grpc.CallOption) (*ReserveResponse, error)
+    WatchStock(ctx context.Context, in *WatchStockRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[StockLevel], error)
+}
+type InventoryServer interface {
+    Reserve(context.Context, *ReserveRequest) (*ReserveResponse, error)
+    WatchStock(*WatchStockRequest, grpc.ServerStreamingServer[StockLevel]) error
+    mustEmbedUnimplementedInventoryServer()
+}</code></pre></figure>
+  <p>Server:</p>
+  <figure class="code"><pre><code class="language-go">type server struct {
+    inventoryv1.UnimplementedInventoryServer // forward compatible: new methods return Unimplemented
+    store *Store
+}
+
+func (s *server) Reserve(ctx context.Context, req *inventoryv1.ReserveRequest) (*inventoryv1.ReserveResponse, error) {
+    if req.GetQuantity() &lt;= 0 {
+        return nil, status.Error(codes.InvalidArgument, "quantity must be positive")
+    }
+    left, err := s.store.Reserve(ctx, req.GetSku(), int(req.GetQuantity())) // ctx carries the caller's deadline
+    switch {
+    case errors.Is(err, ErrUnknownSKU):
+        return nil, status.Errorf(codes.NotFound, "sku %q not found", req.GetSku())
+    case errors.Is(err, ErrOutOfStock):
+        return nil, status.Error(codes.FailedPrecondition, "insufficient stock")
+    case err != nil:
+        return nil, status.Error(codes.Internal, "reserve failed")
+    }
+    return &amp;inventoryv1.ReserveResponse{ReservationId: newID(), Remaining: int32(left)}, nil
+}
+
+func main() {
+    lis, _ := net.Listen("tcp", ":9090")
+    s := grpc.NewServer(grpc.ChainUnaryInterceptor(logging, recovery, auth))
+    inventoryv1.RegisterInventoryServer(s, &amp;server{store: newStore()})
+    log.Fatal(s.Serve(lis)) // GracefulStop() on SIGTERM (Topic 39)
+}</code></pre></figure>
+  <p>Client:</p>
+  <figure class="code"><pre><code class="language-go">conn, err := grpc.NewClient("inventory:9090", grpc.WithTransportCredentials(creds)) // once, at startup
+client := inventoryv1.NewInventoryClient(conn)
+
+ctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+defer cancel()
+ctx = metadata.AppendToOutgoingContext(ctx, "x-request-id", reqID)
+
+resp, err := client.Reserve(ctx, &amp;inventoryv1.ReserveRequest{Sku: "KETTLE-1", Quantity: 3})
+switch status.Code(err) {
+case codes.OK:
+    use(resp.GetRemaining())
+case codes.NotFound, codes.FailedPrecondition:
+    return ErrCannotFulfil       // business outcome: don't retry
+case codes.Unavailable, codes.DeadlineExceeded:
+    return retryWithBackoff(...) // transient: retry (idempotently!)
+}</code></pre></figure>
+  <p>An interceptor for single calls (gRPC middleware):</p>
+  <figure class="code"><pre><code class="language-go">func logging(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+    start := time.Now()
+    resp, err := handler(ctx, req)
+    slog.InfoContext(ctx, "rpc", "method", info.FullMethod, "code", status.Code(err).String(), "duration", time.Since(start))
+    return resp, err
+}</code></pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Reusing or renumbering fields</strong><p>Changing <code>quantity = 2</code> to <code>quantity = 5</code>, or giving a removed field's number to a new field, quietly corrupts data between old and new versions. Use <code>reserved</code>, and never touch existing numbers.</p></div>
+  <div class="gotcha"><strong>Calls without deadlines</strong><p>A call with no deadline can hang forever if the server gets stuck. Always pass a context with a timeout, and let servers pass it on.</p></div>
+  <div class="gotcha"><strong>A new connection for every call</strong><p><code>grpc.NewClient</code> sets up one HTTP/2 connection that carries many calls at once. Create it once and share it. Connecting for every request ruins performance.</p></div>
+  <div class="gotcha"><strong>Returning plain errors</strong><p><code>return nil, err</code> with an ordinary error reaches clients as <code>codes.Unknown</code>. Turn your errors into proper codes, so clients know whether to retry.</p></div>
+  <div class="gotcha"><strong>Load balancing long-lived connections</strong><p>One HTTP/2 connection stays with one backend. So a simple connection-level (L4) load balancer sends all of a client's traffic to a single pod. Use balancing in the client (DNS plus <code>round_robin</code>), or a request-level (L7) proxy or service mesh.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>The shop doesn't need gRPC: it's one program, and splitting it now would add network failures for no gain. But "how would you split it?" is a real interview question, so write the answer down where the code lives.</p>
+  <ol class="build-files">
+    <li>Add <code>docs/grpc.md</code>: which part would become a service first (inventory), what its <code>.proto</code> contract would look like, and why the shop doesn't do it yet. No Go code changes in this topic:
+      <figure class="code" data-src="shop/part-07/docs/grpc.md"><pre><code class="language-markdown"># Where gRPC would fit in dukaan
+
+dukaan is one program with a JSON API, and that&#39;s the right shape for a
+shop this size: one thing to deploy, one database, no network calls
+inside a checkout.
+
+gRPC earns its place when the shop is split into services that call each
+other many times a second. The first split most shops make is
+**inventory**: stock lives in its own service, owned by the warehouse
+team, and the shop asks it to reserve and release stock.
+
+## What would change
+
+| Now | With an inventory service over gRPC |
+|---|---|
+| `checkout.Store.PlaceOrder` takes stock in the same Postgres transaction as the order | the shop calls `Inventory.Reserve` over the network, then saves the order |
+| one transaction: all or nothing | two systems: a reservation can succeed while the order insert fails, so reservations need a timeout and a `Release` call (a saga) |
+| `ErrOutOfStock` is a Go value | it&#39;s a gRPC status: `codes.FailedPrecondition` with the SKU in the details |
+| a function call: nanoseconds, can&#39;t fail on its own | a network call: needs a deadline (`context.WithTimeout`), retries for `codes.Unavailable` only, and the circuit breaker from Topic 43 |
+
+## The contract
+
+```proto
+syntax = &#34;proto3&#34;;
+package dukaan.inventory.v1;
+
+service Inventory {
+  // Reserve takes stock for an order, all lines or none.
+  // Same order_id twice reserves once (the call is idempotent).
+  rpc Reserve(ReserveRequest) returns (ReserveResponse);
+  rpc Release(ReleaseRequest) returns (ReleaseResponse);
+}
+
+message Line {
+  string sku = 1;
+  int32 qty = 2;
+}
+
+message ReserveRequest {
+  string order_id = 1;
+  repeated Line lines = 2;
+}
+message ReserveResponse {}
+
+message ReleaseRequest { string order_id = 1; }
+message ReleaseResponse {}
+```
+
+Field numbers, not names, go on the wire: a field can be renamed freely,
+but its number must never be reused for something else.
+
+## Why not now
+
+Splitting adds a network hop, a second deploy, and partial failure to
+every checkout. Do it when a team boundary or a scaling need demands it,
+not before. The `checkout.Store` interface is the seam that makes the
+split possible later without touching checkout itself.
+</code></pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-07</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is gRPC, and what are Protocol Buffers?</summary><div class="answer">
+    <p><b>Short answer:</b> gRPC is a framework for calling functions on other services over HTTP/2; Protocol Buffers is the compact binary format and contract language it uses.</p>
+    <p>Protocol Buffers is a language-neutral schema (<code>.proto</code>) and a compact binary serialization format. gRPC is an RPC framework that uses protobuf for messages and HTTP/2 for transport. From one <code>.proto</code> file you generate typed clients and servers in many languages, so calling a remote service looks like calling a local method with a context.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why is protobuf smaller and faster than JSON?</summary><div class="answer">
+    <p><b>Short answer:</b> it sends field numbers instead of names, and numbers in a compact binary form, so there's less to send and less text to parse.</p>
+    <p>It's binary and schema-based: field names aren't sent, only small field numbers with wire types, numbers use compact varints, and there's no text parsing, escaping or quoting. Parsing is a straightforward byte walk into generated structs instead of reflection over text. The cost is that it's not human-readable and both sides need the schema.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What are the four types of gRPC methods?</summary><div class="answer">
+    <p><b>Short answer:</b> unary (one request, one response), server streaming, client streaming, and bidirectional streaming.</p>
+    <p>Unary (one request, one response), server streaming (one request, many responses), client streaming (many requests, one response), and bidirectional streaming (both sides send streams independently). Streaming uses a single long-lived HTTP/2 stream.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you evolve a <code>.proto</code> without breaking clients?</summary><div class="answer">
+    <p><b>Short answer:</b> only add new fields with new numbers, never change or reuse a number, and mark removed numbers and names <code>reserved</code>.</p>
+    <p>Add new fields with new numbers (old readers skip them, new readers see defaults). Never change a field's number or type. When removing a field, mark its number and name <code>reserved</code>. Don't rename packages, services or methods, because they're part of the wire path. Add new RPCs freely. For incompatible changes, create a new versioned package (<code>inventory.v2</code>) and run both. Enforce it with <code>buf breaking</code> in CI.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do deadlines work in gRPC with Go?</summary><div class="answer">
+    <p><b>Short answer:</b> the client sets a timeout on the context, it travels as a header, and the server's <code>ctx</code> is cancelled when the time runs out.</p>
+    <p>The client sets a deadline on the context (<code>context.WithTimeout</code>). gRPC sends the remaining time as the <code>grpc-timeout</code> header, and on the server the handler's <code>ctx</code> has that deadline. If it passes, the client gets <code>codes.DeadlineExceeded</code> and the server's context is cancelled. Server code passes <code>ctx</code> to DB queries and outgoing gRPC calls, so the deadline shrinks naturally across hops and abandoned work stops.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you return errors from a gRPC server?</summary><div class="answer">
+    <p><b>Short answer:</b> return <code>status.Error(codes.X, msg)</code>, choosing the code that tells the client what happened and whether retrying makes sense.</p>
+    <p>Return <code>status.Error(codes.X, msg)</code> or <code>status.Errorf</code>. Clients read <code>status.Code(err)</code> and <code>status.Convert(err).Message()</code>. Choose codes carefully: <code>InvalidArgument</code> for bad input, <code>NotFound</code>, <code>AlreadyExists</code>, <code>FailedPrecondition</code> for state conflicts, <code>PermissionDenied</code> or <code>Unauthenticated</code>, <code>Unavailable</code> for transient failures (retryable), <code>Internal</code> for bugs. Rich details (field violations) can be attached with <code>status.WithDetails</code>. Don't leak internal error text.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What are interceptors, and what would you use them for?</summary><div class="answer">
+    <p><b>Short answer:</b> gRPC's middleware around calls, used for logging, auth, metrics, tracing and catching panics.</p>
+    <p>gRPC's middleware: functions wrapping each call, on server or client, for unary or streaming RPCs, chained with <code>grpc.ChainUnaryInterceptor</code>. Uses: logging with method and code, metrics (latency per method and code), tracing (OpenTelemetry), authentication from metadata, panic recovery to <code>codes.Internal</code>, validation, and client-side retries with deadlines. Same idea as HTTP middleware (Topic 36).</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>When would you choose gRPC over REST, and when not?</summary><div class="answer">
+    <p><b>Short answer:</b> gRPC for internal calls between services that need speed, streaming and a strict contract; REST for public and browser APIs.</p>
+    <p>gRPC: internal service-to-service APIs where you control both sides, need strict contracts and generated clients across languages, high throughput or low latency, streaming, and deadline propagation. REST/JSON: public APIs, browser clients, third-party integrations, simple CRUD, HTTP caching, and teams that value curl-ability. Many systems use gRPC inside and expose REST at the edge via grpc-gateway or Connect, or GraphQL for frontends.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How is load balancing different for gRPC?</summary><div class="answer">
+    <p><b>Short answer:</b> one long-lived connection carries many calls to one server, so you balance each request (client-side or an L7 proxy), not each connection.</p>
+    <p>gRPC multiplexes all calls over long-lived HTTP/2 connections, so connection-level (L4) balancing pins a client to one backend and new pods get no traffic. Solutions: client-side load balancing (resolve all backend addresses via DNS or xDS and use the <code>round_robin</code> policy, often with Kubernetes headless services), an L7 proxy that balances per request (Envoy, a service mesh), and <code>MaxConnectionAge</code> on servers so clients reconnect periodically and rebalance.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How does gRPC map onto HTTP/2?</summary><div class="answer">
+    <p><b>Short answer:</b> each call is an HTTP/2 POST to <code>/package.Service/Method</code>, with length-prefixed protobuf messages and the status sent in trailers.</p>
+    <p>Each call is an HTTP/2 stream: a POST to <code>/package.Service/Method</code> with <code>content-type: application/grpc</code>, metadata as headers (<code>grpc-timeout</code> for deadlines). Messages are length-prefixed (a 1-byte compression flag plus a 4-byte length) in DATA frames. The result is in trailers (<code>grpc-status</code>, <code>grpc-message</code>). Streams multiplex over one connection with flow control, which is how streaming and many concurrent calls work without head-of-line blocking at the HTTP level.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>.proto</code> is the contract. Generated Go code gives you typed clients and servers.</li>
+    <li>Protobuf: field number plus wire type plus value. Never change or reuse numbers, and use <code>reserved</code> for removed fields.</li>
+    <li>Single calls and three kinds of streaming, over HTTP/2. The status comes in trailers, and deadlines travel through <code>ctx</code>.</li>
+    <li>Return proper status codes. Use interceptors for things every call needs. Create one client connection and share it.</li>
+    <li>gRPC for internal calls, REST/JSON for the outside world (grpc-gateway can offer both).</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

@@ -1,0 +1,78 @@
+package checkout
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"time"
+
+	"github.com/you/dukaan/order"
+)
+
+// Service turns a cart into a paid order.
+type Service struct {
+	Store    Store
+	Payments Payments
+	Now      func() time.Time // nil means time.Now; tests pass a fixed clock
+	NewID    func() string    // nil means a random ID like "ord_3f9c…"
+}
+
+// Checkout prices the lines from the store, reserves the stock, charges
+// the customer and marks the order paid. If the payment fails, the stock
+// goes back and the order is cancelled. key makes a retried payment safe.
+func (s *Service) Checkout(ctx context.Context, customerID string, lines []order.Line, key string) (order.Order, error) {
+	if len(lines) == 0 {
+		return order.Order{}, ErrEmptyCart
+	}
+	priced := make([]order.Line, len(lines))
+	for i, l := range lines {
+		if l.Qty < 1 || l.Qty > 999 {
+			return order.Order{}, fmt.Errorf("%s: %w", l.SKU, ErrBadQty)
+		}
+		p, err := s.Store.GetProduct(ctx, l.SKU)
+		if err != nil {
+			return order.Order{}, fmt.Errorf("checkout: %w", err)
+		}
+		priced[i] = order.Line{SKU: p.SKU, Qty: l.Qty, Price: p.Price} // never trust a price from the cart
+	}
+
+	o := order.Order{ID: s.newID(), CustomerID: customerID, Lines: priced, Status: order.Pending}
+	o.Total = o.Sum()
+	o.Touch(s.now())
+	if err := s.Store.PlaceOrder(ctx, o); err != nil {
+		return order.Order{}, fmt.Errorf("checkout: %w", err)
+	}
+
+	if key == "" {
+		key = o.ID
+	}
+	if _, err := s.Payments.Charge(ctx, key, o.Total); err != nil {
+		// Give the stock back. If that fails too, report both errors.
+		if cerr := s.Store.SetStatus(ctx, o.ID, order.Cancelled); cerr != nil {
+			return order.Order{}, fmt.Errorf("%w: %w (and cancelling failed: %w)", ErrPayment, err, cerr)
+		}
+		return order.Order{}, fmt.Errorf("%w: %w", ErrPayment, err)
+	}
+	if err := s.Store.SetStatus(ctx, o.ID, order.Paid); err != nil {
+		return order.Order{}, fmt.Errorf("checkout: mark paid: %w", err)
+	}
+	o.Status = order.Paid
+	return o, nil
+}
+
+func (s *Service) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s *Service) newID() string {
+	if s.NewID != nil {
+		return s.NewID()
+	}
+	b := make([]byte, 8)
+	rand.Read(b) // crypto/rand: order IDs shouldn't be guessable
+	return "ord_" + hex.EncodeToString(b)
+}

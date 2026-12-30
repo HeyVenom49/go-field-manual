@@ -1,0 +1,1293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Microservice Patterns · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/circuit-breaker.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="43-microservice-patterns">
+<main class="topic">
+<header>
+  <p class="kicker">Part 7, topic 43</p>
+  <h1>Microservice Patterns</h1>
+  <p class="lede">Once services call each other over the network, <em>partial failure</em> is normal: something is always slow, restarting or overloaded. These patterns stop one sick service from taking the whole system down. With Go's contexts, goroutines and channels, each one takes a few dozen lines.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>The resilience toolkit</h3>
+  <p>A <em>dependency</em> here means another service (or database) that your service calls.</p>
+  <table>
+    <tr><th>Pattern</th><th>Protects against</th><th>In Go</th></tr>
+    <tr><td><strong>Timeouts</strong> everywhere</td><td>Waiting forever on a dependency that's stuck</td><td><code>context.WithTimeout</code>, <code>http.Client{Timeout}</code>, server timeouts (Topic 34)</td></tr>
+    <tr><td><strong>Retries</strong> with backoff and jitter</td><td>Short blips (a 503, a dropped connection)</td><td>A loop with <code>Base&lt;&lt;attempt</code> and a random extra wait, respecting <code>ctx</code></td></tr>
+    <tr><td><strong>Circuit breaker</strong></td><td>Hammering a dependency that's down, and waiting for a timeout on every call</td><td>A small state machine behind a mutex</td></tr>
+    <tr><td><strong>Bulkhead</strong></td><td>One slow dependency using up all your goroutines and connections</td><td>A buffered channel used as a semaphore, one per dependency</td></tr>
+    <tr><td><strong>Rate limiting</strong> and load shedding</td><td>Overload from clients, or from waves of retries</td><td><code>x/time/rate</code>, middleware that returns 429 (Topic 36)</td></tr>
+    <tr><td><strong>Fallbacks</strong> and graceful degradation</td><td>An optional feature failing the whole request</td><td>On error: a cached value, a default, or leave the feature out</td></tr>
+  </table>
+  <aside class="hook"><p>A circuit breaker is the fuse in your house. When a dependency keeps failing, the fuse trips and calls fail instantly instead of waiting on a dead line. After a cool-down it lets one call through to test whether things are fixed.</p><p><b>Remember:</b> Closed → open after N failures → half-open with one probe.</p></aside>
+
+  <h3>Retry rules</h3>
+  <ul>
+    <li>Retry only <strong>temporary</strong> errors (timeouts, 502, 503, 504, and 429 with <code>Retry-After</code>). Never retry 400, 401, 403, 404 or 422.</li>
+    <li>Retry only <strong>idempotent</strong> operations (safe to do twice), or send an idempotency key that the server uses to skip duplicates.</li>
+    <li>Use <strong>exponential backoff with jitter</strong> (waits that double each time, plus some randomness), so a thousand clients don't all retry at the same instant. Limit the tries, and stay inside the caller's deadline.</li>
+    <li>Retry at <strong>one layer</strong> only. Three layers that each retry three times turn 1 request into 27. A <strong>retry budget</strong> (say, retries at most 10% of requests) stops waves of retries.</li>
+  </ul>
+  <aside class="hook"><p>Retrying is redialling a busy phone number. Wait a bit longer each time and add a random pause (jitter), or everyone who got the busy tone redials at the same second and the line stays busy forever.</p><p><b>Remember:</b> Retry only temporary errors, only safe operations, with backoff and jitter.</p></aside>
+
+  <h3>Health checks</h3>
+  <p><strong>Liveness</strong> answers "is this program broken?". If it fails, the platform restarts the program. So keep it free of dependencies, or one database blip restarts every pod. <strong>Readiness</strong> answers "should I get traffic right now?". If it fails, the load balancer stops sending requests to this copy. Readiness is the right place to check warm-up, the dependencies you can't work without, and draining during shutdown (Topic 39).</p>
+
+  <h3>Around the services</h3>
+  <ul>
+    <li><strong>Service discovery:</strong> services find each other by name (Kubernetes DNS, Consul), not by hard-coded IP addresses.</li>
+    <li><strong>Configuration</strong> comes from the environment and secret stores, not from inside the program (Topic 39).</li>
+    <li>An <strong>API gateway</strong> is the single front door. It handles TLS, auth, rate limits, and routing to internal services.</li>
+    <li><strong>Distributed tracing</strong> follows one request across services, using trace IDs passed along in headers. Phase 5 covers OpenTelemetry.</li>
+    <li><strong>A database per service:</strong> each service owns its data, and others reach it through APIs or events (Topic 42), never by sharing tables.</li>
+  </ul>
+  <p>Don't start with microservices. A well-organized <em>monolith</em> (one program with clear packages, Topic 17) is easier to build, test and deploy. Split it when team size, scaling needs, or the need to deploy parts separately demand it.</p>
+
+  <aside class="js-note"><b>In JS →</b> Node has <code>opossum</code> (circuit breaker), <code>p-retry</code> and <code>Bottleneck</code>. In Go these are small enough that many teams write them by hand, or use <code>sony/gobreaker</code> and <code>cenkalti/backoff</code>. Bulkheads come naturally in Go: a buffered channel limits how many calls run at once, and every call that waits takes a <code>context</code>, so timeouts pass along.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: a circuit breaker's three states</h2>
+  <div class="anim" data-anim="circuit-breaker" aria-label="Animation of a circuit breaker moving from closed to open to half-open and back to closed"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>A checkout service protecting itself from a flaky recommendations service</h3>
+    <p>The checkout page showed "customers also bought" from a recommendations service. During a recommendations incident, each call hung for 30 seconds (the default: no timeout). Checkout's goroutines and connections piled up, and checkout itself went down. Sales stopped because of an optional widget.</p>
+    <ul>
+      <li>Every outgoing call got a deadline: recommendations 150ms, payments 3s.</li>
+      <li>Recommendations sits behind a circuit breaker (5 failures, then open for 30s) and a bulkhead of 20 calls at once. On an error, the page shows without the widget.</li>
+      <li>Inventory reads retry twice, with randomized backoff. Payment calls retry only with an idempotency key.</li>
+      <li><code>/readyz</code> checks the database. <code>/livez</code> checks nothing outside the program, so a database outage no longer restarts every pod at once.</li>
+      <li>The next recommendations outage showed up as a missing widget and a "breaker open" alert. Checkout stayed at 99.98%.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>A circuit breaker</h3>
+  <p>A <em>circuit breaker</em> counts failures. After too many, it "opens" and fails calls instantly for a while, then lets a test call through ("half-open") to see if the dependency has recovered.</p>
+  <figure class="code" data-src="43-microservice-patterns/breaker/main.go"><pre><code class="language-go">// A circuit breaker: after too many consecutive failures it &#34;opens&#34; and fails
+// fast for a cool-down period, then lets one probe through (&#34;half-open&#34;). A
+// sick dependency gets time to recover, and callers stop wasting time on it.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+type State int
+
+const (
+	Closed State = iota
+	Open
+	HalfOpen
+)
+
+func (s State) String() string { return [...]string{&#34;closed&#34;, &#34;open&#34;, &#34;half-open&#34;}[s] }
+
+var ErrOpen = errors.New(&#34;circuit open: failing fast&#34;)
+
+type Breaker struct {
+	mu        sync.Mutex
+	state     State
+	failures  int
+	threshold int
+	cooldown  time.Duration
+	openedAt  time.Time
+	now       func() time.Time
+}
+
+func (b *Breaker) Call(fn func() error) error {
+	b.mu.Lock()
+	if b.state == Open {
+		if b.now().Sub(b.openedAt) &lt; b.cooldown {
+			b.mu.Unlock()
+			return ErrOpen // don&#39;t even try
+		}
+		b.state = HalfOpen // cool-down over: allow one probe
+	}
+	b.mu.Unlock()
+
+	err := fn()
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err != nil {
+		b.failures++
+		if b.state == HalfOpen || b.failures &gt;= b.threshold {
+			b.state, b.openedAt = Open, b.now()
+		}
+		return err
+	}
+	b.state, b.failures = Closed, 0
+	return nil
+}
+
+func main() {
+	clock := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	b := &amp;Breaker{threshold: 3, cooldown: 10 * time.Second, now: func() time.Time { return clock }}
+
+	healthy := false
+	calls := 0
+	recommendations := func() error {
+		calls++
+		if !healthy {
+			return errors.New(&#34;503 from recommendations&#34;)
+		}
+		return nil
+	}
+	try := func(label string) {
+		err := b.Call(recommendations)
+		fmt.Printf(&#34;%-24s err=%-28v state=%-9v backend calls=%d\n&#34;, label, err, b.state, calls)
+	}
+
+	for i := 1; i &lt;= 5; i++ {
+		try(fmt.Sprintf(&#34;request %d&#34;, i))
+	}
+	clock = clock.Add(11 * time.Second)
+	try(&#34;after cooldown (probe)&#34;) // still failing → open again
+	clock = clock.Add(11 * time.Second)
+	healthy = true
+	try(&#34;after cooldown (probe)&#34;) // succeeds → closed
+	try(&#34;normal traffic&#34;)
+}
+</code></pre><pre class="output" data-run="43-microservice-patterns/breaker">request 1                err=503 from recommendations     state=closed    backend calls=1
+request 2                err=503 from recommendations     state=closed    backend calls=2
+request 3                err=503 from recommendations     state=open      backend calls=3
+request 4                err=circuit open: failing fast   state=open      backend calls=3
+request 5                err=circuit open: failing fast   state=open      backend calls=3
+after cooldown (probe)   err=503 from recommendations     state=open      backend calls=4
+after cooldown (probe)   err=&lt;nil&gt;                        state=closed    backend calls=5
+normal traffic           err=&lt;nil&gt;                        state=closed    backend calls=6</pre></figure>
+  <p>Requests 4 and 5 never reached the backend: the call count stayed at 3. A production breaker also allows only one test call at a time when half-open, counts failures over a sliding time window, and reports its state as a metric.</p>
+
+  <h3>Retries: temporary errors only, backoff, jitter</h3>
+  <figure class="code" data-src="43-microservice-patterns/retry/main.go"><pre><code class="language-go">// Retries done right: only for transient errors, only for idempotent
+// operations, with exponential backoff, full jitter and a cap. Sleeping is
+// injected so the demo is instant and its output repeatable.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;math/rand/v2&#34;
+	&#34;time&#34;
+)
+
+type HTTPError struct{ Status int }
+
+func (e HTTPError) Error() string { return fmt.Sprintf(&#34;HTTP %d&#34;, e.Status) }
+
+func retryable(err error) bool {
+	var he HTTPError
+	if errors.As(err, &amp;he) {
+		return he.Status == 429 || he.Status == 502 || he.Status == 503 || he.Status == 504
+	}
+	return errors.Is(err, context.DeadlineExceeded) // a timeout is worth one more try
+}
+
+type Retrier struct {
+	Attempts int
+	Base     time.Duration
+	Max      time.Duration
+	Rand     *rand.Rand
+	Sleep    func(context.Context, time.Duration) error
+}
+
+func (r Retrier) Do(ctx context.Context, op func() error) error {
+	var err error
+	for attempt := range r.Attempts {
+		if err = op(); err == nil || !retryable(err) {
+			return err
+		}
+		if attempt == r.Attempts-1 {
+			break
+		}
+		backoff := min(r.Max, r.Base&lt;&lt;attempt)               // 100ms, 200ms, 400ms, … capped
+		wait := time.Duration(r.Rand.Int64N(int64(backoff))) // full jitter: random in [0, backoff)
+		fmt.Printf(&#34;    attempt %d failed (%v), waiting %v\n&#34;, attempt+1, err, wait.Round(time.Millisecond))
+		if err := r.Sleep(ctx, wait); err != nil {
+			return err // the caller&#39;s deadline wins
+		}
+	}
+	return fmt.Errorf(&#34;after %d attempts: %w&#34;, r.Attempts, err)
+}
+
+func main() {
+	r := Retrier{
+		Attempts: 4, Base: 100 * time.Millisecond, Max: time.Second,
+		Rand:  rand.New(rand.NewPCG(1, 2)), // seeded only so the demo prints the same waits
+		Sleep: func(context.Context, time.Duration) error { return nil },
+	}
+	ctx := context.Background()
+
+	fmt.Println(&#34;GET /inventory (idempotent), flaky then OK:&#34;)
+	n := 0
+	err := r.Do(ctx, func() error {
+		n++
+		if n &lt; 3 {
+			return HTTPError{503}
+		}
+		return nil
+	})
+	fmt.Println(&#34;  result:&#34;, err, &#34;after&#34;, n, &#34;calls&#34;)
+
+	fmt.Println(&#34;GET /inventory, 400 Bad Request:&#34;)
+	n = 0
+	err = r.Do(ctx, func() error { n++; return HTTPError{400} })
+	fmt.Println(&#34;  result:&#34;, err, &#34;after&#34;, n, &#34;call (not retryable)&#34;)
+
+	fmt.Println(&#34;GET /inventory, down the whole time:&#34;)
+	err = r.Do(ctx, func() error { return HTTPError{503} })
+	fmt.Println(&#34;  result:&#34;, err)
+
+	// POST /payments is NOT idempotent: retry only with an Idempotency-Key the
+	// server honors, or a 503 after a timeout might charge the customer twice.
+}
+</code></pre><pre class="output" data-run="43-microservice-patterns/retry">GET /inventory (idempotent), flaky then OK:
+    attempt 1 failed (HTTP 503), waiting 77ms
+    attempt 2 failed (HTTP 503), waiting 123ms
+  result: &lt;nil&gt; after 3 calls
+GET /inventory, 400 Bad Request:
+  result: HTTP 400 after 1 call (not retryable)
+GET /inventory, down the whole time:
+    attempt 1 failed (HTTP 503), waiting 78ms
+    attempt 2 failed (HTTP 503), waiting 159ms
+    attempt 3 failed (HTTP 503), waiting 94ms
+  result: after 4 attempts: HTTP 503</pre></figure>
+
+  <h3>Liveness and readiness</h3>
+  <figure class="code" data-src="43-microservice-patterns/health/main.go"><pre><code class="language-go">// Liveness vs readiness. Liveness: &#34;is the process stuck?&#34; (restart it).
+// Readiness: &#34;can it serve traffic right now?&#34; (stop routing to it).
+package main
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;sync/atomic&#34;
+	&#34;time&#34;
+)
+
+type App struct {
+	warmedUp atomic.Bool
+	dbUp     atomic.Bool
+}
+
+func (a *App) pingDB(ctx context.Context) error {
+	if !a.dbUp.Load() {
+		return errors.New(&#34;db: connection refused&#34;)
+	}
+	return nil
+}
+
+func (a *App) routes() http.Handler {
+	mux := http.NewServeMux()
+	// Liveness: cheap, no dependencies. If this fails, the process is broken.
+	mux.HandleFunc(&#34;GET /livez&#34;, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, &#34;ok&#34;)
+	})
+	// Readiness: can we do useful work? Checks critical dependencies, quickly.
+	mux.HandleFunc(&#34;GET /readyz&#34;, func(w http.ResponseWriter, r *http.Request) {
+		if !a.warmedUp.Load() {
+			http.Error(w, &#34;warming up caches&#34;, http.StatusServiceUnavailable)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
+		defer cancel()
+		if err := a.pingDB(ctx); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, &#34;ready&#34;)
+	})
+	return mux
+}
+
+func main() {
+	app := &amp;App{}
+	app.dbUp.Store(true)
+	h := app.routes()
+	probe := func(stage string) {
+		for _, path := range []string{&#34;/livez&#34;, &#34;/readyz&#34;} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(&#34;GET&#34;, path, nil))
+			fmt.Printf(&#34;%-18s %-7s → %d %s&#34;, stage, path, rec.Code, rec.Body)
+			if rec.Body.Len() &gt; 0 &amp;&amp; rec.Body.Bytes()[rec.Body.Len()-1] != &#39;\n&#39; {
+				fmt.Println()
+			}
+		}
+	}
+	probe(&#34;starting up&#34;)
+	app.warmedUp.Store(true)
+	probe(&#34;warmed up&#34;)
+	app.dbUp.Store(false)
+	probe(&#34;database down&#34;)
+}
+</code></pre><pre class="output" data-run="43-microservice-patterns/health">starting up        /livez  → 200 ok
+starting up        /readyz → 503 warming up caches
+warmed up          /livez  → 200 ok
+warmed up          /readyz → 200 ready
+database down      /livez  → 200 ok
+database down      /readyz → 503 db: connection refused</pre></figure>
+
+  <h3>Bulkhead, timeout and fallback</h3>
+  <figure class="code" data-src="43-microservice-patterns/bulkhead/main.go"><pre><code class="language-go">// Bulkhead + timeout + fallback: calls to the optional recommendations
+// service get at most 2 concurrent slots and 100ms each. When it&#39;s slow, the
+// product page still renders, just without recommendations, and the slow
+// dependency can&#39;t eat all goroutines and connections.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+var ErrBulkheadFull = errors.New(&#34;bulkhead full&#34;)
+
+type Bulkhead struct{ slots chan struct{} }
+
+func NewBulkhead(n int) *Bulkhead { return &amp;Bulkhead{slots: make(chan struct{}, n)} }
+
+func (b *Bulkhead) Do(ctx context.Context, fn func(context.Context) error) error {
+	select {
+	case b.slots &lt;- struct{}{}: // take a slot…
+		defer func() { &lt;-b.slots }()
+		return fn(ctx)
+	default: // …or fail immediately instead of queueing
+		return ErrBulkheadFull
+	}
+}
+
+func slowRecommendations(ctx context.Context) error {
+	select {
+	case &lt;-time.After(2 * time.Second): // the service is having a bad day
+		return nil
+	case &lt;-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func productPage(ctx context.Context, bh *Bulkhead) string {
+	recs := &#34;3 recommendations&#34;
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if err := bh.Do(ctx, slowRecommendations); err != nil {
+		recs = &#34;no recommendations (&#34; + err.Error() + &#34;)&#34; // fallback: degrade, don&#39;t fail
+	}
+	return &#34;200 product page, &#34; + recs
+}
+
+func main() {
+	bh := NewBulkhead(2)
+	results := make([]string, 5)
+	var wg sync.WaitGroup
+	start := time.Now()
+	for i := range 5 {
+		wg.Go(func() { results[i] = productPage(context.Background(), bh) })
+	}
+	wg.Wait()
+
+	counts := map[string]int{}
+	for _, r := range results {
+		counts[r]++
+	}
+	fmt.Println(counts[&#34;200 product page, no recommendations (context deadline exceeded)&#34;], &#34;requests: timed out after 100ms → fallback&#34;)
+	fmt.Println(counts[&#34;200 product page, no recommendations (bulkhead full)&#34;], &#34;requests: bulkhead full → fallback immediately&#34;)
+	fmt.Println(&#34;all 5 pages rendered in under 500ms:&#34;, time.Since(start) &lt; 500*time.Millisecond)
+}
+</code></pre><pre class="output" data-run="43-microservice-patterns/bulkhead">2 requests: timed out after 100ms → fallback
+3 requests: bulkhead full → fallback immediately
+all 5 pages rendered in under 500ms: true</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>No timeout on the default HTTP client</strong><p><code>http.DefaultClient</code> and <code>http.Get</code> have no timeout. Always set one, with <code>http.Client{Timeout: …}</code> or a request context.</p></div>
+  <div class="gotcha"><strong>Retrying calls that aren't safe to repeat</strong><p>A POST that timed out may have worked. Retrying it charges twice. Use idempotency keys, or don't retry.</p></div>
+  <div class="gotcha"><strong>Retry storms</strong><p>Retries at every layer, with no jitter or budget, multiply the load exactly when the dependency is weakest. Retry in one place, and back off with jitter.</p></div>
+  <div class="gotcha"><strong>Liveness checks that test dependencies</strong><p>When the database is down, every pod fails liveness, gets restarted, and comes back to the same broken database: an outage you caused yourself. Dependencies belong in readiness only.</p></div>
+  <div class="gotcha"><strong>A distributed monolith</strong><p>Services that must be deployed together, share a database, or call each other in long chains and wait for each answer have all the costs of microservices and none of the benefits.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Networks fail halfway. A phone sends "place order", the shop places it, and the answer is lost on the way back. The app retries, and the customer pays twice. This topic makes ordering idempotent (safe to repeat), and makes payment calls retry and back off like a good client should.</p>
+  <ol class="build-files">
+    <li>Add <code>checkout/idempotency.go</code>. The client sends an <code>Idempotency-Key</code> with each order. The first request with a key claims it; a repeat with the same body gets the same order back; a repeat with a different body is refused (it's a bug in the client):
+      <figure class="code" data-src="shop/part-07/checkout/idempotency.go"><pre><code class="language-go">package checkout
+
+import (
+	&#34;context&#34;
+	&#34;crypto/sha256&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+var (
+	ErrKeyReused   = errors.New(&#34;checkout: this Idempotency-Key was used for a different order&#34;)
+	ErrKeyInFlight = errors.New(&#34;checkout: an order with this Idempotency-Key is still being placed&#34;)
+)
+
+// Keys remembers idempotency keys: which request each key was used for,
+// and the order it made.
+type Keys interface {
+	// ClaimKey records a customer&#39;s key. For a new key it returns &#34;&#34; and
+	// the caller places the order. For a key seen with the same request,
+	// it returns that order&#39;s ID (ErrKeyInFlight if it isn&#39;t placed
+	// yet). For a key seen with a different request: ErrKeyReused.
+	ClaimKey(ctx context.Context, customerID, key string, requestHash []byte) (orderID string, err error)
+	CompleteKey(ctx context.Context, customerID, key, orderID string) error
+	// ReleaseKey forgets an unfinished key, so a failed order can be retried.
+	ReleaseKey(ctx context.Context, customerID, key string) error
+}
+
+// Checkout places an order at most once per idempotency key. A phone
+// on a bad network may send &#34;place my order&#34; twice; the second time gets
+// the first order back instead of a second order and a second charge.
+// With no Keys, or no key, it just places the order.
+func (s *Service) Checkout(ctx context.Context, customerID string, lines []order.Line, key string) (order.Order, error) {
+	if s.Keys == nil || key == &#34;&#34; {
+		return s.place(ctx, customerID, lines, key)
+	}
+	id, err := s.Keys.ClaimKey(ctx, customerID, key, requestHash(customerID, lines))
+	if err != nil {
+		return order.Order{}, err
+	}
+	if id != &#34;&#34; {
+		return s.Store.GetOrder(ctx, id) // the same request again: the same answer
+	}
+	// Two customers may pick the same key, so the payment provider gets
+	// one that includes the customer.
+	o, err := s.place(ctx, customerID, lines, customerID+&#34;:&#34;+key)
+	// WithoutCancel: record the outcome even if the client has gone away,
+	// or the key would stay &#34;in flight&#34; forever.
+	bg := context.WithoutCancel(ctx)
+	if err != nil {
+		s.Keys.ReleaseKey(bg, customerID, key) // nothing was charged: let them try again
+		return o, err
+	}
+	if err := s.Keys.CompleteKey(bg, customerID, key, o.ID); err != nil {
+		return o, fmt.Errorf(&#34;checkout: order %s placed, but saving its key failed: %w&#34;, o.ID, err)
+	}
+	return o, nil
+}
+
+// requestHash fingerprints a request, to spot a key reused for a
+// different cart.
+func requestHash(customerID string, lines []order.Line) []byte {
+	h := sha256.New()
+	fmt.Fprintf(h, &#34;%s\n&#34;, customerID)
+	for _, l := range lines {
+		fmt.Fprintf(h, &#34;%s %d\n&#34;, l.SKU, l.Qty)
+	}
+	return h.Sum(nil)
+}
+</code></pre></figure></li>
+    <li>The old <code>Checkout</code> becomes the private <code>place</code>, which the new <code>Checkout</code> calls. In <code>checkout/service.go</code>, rename it (two lines) and add the <code>Keys</code> field:
+      <figure class="code" data-in="shop/part-07/checkout/service.go"><pre><code class="language-go">	PaymentTimeout time.Duration
+
+	// Keys makes Checkout idempotent (Topic 43). nil means no keys.
+	Keys Keys
+}
+// ...
+// place prices the lines from the store, reserves the stock, charges
+// ...
+func (s *Service) place(ctx context.Context, customerID string, lines []order.Line, key string) (order.Order, error) {
+</code></pre></figure></li>
+    <li>Both stores keep the keys. Add the shared suite (<code>internal/storetest/keys.go</code>), <code>memstore/keys.go</code> with its field, and the Postgres table and code:
+      <figure class="code" data-src="shop/part-07/internal/storetest/keys.go"><pre><code class="language-go">package storetest
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;sync&#34;
+	&#34;sync/atomic&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/checkout&#34;
+)
+
+// RunKeys checks idempotency key storage.
+func RunKeys(t *testing.T, newKeys func(t *testing.T) checkout.Keys) {
+	ctx := context.Background()
+	h1, h2 := []byte(&#34;request-1&#34;), []byte(&#34;request-2&#34;)
+
+	t.Run(&#34;NewThenDone&#34;, func(t *testing.T) {
+		k := newKeys(t)
+		if id, err := k.ClaimKey(ctx, &#34;cust_1&#34;, &#34;a&#34;, h1); id != &#34;&#34; || err != nil {
+			t.Fatalf(&#34;new key: %q %v&#34;, id, err)
+		}
+		if _, err := k.ClaimKey(ctx, &#34;cust_1&#34;, &#34;a&#34;, h1); !errors.Is(err, checkout.ErrKeyInFlight) {
+			t.Errorf(&#34;while placing: err = %v, want ErrKeyInFlight&#34;, err)
+		}
+		if err := k.CompleteKey(ctx, &#34;cust_1&#34;, &#34;a&#34;, &#34;ord_1&#34;); err != nil {
+			t.Fatal(err)
+		}
+		if id, err := k.ClaimKey(ctx, &#34;cust_1&#34;, &#34;a&#34;, h1); id != &#34;ord_1&#34; || err != nil {
+			t.Errorf(&#34;done: %q %v, want ord_1&#34;, id, err)
+		}
+		if _, err := k.ClaimKey(ctx, &#34;cust_1&#34;, &#34;a&#34;, h2); !errors.Is(err, checkout.ErrKeyReused) {
+			t.Errorf(&#34;other request: err = %v, want ErrKeyReused&#34;, err)
+		}
+		if id, err := k.ClaimKey(ctx, &#34;cust_2&#34;, &#34;a&#34;, h2); id != &#34;&#34; || err != nil {
+			t.Errorf(&#34;another customer&#39;s key: %q %v, want new&#34;, id, err)
+		}
+	})
+
+	t.Run(&#34;ConcurrentClaimOneWins&#34;, func(t *testing.T) {
+		k := newKeys(t)
+		var won, waiting atomic.Int32
+		var wg sync.WaitGroup
+		for range 10 { // ten taps on &#34;pay&#34; at the same moment
+			wg.Go(func() {
+				id, err := k.ClaimKey(ctx, &#34;cust_1&#34;, &#34;tap&#34;, h1)
+				switch {
+				case id == &#34;&#34; &amp;&amp; err == nil:
+					won.Add(1)
+				case errors.Is(err, checkout.ErrKeyInFlight):
+					waiting.Add(1)
+				default:
+					t.Errorf(&#34;ClaimKey = %q, %v&#34;, id, err)
+				}
+			})
+		}
+		wg.Wait()
+		if won.Load() != 1 || waiting.Load() != 9 {
+			t.Errorf(&#34;%d claims won and %d waited; want exactly 1 and 9&#34;, won.Load(), waiting.Load())
+		}
+	})
+
+	t.Run(&#34;ReleaseLetsRetry&#34;, func(t *testing.T) {
+		k := newKeys(t)
+		k.ClaimKey(ctx, &#34;cust_1&#34;, &#34;a&#34;, h1)
+		if err := k.ReleaseKey(ctx, &#34;cust_1&#34;, &#34;a&#34;); err != nil {
+			t.Fatal(err)
+		}
+		if id, err := k.ClaimKey(ctx, &#34;cust_1&#34;, &#34;a&#34;, h2); id != &#34;&#34; || err != nil {
+			t.Errorf(&#34;after release: %q %v, want new&#34;, id, err)
+		}
+	})
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/memstore/keys.go"><pre><code class="language-go">package memstore
+
+import (
+	&#34;bytes&#34;
+	&#34;context&#34;
+
+	&#34;github.com/you/dukaan/checkout&#34;
+)
+
+type keyRow struct {
+	hash    []byte
+	orderID string // &#34;&#34; while the order is being placed
+}
+
+func (s *Store) ClaimKey(ctx context.Context, customerID, key string, requestHash []byte) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.keys == nil {
+		s.keys = map[string]keyRow{}
+	}
+	k := customerID + &#34;\x00&#34; + key
+	row, seen := s.keys[k]
+	switch {
+	case !seen:
+		s.keys[k] = keyRow{hash: requestHash}
+		return &#34;&#34;, nil
+	case !bytes.Equal(row.hash, requestHash):
+		return &#34;&#34;, checkout.ErrKeyReused
+	case row.orderID == &#34;&#34;:
+		return &#34;&#34;, checkout.ErrKeyInFlight
+	}
+	return row.orderID, nil
+}
+
+func (s *Store) CompleteKey(ctx context.Context, customerID, key, orderID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := customerID + &#34;\x00&#34; + key
+	row := s.keys[k]
+	row.orderID = orderID
+	s.keys[k] = row
+	return nil
+}
+
+func (s *Store) ReleaseKey(ctx context.Context, customerID, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.keys, customerID+&#34;\x00&#34;+key)
+	return nil
+}
+</code></pre></figure>
+      <figure class="code" data-in="shop/part-07/memstore/memstore.go"><pre><code class="language-go">	outbox   []outboxRow
+	keys     map[string]keyRow // idempotency keys (keys.go)
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/memstore/keys_contract_test.go"><pre><code class="language-go">package memstore
+
+import (
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/internal/storetest&#34;
+)
+
+func TestKeysContract(t *testing.T) {
+	storetest.RunKeys(t, func(t *testing.T) checkout.Keys { return New() })
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/pgstore/migrations/004_idempotency.sql"><pre><code class="language-sql">-- One row per (customer, Idempotency-Key). order_id is NULL while the
+-- order is being placed. The primary key is what makes two requests with
+-- the same key at the same moment safe: only one INSERT can win.
+-- order_id has no foreign key on purpose: a key is a short-lived record
+-- of an outcome, and old keys (and old orders) get cleaned up separately.
+CREATE TABLE idempotency_keys (
+    customer_id  text NOT NULL,
+    key          text NOT NULL,
+    request_hash bytea NOT NULL,
+    order_id     text,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (customer_id, key)
+);
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/pgstore/keys.go"><pre><code class="language-go">package pgstore
+
+import (
+	&#34;bytes&#34;
+	&#34;context&#34;
+
+	&#34;github.com/you/dukaan/checkout&#34;
+)
+
+func (s *Store) ClaimKey(ctx context.Context, customerID, key string, requestHash []byte) (string, error) {
+	tag, err := s.pool.Exec(ctx, `INSERT INTO idempotency_keys (customer_id, key, request_hash)
+		VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, customerID, key, requestHash)
+	if err != nil {
+		return &#34;&#34;, err
+	}
+	if tag.RowsAffected() == 1 {
+		return &#34;&#34;, nil // we won: this is a new key
+	}
+	var hash []byte
+	var orderID *string // a pointer can hold SQL NULL
+	err = s.pool.QueryRow(ctx, &#34;SELECT request_hash, order_id FROM idempotency_keys WHERE customer_id = $1 AND key = $2&#34;,
+		customerID, key).Scan(&amp;hash, &amp;orderID)
+	switch {
+	case err != nil:
+		return &#34;&#34;, err
+	case !bytes.Equal(hash, requestHash):
+		return &#34;&#34;, checkout.ErrKeyReused
+	case orderID == nil:
+		return &#34;&#34;, checkout.ErrKeyInFlight
+	}
+	return *orderID, nil
+}
+
+func (s *Store) CompleteKey(ctx context.Context, customerID, key, orderID string) error {
+	_, err := s.pool.Exec(ctx, &#34;UPDATE idempotency_keys SET order_id = $3 WHERE customer_id = $1 AND key = $2&#34;,
+		customerID, key, orderID)
+	return err
+}
+
+func (s *Store) ReleaseKey(ctx context.Context, customerID, key string) error {
+	_, err := s.pool.Exec(ctx, &#34;DELETE FROM idempotency_keys WHERE customer_id = $1 AND key = $2 AND order_id IS NULL&#34;,
+		customerID, key)
+	return err
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/pgstore/keys_contract_test.go"><pre><code class="language-go">package pgstore
+
+import (
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/internal/storetest&#34;
+)
+
+func TestKeysContract(t *testing.T) {
+	storetest.RunKeys(t, func(t *testing.T) checkout.Keys { return New(testPool(t)) })
+}
+</code></pre></figure></li>
+    <li>Add <code>checkout/idempotency_test.go</code> and run it. The last test fires ten requests with one key at the same moment; exactly one order is placed:
+      <figure class="code" data-src="shop/part-07/checkout/idempotency_test.go"><pre><code class="language-go">package checkout_test
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;sync&#34;
+	&#34;sync/atomic&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/memstore&#34;
+	&#34;github.com/you/dukaan/money&#34;
+	&#34;github.com/you/dukaan/order&#34;
+	&#34;github.com/you/dukaan/payment&#34;
+)
+
+// countingPay counts charges that reach the payment provider.
+type countingPay struct {
+	payment.Fake
+	n atomic.Int32
+}
+
+func (c *countingPay) Charge(ctx context.Context, key string, amount money.Paise) (string, error) {
+	c.n.Add(1)
+	return c.Fake.Charge(ctx, key, amount)
+}
+
+func idemService() (*checkout.Service, *memstore.Store, *countingPay) {
+	store := memstore.New(catalog.Product{SKU: &#34;TEA-01&#34;, Price: 25000, Stock: 50})
+	pay := &amp;countingPay{}
+	return &amp;checkout.Service{Store: store, Payments: pay, Keys: store}, store, pay
+}
+
+var tea2 = []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 2}}
+
+func TestIdempotentSameKeySameOrder(t *testing.T) {
+	svc, _, pay := idemService()
+	ctx := context.Background()
+	first, err := svc.Checkout(ctx, &#34;cust_1&#34;, tea2, &#34;key-1&#34;)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The phone lost the answer and sent the same request again.
+	again, err := svc.Checkout(ctx, &#34;cust_1&#34;, tea2, &#34;key-1&#34;)
+	if err != nil || again.ID != first.ID {
+		t.Fatalf(&#34;retry = %s, %v; want the same order %s&#34;, again.ID, err, first.ID)
+	}
+	if n := pay.n.Load(); n != 1 {
+		t.Errorf(&#34;charged %d times, want 1&#34;, n)
+	}
+	// The same key from a different customer is a different key.
+	other, err := svc.Checkout(ctx, &#34;cust_2&#34;, tea2, &#34;key-1&#34;)
+	if err != nil || other.ID == first.ID {
+		t.Errorf(&#34;another customer&#39;s key-1 = %s, %v; want a new order&#34;, other.ID, err)
+	}
+}
+
+func TestIdempotentDifferentBody422(t *testing.T) {
+	svc, _, _ := idemService()
+	ctx := context.Background()
+	svc.Checkout(ctx, &#34;cust_1&#34;, tea2, &#34;key-1&#34;)
+	_, err := svc.Checkout(ctx, &#34;cust_1&#34;, []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 3}}, &#34;key-1&#34;)
+	if !errors.Is(err, checkout.ErrKeyReused) {
+		t.Errorf(&#34;err = %v, want ErrKeyReused&#34;, err)
+	}
+}
+
+func TestIdempotentFailureCanRetry(t *testing.T) {
+	svc, _, pay := idemService()
+	ctx := context.Background()
+	pay.Fail = errors.New(&#34;card declined&#34;)
+	if _, err := svc.Checkout(ctx, &#34;cust_1&#34;, tea2, &#34;key-1&#34;); !errors.Is(err, checkout.ErrPayment) {
+		t.Fatalf(&#34;err = %v&#34;, err)
+	}
+	pay.Fail = nil // the customer fixed their card and tapped &#34;pay&#34; again
+	if _, err := svc.Checkout(ctx, &#34;cust_1&#34;, tea2, &#34;key-1&#34;); err != nil {
+		t.Errorf(&#34;retry after a failure = %v, want success&#34;, err)
+	}
+}
+
+func TestIdempotentConcurrentSameKey(t *testing.T) {
+	for range 20 { // races are about timing: try many times
+		svc, store, pay := idemService()
+		ctx := context.Background()
+		var wg sync.WaitGroup
+		ids := make([]string, 2)
+		errs := make([]error, 2)
+		for i := range 2 {
+			wg.Go(func() {
+				o, err := svc.Checkout(ctx, &#34;cust_1&#34;, tea2, &#34;double-tap&#34;)
+				ids[i], errs[i] = o.ID, err
+			})
+		}
+		wg.Wait()
+		orders, _ := store.ListOrders(ctx, &#34;cust_1&#34;, 10)
+		if pay.n.Load() != 1 || len(orders) != 1 {
+			t.Fatalf(&#34;charges = %d, orders = %d; want 1 and 1 (results %v %v)&#34;, pay.n.Load(), len(orders), ids, errs)
+		}
+		for i, err := range errs {
+			if err != nil &amp;&amp; !errors.Is(err, checkout.ErrKeyInFlight) {
+				t.Errorf(&#34;request %d: %v&#34;, i, err)
+			}
+			if err == nil &amp;&amp; ids[i] != orders[0].ID {
+				t.Errorf(&#34;request %d got order %s, want %s&#34;, i, ids[i], orders[0].ID)
+			}
+		}
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/checkout" data-test-run="TestIdempotentSameKeySameOrder|TestIdempotentDifferentBody422|TestIdempotentFailureCanRetry|TestIdempotentConcurrentSameKey">=== RUN   TestIdempotentSameKeySameOrder
+--- PASS: TestIdempotentSameKeySameOrder
+=== RUN   TestIdempotentDifferentBody422
+--- PASS: TestIdempotentDifferentBody422
+=== RUN   TestIdempotentFailureCanRetry
+--- PASS: TestIdempotentFailureCanRetry
+=== RUN   TestIdempotentConcurrentSameKey
+--- PASS: TestIdempotentConcurrentSameKey
+PASS
+ok  	github.com/you/dukaan/checkout</pre></figure></li>
+    <li>Payments: add <code>payment/retry.go</code> (full jitter: wait a random time up to a limit that doubles each try) and <code>payment/breaker.go</code>. A declined card is the customer's problem, not the provider's, so it neither retries nor trips the breaker:
+      <figure class="code" data-src="shop/part-07/payment/retry.go"><pre><code class="language-go">package payment
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;math/rand/v2&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/money&#34;
+)
+
+// ErrUnavailable means the provider couldn&#39;t be reached or had a problem
+// on its side (a timeout, a 503). Trying again later may work. A declined
+// card is different: trying again gives the same answer.
+var ErrUnavailable = errors.New(&#34;payment: provider unavailable&#34;)
+
+// Payments is anything that charges money (checkout.Payments has the
+// same method; this package can&#39;t import checkout).
+type Payments interface {
+	Charge(ctx context.Context, key string, amount money.Paise) (string, error)
+}
+
+// Retry tries a charge again when the provider is unavailable. That&#39;s
+// safe only because every charge carries an idempotency key: if the
+// first try did go through, the provider returns it instead of charging
+// twice.
+type Retry struct {
+	Next  Payments
+	Tries int                                        // zero means 3
+	Base  time.Duration                              // zero means 100ms
+	Sleep func(context.Context, time.Duration) error // nil means a real wait; tests pass a fake
+}
+
+func (r *Retry) Charge(ctx context.Context, key string, amount money.Paise) (string, error) {
+	tries, base, sleep := r.Tries, r.Base, r.Sleep
+	if tries &lt;= 0 {
+		tries = 3
+	}
+	if base &lt;= 0 {
+		base = 100 * time.Millisecond
+	}
+	if sleep == nil {
+		sleep = sleepCtx
+	}
+	for i := 0; ; i++ {
+		id, err := r.Next.Charge(ctx, key, amount)
+		if err == nil || !errors.Is(err, ErrUnavailable) || i == tries-1 {
+			return id, err
+		}
+		// Exponential backoff with full jitter: wait a random time
+		// between 0 and base·2^i. Random, so a thousand clients that
+		// failed together don&#39;t all retry in the same millisecond.
+		if err := sleep(ctx, rand.N(base&lt;&lt;i)); err != nil {
+			return &#34;&#34;, err
+		}
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case &lt;-t.C:
+		return nil
+	case &lt;-ctx.Done():
+		return ctx.Err()
+	}
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/payment/breaker.go"><pre><code class="language-go">package payment
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/money&#34;
+)
+
+// ErrOpen means the breaker is open: the provider failed too often, so
+// the shop fails fast instead of making every customer wait for a
+// timeout. It&#39;s not retryable.
+var ErrOpen = errors.New(&#34;payment: circuit breaker open&#34;)
+
+// Breaker is a circuit breaker. Closed: calls go through. After
+// Threshold failures in a row it opens: calls fail at once. After
+// Cooldown it lets one probe through (half-open). If the probe works it
+// closes again; if not, it stays open for another Cooldown.
+type Breaker struct {
+	Next      Payments
+	Threshold int              // zero means 5
+	Cooldown  time.Duration    // zero means 30s
+	Now       func() time.Time // nil means time.Now; tests pass a fake clock
+
+	mu       sync.Mutex
+	failures int
+	open     bool
+	openedAt time.Time
+	probing  bool
+}
+
+func (b *Breaker) Charge(ctx context.Context, key string, amount money.Paise) (string, error) {
+	if err := b.before(); err != nil {
+		return &#34;&#34;, err
+	}
+	id, err := b.Next.Charge(ctx, key, amount)
+	b.after(errors.Is(err, ErrUnavailable)) // a declined card means the provider is fine
+	return id, err
+}
+
+func (b *Breaker) before() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.open {
+		return nil
+	}
+	if b.probing || b.now().Sub(b.openedAt) &lt; b.cooldown() {
+		return ErrOpen
+	}
+	b.probing = true // half-open: this call is the one probe
+	return nil
+}
+
+func (b *Breaker) after(failed bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	wasProbe := b.probing
+	b.probing = false
+	if !failed {
+		b.open, b.failures = false, 0
+		return
+	}
+	b.failures++
+	if wasProbe || b.failures &gt;= b.threshold() {
+		b.open, b.openedAt = true, b.now()
+	}
+}
+
+func (b *Breaker) now() time.Time {
+	if b.Now != nil {
+		return b.Now()
+	}
+	return time.Now()
+}
+
+func (b *Breaker) threshold() int {
+	if b.Threshold &gt; 0 {
+		return b.Threshold
+	}
+	return 5
+}
+
+func (b *Breaker) cooldown() time.Duration {
+	if b.Cooldown &gt; 0 {
+		return b.Cooldown
+	}
+	return 30 * time.Second
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/payment/retry_test.go"><pre><code class="language-go">package payment
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/money&#34;
+)
+
+// script answers each Charge with the next error in the list.
+type script struct {
+	errs  []error
+	calls int
+}
+
+func (s *script) Charge(ctx context.Context, key string, amount money.Paise) (string, error) {
+	err := s.errs[min(s.calls, len(s.errs)-1)]
+	s.calls++
+	if err != nil {
+		return &#34;&#34;, err
+	}
+	return &#34;pay_&#34; + key, nil
+}
+
+func noSleep(context.Context, time.Duration) error { return nil }
+
+func TestRetryStopsOnNonRetryable(t *testing.T) {
+	declined := errors.New(&#34;card declined&#34;)
+	s := &amp;script{errs: []error{declined}}
+	r := &amp;Retry{Next: s, Sleep: noSleep}
+	if _, err := r.Charge(context.Background(), &#34;k&#34;, 100); !errors.Is(err, declined) || s.calls != 1 {
+		t.Errorf(&#34;declined: err %v after %d calls; want 1 call (retrying can&#39;t help)&#34;, err, s.calls)
+	}
+}
+
+func TestRetryTemporaryErrors(t *testing.T) {
+	s := &amp;script{errs: []error{ErrUnavailable, ErrUnavailable, nil}}
+	var waits []time.Duration
+	r := &amp;Retry{Next: s, Base: 100 * time.Millisecond, Sleep: func(_ context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		return nil
+	}}
+	if id, err := r.Charge(context.Background(), &#34;k&#34;, 100); err != nil || id != &#34;pay_k&#34; || s.calls != 3 {
+		t.Fatalf(&#34;got %q %v after %d calls; want success on the 3rd&#34;, id, err, s.calls)
+	}
+	// Full jitter: wait i is random between 0 and 100ms·2^i.
+	if len(waits) != 2 || waits[0] &gt; 100*time.Millisecond || waits[1] &gt; 200*time.Millisecond {
+		t.Errorf(&#34;waits = %v&#34;, waits)
+	}
+
+	s = &amp;script{errs: []error{ErrUnavailable}}
+	r = &amp;Retry{Next: s, Sleep: noSleep}
+	if _, err := r.Charge(context.Background(), &#34;k&#34;, 100); !errors.Is(err, ErrUnavailable) || s.calls != 3 {
+		t.Errorf(&#34;always down: %v after %d calls; want 3 tries then the error&#34;, err, s.calls)
+	}
+}
+
+func TestRetryStopsWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s := &amp;script{errs: []error{ErrUnavailable}}
+	r := &amp;Retry{Next: s} // the real sleep: must notice ctx at once
+	start := time.Now()
+	if _, err := r.Charge(ctx, &#34;k&#34;, 100); !errors.Is(err, context.Canceled) || time.Since(start) &gt; 50*time.Millisecond {
+		t.Errorf(&#34;err = %v after %v; want context.Canceled at once&#34;, err, time.Since(start))
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/payment" data-test-run="TestRetryStopsOnNonRetryable|TestRetryTemporaryErrors|TestRetryStopsWhenCancelled">=== RUN   TestRetryStopsOnNonRetryable
+--- PASS: TestRetryStopsOnNonRetryable
+=== RUN   TestRetryTemporaryErrors
+--- PASS: TestRetryTemporaryErrors
+=== RUN   TestRetryStopsWhenCancelled
+--- PASS: TestRetryStopsWhenCancelled
+PASS
+ok  	github.com/you/dukaan/payment</pre></figure>
+      <figure class="code" data-src="shop/part-07/payment/breaker_test.go"><pre><code class="language-go">package payment
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+)
+
+func TestBreakerOpensAndProbes(t *testing.T) {
+	now := time.Date(2026, 3, 7, 10, 0, 0, 0, time.UTC)
+	s := &amp;script{errs: []error{ErrUnavailable}}
+	b := &amp;Breaker{Next: s, Now: func() time.Time { return now }}
+	ctx := context.Background()
+
+	for i := range 5 { // closed: every call reaches the provider
+		if _, err := b.Charge(ctx, &#34;k&#34;, 100); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf(&#34;call %d: %v&#34;, i, err)
+		}
+	}
+	if _, err := b.Charge(ctx, &#34;k&#34;, 100); !errors.Is(err, ErrOpen) || s.calls != 5 {
+		t.Fatalf(&#34;6th call: %v after %d provider calls; want ErrOpen without calling&#34;, err, s.calls)
+	}
+
+	now = now.Add(31 * time.Second) // half-open: one probe goes through
+	if _, err := b.Charge(ctx, &#34;k&#34;, 100); !errors.Is(err, ErrUnavailable) || s.calls != 6 {
+		t.Fatalf(&#34;probe: %v, %d calls&#34;, err, s.calls)
+	}
+	if _, err := b.Charge(ctx, &#34;k&#34;, 100); !errors.Is(err, ErrOpen) {
+		t.Fatalf(&#34;after a failed probe the breaker must open again: %v&#34;, err)
+	}
+
+	now = now.Add(31 * time.Second)
+	s.errs = []error{nil} // the provider is back
+	if _, err := b.Charge(ctx, &#34;k&#34;, 100); err != nil {
+		t.Fatalf(&#34;probe after recovery: %v&#34;, err)
+	}
+	for range 3 {
+		if _, err := b.Charge(ctx, &#34;k&#34;, 100); err != nil {
+			t.Fatalf(&#34;closed again: %v&#34;, err)
+		}
+	}
+}
+
+func TestBreakerIgnoresDeclines(t *testing.T) {
+	s := &amp;script{errs: []error{errors.New(&#34;card declined&#34;)}}
+	b := &amp;Breaker{Next: s}
+	for range 10 {
+		b.Charge(context.Background(), &#34;k&#34;, 100)
+	}
+	if s.calls != 10 {
+		t.Errorf(&#34;declines opened the breaker after %d calls: a declined card means the provider is working&#34;, s.calls)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/payment" data-test-run="TestBreakerOpensAndProbes|TestBreakerIgnoresDeclines">=== RUN   TestBreakerOpensAndProbes
+--- PASS: TestBreakerOpensAndProbes
+=== RUN   TestBreakerIgnoresDeclines
+--- PASS: TestBreakerIgnoresDeclines
+PASS
+ok  	github.com/you/dukaan/payment</pre></figure></li>
+    <li>In <code>httpapi/orders.go</code>, require the key and map the two new errors. 422 means "this key was used for a different order"; 409 with <code>Retry-After</code> means "the first request is still running":
+      <figure class="code" data-in="shop/part-07/httpapi/orders.go"><pre><code class="language-go">func (a *api) createOrder(w http.ResponseWriter, r *http.Request) {
+	// Topic 43: a key is required, so a retried request can&#x27;t order twice.
+	if r.Header.Get(&quot;Idempotency-Key&quot;) == &quot;&quot; {
+		writeProblem(w, http.StatusBadRequest, &quot;send an Idempotency-Key header (any unique string, e.g. a UUID)&quot;)
+		return
+	}
+	var in createOrderJSON
+// ...
+	switch {
+	case errors.Is(err, checkout.ErrKeyReused):
+		writeProblem(w, http.StatusUnprocessableEntity, err.Error())
+	case errors.Is(err, checkout.ErrKeyInFlight):
+		w.Header().Set(&quot;Retry-After&quot;, &quot;1&quot;)
+		writeProblem(w, http.StatusConflict, err.Error())
+	case errors.Is(err, checkout.ErrEmptyCart), errors.Is(err, checkout.ErrBadQty):
+</code></pre></figure></li>
+    <li>In <code>httpapi/helpers_test.go</code>, give the test shop the store as its keys, and give every test order a fresh key unless the test picks one:
+      <figure class="code" data-in="shop/part-07/httpapi/helpers_test.go"><pre><code class="language-go">&quot;crypto/rand&quot;
+&quot;slices&quot;
+// ...
+	svc := &amp;checkout.Service{Store: store, Payments: pay}
+	svc.Keys = store // Topic 43: idempotency keys
+// ...
+		req.Header.Set(&quot;Content-Type&quot;, &quot;application/json&quot;)
+	}
+	// Topic 43: orders need an Idempotency-Key; tests that don&#x27;t pick one get a fresh one.
+	if method == &quot;POST&quot; &amp;&amp; path == &quot;/v1/orders&quot; &amp;&amp; !slices.Contains(hdr, &quot;Idempotency-Key&quot;) {
+		req.Header.Set(&quot;Idempotency-Key&quot;, rand.Text())
+	}
+	for i := 0; i+1 &lt; len(hdr); i += 2 {
+</code></pre></figure></li>
+    <li>Add <code>httpapi/idempotency_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-07/httpapi/idempotency_test.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;net/http&#34;
+	&#34;testing&#34;
+)
+
+func TestOrderNeedsIdempotencyKey(t *testing.T) {
+	s := newShop(t)
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;TEA-01&#34;,&#34;qty&#34;:1}]}`, &#34;Idempotency-Key&#34;, &#34;&#34;); w.Code != http.StatusBadRequest {
+		t.Errorf(&#34;no key = %d, want 400&#34;, w.Code)
+	}
+}
+
+func TestIdempotencyKeyOverHTTP(t *testing.T) {
+	s := newShop(t)
+	body := `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;TEA-01&#34;,&#34;qty&#34;:1}]}`
+	a := s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, body, &#34;Idempotency-Key&#34;, &#34;tap-1&#34;)
+	b := s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, body, &#34;Idempotency-Key&#34;, &#34;tap-1&#34;)
+	if a.Code != http.StatusCreated || b.Code != http.StatusCreated || a.Header().Get(&#34;Location&#34;) != b.Header().Get(&#34;Location&#34;) {
+		t.Errorf(&#34;same key twice: %d %s / %d %s; want the same order&#34;, a.Code, a.Header().Get(&#34;Location&#34;), b.Code, b.Header().Get(&#34;Location&#34;))
+	}
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;TEA-01&#34;,&#34;qty&#34;:2}]}`, &#34;Idempotency-Key&#34;, &#34;tap-1&#34;); w.Code != http.StatusUnprocessableEntity {
+		t.Errorf(&#34;same key, different cart = %d, want 422&#34;, w.Code)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/httpapi" data-test-run="TestOrderNeedsIdempotencyKey|TestIdempotencyKeyOverHTTP">=== RUN   TestOrderNeedsIdempotencyKey
+--- PASS: TestOrderNeedsIdempotencyKey
+=== RUN   TestIdempotencyKeyOverHTTP
+--- PASS: TestIdempotencyKeyOverHTTP
+PASS
+ok  	github.com/you/dukaan/httpapi</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-07</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What's the difference between liveness and readiness probes?</summary><div class="answer">
+    <p><b>Short answer:</b> liveness asks "is the program broken?" (a failure restarts it); readiness asks "should it get traffic now?" (a failure takes it out of the load balancer).</p>
+    <p>Liveness: is the process healthy, or stuck or deadlocked? Failing it makes Kubernetes restart the container, so it should be cheap and not depend on external services. Readiness: can this instance serve traffic now? Failing it removes the instance from load balancing without restarting it. Use it for startup warm-up, dependency checks and draining during graceful shutdown. Kubernetes also has startup probes for slow-starting apps.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why do you need timeouts on every network call?</summary><div class="answer">
+    <p><b>Short answer:</b> because without one, a stuck dependency holds your goroutines and connections forever, until your own service falls over.</p>
+    <p>Without one, a hung dependency holds your goroutine, connection and memory forever, and under load they pile up until your service fails too: a cascading failure. Timeouts bound the damage, free resources, and let you fall back or return an error quickly. In Go, pass a <code>context.WithTimeout</code> down every call and set <code>http.Client</code> and server timeouts.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is a circuit breaker?</summary><div class="answer">
+    <p><b>Short answer:</b> a switch that stops calling a failing dependency for a while and fails fast, then lets a test call through to see if it has recovered.</p>
+    <p>A wrapper around calls to a dependency that tracks failures. Closed: calls pass through. After a failure threshold it opens and fails calls immediately without contacting the dependency, which saves the caller's time and gives the dependency room to recover. After a cooldown it goes half-open and lets a probe through. If the probe succeeds it closes, otherwise it reopens. It's usually combined with a fallback.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How should retries be implemented safely?</summary><div class="answer">
+    <p><b>Short answer:</b> retry only temporary errors on calls that are safe to repeat, with growing randomized waits, a limit on tries, and within the caller's deadline.</p>
+    <p>Retry only transient errors and only idempotent operations (or use idempotency keys). Use exponential backoff with jitter (full jitter: random wait in [0, base·2^n)), cap the attempt count and total time, respect the caller's context deadline, and honor <code>Retry-After</code>. Retry at a single layer and use retry budgets to avoid amplification. Log and record a metric for each retry.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is the bulkhead pattern, and how do you implement it in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> capping how many calls can go to each dependency at once, so one slow dependency can't use up everything; in Go, a buffered channel as a semaphore.</p>
+    <p>Isolate resources per dependency so one slow dependency can't exhaust everything, like a ship's watertight compartments. In Go, give each dependency a buffered channel (or <code>x/sync/semaphore</code>) that caps concurrent calls: acquire before the call, release after, and fail fast (or wait with a timeout) when it's full. Also use separate HTTP clients and transports with their own connection limits, and separate worker pools.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why add jitter to backoff?</summary><div class="answer">
+    <p><b>Short answer:</b> so clients that failed at the same moment don't all retry at the same moment and overload the dependency again.</p>
+    <p>Without jitter, every client that failed at the same moment retries at the same moments (1s, 2s, 4s…), producing synchronized spikes that knock the recovering service down again (the thundering herd). Randomizing the wait spreads retries over time. "Full jitter" (uniform between 0 and the backoff) is a well-known good default.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does graceful degradation mean in practice?</summary><div class="answer">
+    <p><b>Short answer:</b> when an optional part fails, show the page without it, or with cached or default data, instead of failing the whole request.</p>
+    <p>When a non-critical dependency fails, serve a reduced response instead of an error: render the product page without recommendations, show cached prices with a staleness marker, queue a write for later, or disable a feature flag. It requires deciding up front which dependencies are critical (payments) and which are optional (recommendations), and coding fallbacks for the optional ones.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Monolith or microservices: how do you decide?</summary><div class="answer">
+    <p><b>Short answer:</b> start with a well-organized monolith; split into services when team size, scaling needs, or deploying parts separately really require it.</p>
+    <p>Start with a modular monolith: one deployable, clear internal boundaries, simple local calls and transactions, easy debugging. Move to services when there's real pressure: independent teams blocked on each other's deploys, components with very different scaling or reliability needs, or a technology constraint. Microservices add network failures, distributed data and eventual consistency, observability needs and operational cost. Split along business capabilities with data ownership, not technical layers.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you keep data consistent across services without distributed transactions?</summary><div class="answer">
+    <p><b>Short answer:</b> with events and the outbox pattern, sagas with undo steps, idempotent handlers, and accepting that data catches up a little later.</p>
+    <p>Each service owns its data. Cross-service workflows use <strong>sagas</strong>: a sequence of local transactions, each publishing an event (choreography) or driven by an orchestrator, with compensating actions to undo earlier steps on failure (refund payment, release stock). Reliable events come from the transactional outbox (Topic 42) and consumers are idempotent. Accept eventual consistency and design the UX around it ("order pending"). Two-phase commit is avoided because it blocks and couples availability.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>A downstream service is slow and your service's latency is climbing. Walk through what you'd do.</summary><div class="answer">
+    <p><b>Short answer:</b> check traces and metrics to confirm it, then make sure timeouts, the circuit breaker, bulkheads and fallbacks are working, and reduce load.</p>
+    <p>Confirm with metrics and traces which dependency and endpoint, and since when. Short term: tighten its timeout, enable or adjust the circuit breaker and fallback, reduce or stop retries (they may be amplifying load), shed or rate-limit low-priority traffic, and scale if the bottleneck is ours. Coordinate with the owning team. Afterwards: add a bulkhead so it can't exhaust shared pools, set SLO-based alerts on dependency latency, load-test, and write a postmortem with follow-ups such as caching or making the call asynchronous.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Partial failure is normal. Every network call gets a timeout through <code>context</code>.</li>
+    <li>Retry only temporary failures on calls that are safe to repeat, with backoff, jitter, a limit and a budget.</li>
+    <li>Circuit breakers fail fast. Bulkheads keep problems apart. Fallbacks let you degrade gracefully.</li>
+    <li>Liveness has no dependencies. Readiness checks what serving traffic needs.</li>
+    <li>Prefer a well-organized monolith until there's a real reason to split. Each service owns its data.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

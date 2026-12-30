@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Scheduler (G-M-P) · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/gmp-scheduler.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="30-scheduler">
+<main class="topic">
+<header>
+  <p class="kicker">Part 5, topic 30</p>
+  <h1>The Scheduler (G-M-P)</h1>
+  <p class="lede">How does Go run a million goroutines on eight CPU cores? The runtime's <em>scheduler</em> shares the goroutines out across operating-system threads, using three pieces called G, M and P. This is the classic "explain how goroutines work" interview question.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <table>
+    <tr><th>Piece</th><th>What it is</th><th>How many</th></tr>
+    <tr><td><strong>G</strong>: goroutine</td><td>A function's stack, where it's up to, and its status (ready to run, running, waiting).</td><td>As many as you create: thousands to millions</td></tr>
+    <tr><td><strong>M</strong>: machine</td><td>An operating-system (OS) thread that runs code.</td><td>Made when needed (threads stuck in system calls need extra Ms), and reused when idle</td></tr>
+    <tr><td><strong>P</strong>: processor</td><td>A "permission to run Go code", with its own queue of ready goroutines and memory caches. An M must hold a P to run Go code.</td><td><code>GOMAXPROCS</code> of them (default: the CPUs you can use)</td></tr>
+  </table>
+
+  <h3>Key behaviors</h3>
+  <ul>
+    <li><strong>Local run queues and work stealing</strong>: a new goroutine goes on the current P's own queue (its <em>run queue</em>). A P with nothing to do takes (<em>steals</em>) work from a busy one. A global queue catches any overflow.</li>
+    <li><strong>Preemption</strong>: a goroutine that runs too long (about 10 ms) is interrupted so others get a turn. Since Go 1.14 this is <em>asynchronous</em> (done with a signal), so even tight loops that call no functions can be interrupted.</li>
+    <li><strong>Blocking system calls</strong>: while a thread waits inside a system call, its P is handed to another M, so other goroutines keep running.</li>
+    <li><strong>Network I/O</strong>: uses the <strong>netpoller</strong> (the OS's epoll, kqueue or IOCP). Goroutines waiting for the network hold no thread at all.</li>
+    <li><strong>Waiting on channels and mutexes, and sleeping</strong>: the goroutine is set aside (<em>parked</em>, off every queue), and becomes ready again when something wakes it.</li>
+  </ul>
+  <aside class="hook"><p>The scheduler is a manager with a few tills (Ps, one per GOMAXPROCS) and many customers (goroutines). A cashier (thread) works one till. If a customer takes too long, the manager sends them to the back of the queue; if a cashier goes on a long phone call (a system call), the manager gives their till to another cashier.</p><p><b>Remember:</b> G = goroutine, M = thread, P = a till that lets an M run Gs.</p></aside>
+
+  <h3><code>GOMAXPROCS</code> in containers</h3>
+  <p>Before Go 1.25, <code>GOMAXPROCS</code> defaulted to the whole machine's CPU count, even inside a container limited to, say, 2 CPUs. The kernel then held the program back (<em>throttling</em>), and teams used <code>go.uber.org/automaxprocs</code> to fix it. Since <strong>Go 1.25</strong>, the default follows the container's CPU limit on Linux (its cgroup limit), and updates if the limit changes. <code>runtime.SetDefaultGOMAXPROCS</code> goes back to that default after you've overridden it.</p>
+  <aside class="hook"><p>A container with a 2-CPU limit on a 64-core machine is a kitchen with two stoves in a huge building. Since Go 1.25 the runtime counts only your stoves, so it doesn't start 64 cooks who fight over two.</p><p><b>Remember:</b> In containers, Go 1.25+ sets GOMAXPROCS from the CPU limit.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> Node runs your JavaScript on <em>one</em> thread with an event loop, and libuv uses a small group of threads for file I/O. Go's scheduler is like an event loop spread across every core. Goroutines look like plain code that waits, but underneath, network waits use the same epoll/kqueue tools as Node, and CPU work runs in parallel. No <code>worker_threads</code> needed.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: G, M and P at work</h2>
+  <div class="anim" data-anim="gmp-scheduler" aria-label="Animation of the Go scheduler: local run queues, work stealing, syscall handoff, global run queue and the network poller"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>A throttled service in Kubernetes</h3>
+    <p>An image-processing API ran in pods limited to 2 CPUs, on 64-core machines. It was built with an older Go, so <code>GOMAXPROCS</code> was 64. The runtime ran up to 64 threads of Go code, the kernel's CPU quota (CFS) paused the pod in every 100 ms period, and the slowest 1% of requests (p99 latency) got much slower. Rebuilding with Go 1.25+ made <code>GOMAXPROCS</code> follow the CPU limit by itself, and the throttling disappeared.</p>
+    <p>The same team found that their WebSocket gateway's 80,000 idle connections cost almost nothing in threads. Each connection's goroutine is parked in the netpoller, and the whole program ran on about 20 OS threads.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Reading and setting <code>GOMAXPROCS</code></h3>
+  <figure class="code" data-src="30-scheduler/procs/main.go"><pre><code class="language-go">// GOMAXPROCS = number of Ps = how many goroutines can run Go code at the same
+// instant. Since Go 1.25 the default also respects container CPU limits.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;runtime&#34;
+)
+
+func main() {
+	procs := runtime.GOMAXPROCS(0) // 0 = just read the current value
+	fmt.Println(&#34;GOMAXPROCS is at least 1:&#34;, procs &gt;= 1)
+	fmt.Println(&#34;GOMAXPROCS &lt;= NumCPU on this machine:&#34;, procs &lt;= runtime.NumCPU())
+
+	prev := runtime.GOMAXPROCS(2) // set it (rarely needed in real code)
+	fmt.Println(&#34;now:&#34;, runtime.GOMAXPROCS(0), &#34;| previous value returned:&#34;, prev == procs)
+	runtime.GOMAXPROCS(prev)
+
+	fmt.Println(&#34;goroutines right now:&#34;, runtime.NumGoroutine()) // just main
+}
+</code></pre><pre class="output" data-run="30-scheduler/procs">GOMAXPROCS is at least 1: true
+GOMAXPROCS &lt;= NumCPU on this machine: true
+now: 2 | previous value returned: true
+goroutines right now: 1</pre></figure>
+
+  <h3>Asynchronous preemption rescues a busy loop</h3>
+  <figure class="code" data-src="30-scheduler/preempt/main.go"><pre><code class="language-go">// A goroutine spinning in a tight loop with no function calls can&#39;t hog the
+// only P forever: since Go 1.14 the runtime preempts it asynchronously.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;runtime&#34;
+	&#34;time&#34;
+)
+
+func main() {
+	runtime.GOMAXPROCS(1) // one P: only one goroutine runs at a time
+
+	go func() {
+		for { // busy loop: never blocks, never calls a function
+		}
+	}()
+
+	time.Sleep(20 * time.Millisecond) // main gives up the P to the spinner...
+	fmt.Println(&#34;main got the CPU back: the spinning goroutine was preempted&#34;)
+}
+</code></pre><pre class="output" data-run="30-scheduler/preempt">main got the CPU back: the spinning goroutine was preempted</pre></figure>
+
+  <h3>Waiting goroutines don't need a P</h3>
+  <figure class="code" data-src="30-scheduler/blocking/main.go"><pre><code class="language-go">// Blocked goroutines don&#39;t occupy a P. With a single P, 1000 goroutines that
+// each sleep (or wait on network I/O) for 50ms all finish in about 50ms total.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;runtime&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+func main() {
+	runtime.GOMAXPROCS(1)
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for range 1000 {
+		wg.Go(func() {
+			time.Sleep(50 * time.Millisecond) // parked: the P runs someone else
+		})
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+
+	fmt.Println(&#34;1000 goroutines × 50ms of waiting, 1 P&#34;)
+	fmt.Println(&#34;finished in under 500ms (not 50s):&#34;, elapsed &lt; 500*time.Millisecond)
+}
+</code></pre><pre class="output" data-run="30-scheduler/blocking">1000 goroutines × 50ms of waiting, 1 P
+finished in under 500ms (not 50s): true</pre></figure>
+
+  <h3>CPU-heavy work speeds up with more Ps</h3>
+  <p>The output is <strong>just an example</strong>: timings depend on the machine.</p>
+  <figure class="code" data-src="30-scheduler/parallel/main.go"><pre><code class="language-go">// CPU-bound work only speeds up with more Ps. Sum primes in 4 chunks with
+// GOMAXPROCS=1 and then with GOMAXPROCS=4. (Timings are machine-dependent.)
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;runtime&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+func countPrimes(lo, hi int) int {
+	n := 0
+	for x := max(lo, 2); x &lt; hi; x++ {
+		prime := true
+		for d := 2; d*d &lt;= x; d++ {
+			if x%d == 0 {
+				prime = false
+				break
+			}
+		}
+		if prime {
+			n++
+		}
+	}
+	return n
+}
+
+func run(procs int) (int, time.Duration) {
+	runtime.GOMAXPROCS(procs)
+	const limit, chunks = 2_000_000, 4
+	counts := make([]int, chunks)
+	start := time.Now()
+	var wg sync.WaitGroup
+	for c := range chunks {
+		wg.Go(func() { counts[c] = countPrimes(c*limit/chunks, (c+1)*limit/chunks) })
+	}
+	wg.Wait()
+	total := 0
+	for _, n := range counts {
+		total += n
+	}
+	return total, time.Since(start)
+}
+
+func main() {
+	n1, t1 := run(1)
+	n4, t4 := run(4)
+	fmt.Println(&#34;primes below 2,000,000:&#34;, n1, n4)
+	fmt.Printf(&#34;GOMAXPROCS=1: %v\nGOMAXPROCS=4: %v\nspeed-up: %.1fx\n&#34;,
+		t1.Round(time.Millisecond), t4.Round(time.Millisecond), float64(t1)/float64(t4))
+}
+</code></pre><pre class="output" data-output="illustrative" data-run="30-scheduler/parallel">primes below 2,000,000: 148933 148933
+GOMAXPROCS=1: 104ms
+GOMAXPROCS=4: 36ms
+speed-up: 2.9x</pre></figure>
+
+  <h3>Watching the scheduler with <code>schedtrace</code></h3>
+  <p>The same program, built and run with a scheduler summary every 20 ms. These are real lines from one run on a 10-core machine:</p>
+  <figure class="code"><pre><code class="language-sh">$ go build -o par ./30-scheduler/parallel &amp;&amp; GODEBUG=schedtrace=20 ./par
+SCHED 27ms: gomaxprocs=1 idleprocs=0 threads=5 spinningthreads=0 needspinning=1 idlethreads=3 runqueue=1 [ 2 ] schedticks=[ 2 ]
+SCHED 52ms: gomaxprocs=1 idleprocs=0 threads=5 spinningthreads=0 needspinning=1 idlethreads=3 runqueue=1 [ 1 ] schedticks=[ 3 ]
+SCHED 102ms: gomaxprocs=4 idleprocs=0 threads=5 spinningthreads=0 needspinning=1 idlethreads=0 runqueue=0 [ 0 0 0 0 ] schedticks=[ 7 1 1 1 ]
+SCHED 127ms: gomaxprocs=4 idleprocs=2 threads=5 spinningthreads=0 needspinning=0 idlethreads=2 runqueue=0 [ 0 0 0 0 ] schedticks=[ 8 1 2 2 ]
+…</code></pre></figure>
+  <ul>
+    <li>With <code>gomaxprocs=1</code>, the four prime-counting goroutines line up: <code>runqueue=1</code> (the global queue) plus <code>[ 2 ]</code> (P0's own queue) wait while one runs.</li>
+    <li>With <code>gomaxprocs=4</code>, every local queue is empty <code>[ 0 0 0 0 ]</code> and <code>idleprocs=0</code>: four goroutines on four Ps, really in parallel.</li>
+    <li><code>threads=5</code>: the program needed only five OS threads.</li>
+  </ul>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Thinking more goroutines means more parallelism</strong><p>Only <code>GOMAXPROCS</code> goroutines run at the same moment. Beyond that, extra CPU-heavy goroutines just wait in line. Goroutines waiting for I/O are cheap, because they're parked.</p></div>
+  <div class="gotcha"><strong>Setting <code>GOMAXPROCS</code> by hand</strong><p>Hard-coding it (or keeping old automaxprocs code) can fight the container-aware default in Go 1.25+. Leave it unset unless you've measured a reason.</p></div>
+  <div class="gotcha"><strong>Many blocking system calls or cgo calls</strong><p>Each one holds an OS thread. Thousands of blocking file operations or cgo calls at once can create thousands of threads. The default limit is 10,000, and then the program crashes. Limit them with a semaphore.</p></div>
+  <div class="gotcha"><strong>Relying on the order goroutines run in</strong><p>The scheduler promises no order and no fairness between goroutines. Use channels, WaitGroups or locks to get the order you need.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>The code here is small. The point is knowing what the runtime chose. Print one line at startup with the Go version, GOMAXPROCS, the CPU count and the memory limit. When the shop runs in a container (Part 8), that line shows at a glance whether the CPU limit was picked up.</p>
+  <ol class="build-files">
+    <li>Create <code>internal/runtimeinfo/runtimeinfo.go</code>. <code>debug.SetMemoryLimit(-1)</code> reads the current limit without changing it:
+      <figure class="code" data-src="shop/part-05/internal/runtimeinfo/runtimeinfo.go"><pre><code class="language-go">// Package runtimeinfo describes how the Go runtime is set up, for the
+// shop&#39;s first log line.
+package runtimeinfo
+
+import (
+	&#34;fmt&#34;
+	&#34;math&#34;
+	&#34;runtime&#34;
+	&#34;runtime/debug&#34;
+)
+
+// Describe returns one line such as
+// &#34;go=go1.27.5 gomaxprocs=2 numcpu=10 memlimit=268435456&#34;.
+//
+// In a container with a CPU limit, gomaxprocs is lower than numcpu: since
+// Go 1.25 the runtime reads the container&#39;s limit and sets GOMAXPROCS to
+// match. Seeing both numbers at startup tells you which one you got.
+func Describe() string {
+	limit := debug.SetMemoryLimit(-1) // a negative value reads the limit without changing it
+	ml := fmt.Sprint(limit)
+	if limit == math.MaxInt64 {
+		ml = &#34;none&#34;
+	}
+	return fmt.Sprintf(&#34;go=%s gomaxprocs=%d numcpu=%d memlimit=%s&#34;,
+		runtime.Version(), runtime.GOMAXPROCS(0), runtime.NumCPU(), ml)
+}
+</code></pre></figure></li>
+    <li>Add <code>internal/runtimeinfo/runtimeinfo_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-05/internal/runtimeinfo/runtimeinfo_test.go"><pre><code class="language-go">package runtimeinfo
+
+import (
+	&#34;fmt&#34;
+	&#34;runtime&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+func TestDescribe(t *testing.T) {
+	got := Describe()
+	for _, want := range []string{
+		&#34;go=&#34; + runtime.Version(),
+		fmt.Sprintf(&#34;gomaxprocs=%d&#34;, runtime.GOMAXPROCS(0)),
+		fmt.Sprintf(&#34;numcpu=%d&#34;, runtime.NumCPU()),
+		&#34;memlimit=&#34;,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf(&#34;Describe() = %q, missing %q&#34;, got, want)
+		}
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-05/internal/runtimeinfo" data-test-run="TestDescribe">=== RUN   TestDescribe
+--- PASS: TestDescribe
+PASS
+ok  	github.com/you/dukaan/internal/runtimeinfo</pre></figure></li>
+    <li>In <code>cmd/dukaan/main.go</code>, add the imports and the two calls at the top of <code>main</code>. Then run it with a limit set. Your first line will show your machine's numbers:
+      <figure class="code" data-in="shop/part-05/cmd/dukaan/main.go"><pre><code class="language-go">import (
+	// ...
+	&quot;os&quot;
+	// ...
+	&quot;github.com/you/dukaan/internal/memlimit&quot;
+	&quot;github.com/you/dukaan/internal/runtimeinfo&quot;
+)
+// ...
+func main() {
+	if err := memlimit.Apply(os.Getenv(&quot;DUKAAN_MEMORY_LIMIT&quot;)); err != nil {
+		log.Fatal(err)
+	}
+	log.Println(runtimeinfo.Describe()) // log writes to stderr, with the time
+	fmt.Println(welcome())
+</code></pre>
+<pre class="output" data-run="shop/part-05/cmd/dukaan" data-output="illustrative">$ DUKAAN_MEMORY_LIMIT=256MiB go run ./cmd/dukaan
+2026/12/30 18:30:42 go=go1.27.5 gomaxprocs=10 numcpu=10 memlimit=268435456
+dukaan 0.1.0 is open for orders
+RICE-04  Basmati rice 1kg      ₹145.50  (60 in stock)
+…</pre></figure></li>
+  </ol>
+  <p>That's Part 5. The receipt is five times faster with one allocation, the shop respects a memory limit, and its first log line says how the runtime is set up. Part 6 builds the tests and tools a team expects: a shared test suite for every store, benchmarks, fuzzing and a Makefile.</p>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-05</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How are goroutines different from OS threads?</summary><div class="answer">
+    <p><b>Short answer:</b> goroutines are managed by the Go runtime, start with a few KB of stack, and are switched far more cheaply than OS threads, so you can run millions.</p>
+    <p>Goroutines are managed by the Go runtime, not the OS. They start with a few KB of stack that grows as needed (threads typically reserve around 1 MB or more), are created and switched in user space (much cheaper than a kernel context switch), and are multiplexed M:N onto a small number of OS threads. You can run hundreds of thousands of goroutines, but not hundreds of thousands of threads.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What are G, M and P?</summary><div class="answer">
+    <p><b>Short answer:</b> G is a goroutine, M is an OS thread, and P is a processor slot that an M must hold to run Go code; there are <code>GOMAXPROCS</code> Ps.</p>
+    <p>G is a goroutine (its stack and state). M is an OS thread. P is a logical processor, a scheduling context with a local run queue, and an M must hold a P to execute Go code. The number of Ps is <code>GOMAXPROCS</code>, which bounds how many goroutines run Go code in parallel. Ms can exceed Ps when some threads are blocked in syscalls.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What does <code>GOMAXPROCS</code> control?</summary><div class="answer">
+    <p><b>Short answer:</b> how many threads can run Go code at the same moment, which is the number of Ps.</p>
+    <p>The number of Ps: the maximum number of OS threads executing Go code simultaneously. It defaults to the number of available CPUs, and since Go 1.25 it respects container CPU limits on Linux. It doesn't limit the number of goroutines or the threads blocked in syscalls. You read it with <code>runtime.GOMAXPROCS(0)</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is work stealing?</summary><div class="answer">
+    <p><b>Short answer:</b> when a P runs out of goroutines, it takes half of another P's queue, so all cores stay busy.</p>
+    <p>When a P has no runnable goroutines in its local queue, it tries, in order: the global run queue (checked periodically even when busy, for fairness), the network poller, and then stealing half the goroutines from a random other P's local queue. This balances load across cores without a central lock on a single queue, which is what makes goroutine scheduling scale.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What happens when a goroutine makes a blocking system call?</summary><div class="answer">
+    <p><b>Short answer:</b> the thread waits in the system call, and its P is handed to another thread so other goroutines keep running.</p>
+    <p>The M running it enters the kernel and blocks. Before or shortly after (via the <code>sysmon</code> monitor thread), the runtime detaches the P from that M and gives it to another M (an idle one, or a newly created one) so the P's other goroutines continue. When the syscall returns, the goroutine tries to reacquire a P. If none is available it's placed on the global run queue, and the M parks.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why doesn't network I/O need a thread per connection in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> waiting connections are handed to the netpoller (epoll/kqueue), so their goroutines are parked and hold no thread.</p>
+    <p>Network file descriptors are set to non-blocking mode. When a read would block, the goroutine registers with the runtime's netpoller (epoll on Linux, kqueue on macOS/BSD, IOCP on Windows) and parks, so no M is held. The scheduler polls for ready descriptors and makes the corresponding goroutines runnable again. Code stays simple and blocking-style while scaling like an event loop.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is preemption, and what changed in Go 1.14?</summary><div class="answer">
+    <p><b>Short answer:</b> interrupting a goroutine that runs too long so others get a turn; since Go 1.14 it works with signals, so even loops with no function calls can be interrupted.</p>
+    <p>Preemption stops a running goroutine so others can run. Before 1.14 it was cooperative: checks happened at function prologues, so a tight loop without calls could monopolize a P and even block garbage collection. Since 1.14 the runtime also preempts asynchronously: <code>sysmon</code> notices a goroutine running more than about 10 ms and sends its thread a signal, and the goroutine is stopped at a safe point. Tight loops no longer cause stalls.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What does <code>sysmon</code> do?</summary><div class="answer">
+    <p><b>Short answer:</b> a background runtime thread that watches for goroutines running too long and for threads stuck in system calls, and steps in.</p>
+    <p>A special runtime thread that runs without a P, waking periodically (from 20 µs up to 10 ms as the system idles). It retakes Ps from Ms stuck in syscalls, preempts long-running goroutines, polls the network if nobody has recently, triggers a forced GC if none has run for 2 minutes, and helps return unused memory to the OS. It's the scheduler's watchdog.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you investigate a scheduling or latency problem?</summary><div class="answer">
+    <p><b>Short answer:</b> use <code>go tool trace</code> and <code>GODEBUG=schedtrace</code>, check <code>GOMAXPROCS</code> against the CPU limit, and look for throttling, blocked threads and lock contention.</p>
+    <p><code>GODEBUG=schedtrace=1000</code> (optionally with <code>scheddetail=1</code>) for queue lengths, idle Ps and thread counts. Execution traces (<code>runtime/trace</code> or <code>/debug/pprof/trace</code>, viewed with <code>go tool trace</code>) show per-P timelines, goroutine scheduling latency, syscall blocking, GC pauses and mark assists. Also check CPU throttling in containers, a <code>GOMAXPROCS</code> mismatch, lock contention via the mutex and block profiles, and thread explosions from blocking syscalls or cgo.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Why does the scheduler have local run queues and a <code>runnext</code> slot?</summary><div class="answer">
+    <p><b>Short answer:</b> local queues avoid fighting over one shared queue, and <code>runnext</code> lets a just-woken goroutine run next, which keeps quick back-and-forth (like channel ping-pong) fast.</p>
+    <p>Local queues avoid contention on a single global lock and improve cache locality: goroutines tend to run on the P that created them. The <code>runnext</code> slot holds the goroutine most recently made runnable by the current one (for example, the receiver woken by a channel send), so it runs next. This makes producer-consumer ping-pong fast, and it inherits the remaining time slice to stay fair. The global queue handles overflow (a local queue holds 256 entries) and goroutines coming back from syscalls.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>G (goroutine), M (thread), P (processor, <code>GOMAXPROCS</code> of them). An M needs a P to run Go code.</li>
+    <li>Local queues, work stealing and a global queue keep every core busy.</li>
+    <li>Blocking system calls hand the P to another thread. Network waits park on the netpoller, holding no thread.</li>
+    <li>Asynchronous preemption (1.14+) stops busy loops from hogging a P.</li>
+    <li>Go 1.25+ sets <code>GOMAXPROCS</code> from the container's CPU limit. Diagnose with <code>schedtrace</code> and <code>go tool trace</code>.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Goroutines · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/goroutine-spawn.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="21-goroutines">
+<main class="topic">
+<header>
+  <p class="kicker">Part 4, topic 21</p>
+  <h1>Goroutines</h1>
+  <p class="lede">A goroutine is a function that runs on its own, alongside the code that started it. They're so cheap that a Go server often runs tens of thousands at once, one per request. Starting them is easy. The real skill is knowing how each one finishes.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p>Put <code>go</code> in front of a function call, and it runs in a new <strong>goroutine</strong>:</p>
+  <pre><code class="language-go">go sendEmail(order)          // named function
+go func() { audit(order) }() // anonymous function (closure)</code></pre>
+  <p>The <code>go</code> line returns straight away. The caller doesn't wait, and doesn't get a return value. The arguments are worked out <em>before</em> the goroutine starts, just like with <code>defer</code>.</p>
+  <aside class="hook"><p><code>go f()</code> is sending a helper off on an errand. You don't wait at the door, and the helper can't hand you anything back directly. If you need to know they're done, arrange it: a WaitGroup, or a channel.</p><p><b>Remember:</b> <code>go</code> starts it and moves on; always know how each goroutine ends.</p></aside>
+
+  <h3>Goroutine vs operating-system thread</h3>
+  <p>A <em>thread</em> is the operating system's (OS's) own unit of running code. Goroutines are much lighter:</p>
+  <table>
+    <tr><th></th><th>Goroutine</th><th>OS thread</th></tr>
+    <tr><td>Starting stack memory</td><td>a few KB, grows and shrinks as needed</td><td>usually 1–8 MB, fixed</td></tr>
+    <tr><td>Created and scheduled by</td><td>the Go runtime, inside your program</td><td>the OS kernel</td></tr>
+    <tr><td>Cost to switch between them</td><td>tens to hundreds of nanoseconds</td><td>microseconds (the kernel is involved)</td></tr>
+    <tr><td>Typical number</td><td>10,000s to millions</td><td>hundreds to a few thousand</td></tr>
+  </table>
+  <p>The runtime shares many goroutines across a few OS threads (called <strong>M:N scheduling</strong>, Topic 30). When a goroutine has to wait for the network, a channel or a lock, it's set aside (<em>parked</em>), and the thread runs another goroutine. That's why simple code that just waits scales well in Go.</p>
+
+  <h3>Concurrency is not parallelism</h3>
+  <p><strong>Concurrency</strong> means arranging a program as tasks that run independently. <strong>Parallelism</strong> means actually running them at the same moment on several CPU cores. Go gives you concurrency, and the runtime runs goroutines in parallel on up to <code>GOMAXPROCS</code> cores (by default, the number of CPUs you can use).</p>
+  <aside class="hook"><p>Concurrency is one cook juggling three pans: work is arranged so nothing sits waiting. Parallelism is three cooks at three stoves. Go gives you the first in your code; the runtime adds the second when there are spare CPU cores.</p><p><b>Remember:</b> Concurrency is how you arrange the work; parallelism is running it at the same instant.</p></aside>
+
+  <h3>Waiting for goroutines</h3>
+  <ul>
+    <li><code>sync.WaitGroup</code>: <code>Add(n)</code>, <code>Done()</code>, <code>Wait()</code>, or <code>wg.Go(f)</code> (Go 1.25+), which does all three for you.</li>
+    <li>Channels: each goroutine sends its result, and the caller receives them (Topic 22).</li>
+    <li>Context: tells goroutines to stop early (Topic 25).</li>
+  </ul>
+  <p>Data that several goroutines write to needs protecting with a mutex or atomic operations (Topic 24). Or design it so each goroutine writes only its own slot, as in the <code>fanout</code> example below.</p>
+
+  <aside class="js-note"><b>In JS →</b> Node runs your code on one thread, with an event loop. <code>Promise.all([a(), b()])</code> gives you concurrency, but your JS never runs in parallel. Go goroutines can run on every core at once, and you write plain code that waits, with no <code>async</code>/<code>await</code> anywhere. The flip side: real parallelism means real <em>data races</em> (two goroutines touching the same data at once), which JS developers never meet.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: spawning and waiting</h2>
+  <div class="anim" data-anim="goroutine-spawn" aria-label="Animation of goroutines on a timeline with a WaitGroup, and main exiting early"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>A product page backed by four services</h3>
+    <p>A mobile app's product screen needs data from four services: users, orders, stock and recommendations. Each takes about 100 ms. Called one after another, the endpoint took over 400 ms. Now the handler starts one goroutine per call, waits with a <code>WaitGroup</code>, and responds in about the time of the <em>slowest</em> call. Each goroutine writes into its own slot of a results slice, so no lock is needed.</p>
+    <p>The same service sends order-confirmation emails at the same time after checkout. One version used <code>go sendEmail()</code> without waiting or collecting errors. It quietly lost emails during deploys, because the program exited while goroutines were still sending. The fixed version keeps track of them, collects failures under a mutex, and waits for unfinished work when shutting down.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Starting goroutines, and main not waiting</h3>
+  <figure class="code" data-src="21-goroutines/basics/main.go"><pre><code class="language-go">// The go keyword starts a function in a new goroutine. main does not wait for
+// goroutines: when main returns, the program ends and they are killed.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+)
+
+func main() {
+	never := make(chan struct{}) // nobody ever closes this
+
+	go func() {
+		&lt;-never                                   // blocks forever
+		fmt.Println(&#34;this line is never printed&#34;) // main exits first
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(1) // one goroutine to wait for
+	go func() {
+		defer wg.Done() // signal completion, even if the function panics or returns early
+		fmt.Println(&#34;hello from a goroutine&#34;)
+	}()
+	wg.Wait() // block until the counter is back to zero
+
+	// Go 1.25+: wg.Go does Add(1), go, and Done for you
+	wg.Go(func() { fmt.Println(&#34;hello from wg.Go&#34;) })
+	wg.Wait()
+
+	fmt.Println(&#34;main returns: the blocked goroutine is simply killed&#34;)
+}
+</code></pre><pre class="output" data-run="21-goroutines/basics">hello from a goroutine
+hello from wg.Go
+main returns: the blocked goroutine is simply killed</pre></figure>
+
+  <h3>Calling several services at once</h3>
+  <p>The timings are checked against wide limits instead of printed, so the output is the same on every machine.</p>
+  <figure class="code" data-src="21-goroutines/fanout/main.go"><pre><code class="language-go">// Call several downstream services at the same time instead of one by one.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+// fetch simulates a 100ms network call to another service.
+func fetch(service string) string {
+	time.Sleep(100 * time.Millisecond)
+	return service + &#34;: ok&#34;
+}
+
+func main() {
+	services := []string{&#34;users&#34;, &#34;orders&#34;, &#34;inventory&#34;, &#34;recommendations&#34;}
+
+	start := time.Now()
+	for _, s := range services {
+		fetch(s) // one after another: about 400ms
+	}
+	sequential := time.Since(start)
+
+	start = time.Now()
+	results := make([]string, len(services)) // each goroutine writes only its own index
+	var wg sync.WaitGroup
+	for i, s := range services {
+		wg.Go(func() { results[i] = fetch(s) }) // i and s are per-iteration (Go 1.22+)
+	}
+	wg.Wait()
+	concurrent := time.Since(start)
+
+	for _, r := range results { // printed in a fixed order, from main only
+		fmt.Println(r)
+	}
+	// 4 calls × 100ms: sequential can never be faster than 400ms, while
+	// concurrent needs about 100ms, so the 400ms bound leaves a 4x margin.
+	fmt.Println(&#34;sequential took at least 400ms:&#34;, sequential &gt;= 400*time.Millisecond)
+	fmt.Println(&#34;concurrent took under 400ms:&#34;, concurrent &lt; 400*time.Millisecond)
+}
+</code></pre><pre class="output" data-run="21-goroutines/fanout">users: ok
+orders: ok
+inventory: ok
+recommendations: ok
+sequential took at least 400ms: true
+concurrent took under 400ms: true</pre></figure>
+
+  <h3>Collecting results and errors safely</h3>
+  <figure class="code" data-src="21-goroutines/emails/main.go"><pre><code class="language-go">// Send order-confirmation emails concurrently and collect failures safely.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;slices&#34;
+	&#34;sync&#34;
+)
+
+func sendEmail(to string) error {
+	if to == &#34;bounce@x.io&#34; {
+		return errors.New(&#34;mailbox does not exist&#34;)
+	}
+	return nil // pretend we talked to an SMTP server
+}
+
+func main() {
+	recipients := []string{&#34;asha@x.io&#34;, &#34;ravi@x.io&#34;, &#34;bounce@x.io&#34;, &#34;meera@x.io&#34;}
+
+	var (
+		wg     sync.WaitGroup
+		mu     sync.Mutex // protects failed: many goroutines append to it
+		failed []string
+		sent   int
+	)
+	for _, to := range recipients {
+		wg.Go(func() {
+			err := sendEmail(to)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				failed = append(failed, to+&#34; (&#34;+err.Error()+&#34;)&#34;)
+				return
+			}
+			sent++
+		})
+	}
+	wg.Wait()
+
+	slices.Sort(failed) // goroutines finish in any order: sort before printing
+	fmt.Println(&#34;sent:&#34;, sent)
+	fmt.Println(&#34;failed:&#34;, failed)
+}
+</code></pre><pre class="output" data-run="21-goroutines/emails">sent: 3
+failed: [bounce@x.io (mailbox does not exist)]</pre></figure>
+
+  <h3>100,000 goroutines</h3>
+  <figure class="code" data-src="21-goroutines/cheap/main.go"><pre><code class="language-go">// Goroutines are cheap: starting 100,000 of them is routine.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+	&#34;sync/atomic&#34;
+)
+
+func main() {
+	var (
+		wg   sync.WaitGroup
+		done atomic.Int64 // safe concurrent counter (Topic 24)
+	)
+	for range 100_000 {
+		wg.Go(func() {
+			done.Add(1)
+		})
+	}
+	wg.Wait()
+	fmt.Println(&#34;goroutines completed:&#34;, done.Load())
+}
+</code></pre><pre class="output" data-run="21-goroutines/cheap">goroutines completed: 100000</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Fire and forget</strong><p>A <code>go</code> line with no way to wait for it, cancel it or hear about its errors is a bug waiting for the next deploy. Every goroutine needs an owner who knows when it ends.</p></div>
+  <div class="gotcha"><strong>Calling <code>wg.Add</code> inside the goroutine</strong><p><code>go func() { wg.Add(1); … }()</code> races with <code>wg.Wait()</code>, which can return before <code>Add</code> runs. Call <code>Add</code> before <code>go</code>, or use <code>wg.Go</code>.</p></div>
+  <div class="gotcha"><strong>Loop variables before Go 1.22</strong><p>In old code, <code>for _, v := range items { go func() { use(v) }() }</code> gave every goroutine the <em>same</em> <code>v</code>. Since Go 1.22 each loop round has its own variable (in modules that say <code>go 1.22</code> or later), but you'll still see <code>v := v</code> in older code.</p></div>
+  <div class="gotcha"><strong>Starting goroutines without a limit</strong><p>One goroutine per incoming item with no cap (per uploaded row, per message) can use up all memory or flood a database. Limit it with a worker pool or a semaphore (Topic 26).</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>After checkout, every customer gets a receipt by email. Sending ten emails one after another takes ten times as long, so send them at the same time, one goroutine each, and wait for all of them with a <code>sync.WaitGroup</code>.</p>
+  <ol class="build-files">
+    <li>Create <code>receipt/mailer.go</code>: what a mailer must do, and one receipt job:
+      <figure class="code" data-src="shop/part-04/receipt/mailer.go"><pre><code class="language-go">package receipt
+
+import (
+	&#34;context&#34;
+
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// Mailer sends one email. The real one talks to an email provider;
+// tests use fakemail.
+type Mailer interface {
+	Send(ctx context.Context, to, subject, body string) error
+}
+
+// Job is one receipt to send.
+type Job struct {
+	To    string
+	Order order.Order
+}
+
+// Subject is the email&#39;s subject line.
+func (j Job) Subject() string { return &#34;Your dukaan order &#34; + j.Order.ID }
+
+// Body is the receipt itself.
+func (j Job) Body() string { return Render(j.Order) }
+</code></pre></figure></li>
+    <li>Create <code>receipt/fakemail/fakemail.go</code>, a mailer for tests. Many goroutines call <code>Send</code> at once, so a mutex guards the list (Topic 24 explains it). Topic 23 adds a few lines:
+      <figure class="code" data-in="shop/part-04/receipt/fakemail/fakemail.go"><pre><code class="language-go">// Package fakemail is a Mailer for tests: it remembers what it &quot;sent&quot;.
+package fakemail
+
+import (
+	&quot;context&quot;
+	&quot;slices&quot;
+	&quot;sync&quot;
+)
+
+// Email is one message the fake sent.
+type Email struct{ To, Subject, Body string }
+
+// Mailer records every email instead of sending it. It&#x27;s safe to use
+// from many goroutines at once: the mutex (Topic 24) guards sent.
+type Mailer struct {
+	Fail func(to string) error // nil means every send works
+
+	mu   sync.Mutex
+	sent []Email
+}
+
+func (m *Mailer) Send(ctx context.Context, to, subject, body string) error {
+	if m.Fail != nil {
+		if err := m.Fail(to); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sent = append(m.sent, Email{To: to, Subject: subject, Body: body})
+	return nil
+}
+
+// Sent returns a copy of every email sent so far.
+func (m *Mailer) Sent() []Email {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.sent)
+}
+</code></pre></figure></li>
+    <li>Create <code>receipt/sendall.go</code>. Each goroutine writes only its own slot in <code>errs</code>, so they never touch the same memory:
+      <figure class="code" data-src="shop/part-04/receipt/sendall.go"><pre><code class="language-go">package receipt
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;sync&#34;
+)
+
+// SendAll sends every receipt at the same time, one goroutine each, and
+// waits for all of them. Ten slow emails take as long as the slowest
+// one, not ten times as long. Every failure is reported, joined into one
+// error.
+func SendAll(ctx context.Context, m Mailer, jobs []Job) error {
+	errs := make([]error, len(jobs)) // each goroutine writes only its own slot
+	var wg sync.WaitGroup
+	for i, j := range jobs {
+		wg.Go(func() { // Go 1.25+: Add(1), go func, and Done() in one call
+			errs[i] = m.Send(ctx, j.To, j.Subject(), j.Body())
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...) // nil if every send worked
+}
+</code></pre></figure></li>
+    <li>Add <code>receipt/sendall_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-04/receipt/sendall_test.go"><pre><code class="language-go">package receipt_test
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/order&#34;
+	&#34;github.com/you/dukaan/receipt&#34;
+	&#34;github.com/you/dukaan/receipt/fakemail&#34;
+)
+
+func jobs(n int) []receipt.Job {
+	out := make([]receipt.Job, n)
+	for i := range out {
+		out[i] = receipt.Job{To: fmt.Sprintf(&#34;c%d@example.com&#34;, i), Order: order.Order{ID: fmt.Sprintf(&#34;ord_%d&#34;, i)}}
+	}
+	return out
+}
+
+func TestSendAll(t *testing.T) {
+	m := &amp;fakemail.Mailer{}
+	if err := receipt.SendAll(context.Background(), m, jobs(10)); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(m.Sent()); got != 10 {
+		t.Errorf(&#34;sent %d emails, want 10&#34;, got)
+	}
+}
+
+func TestSendAllReportsEveryFailure(t *testing.T) {
+	down := errors.New(&#34;mail server down&#34;)
+	m := &amp;fakemail.Mailer{Fail: func(to string) error {
+		if to == &#34;c3@example.com&#34; || to == &#34;c7@example.com&#34; {
+			return down
+		}
+		return nil
+	}}
+	err := receipt.SendAll(context.Background(), m, jobs(10))
+	if !errors.Is(err, down) {
+		t.Fatalf(&#34;err = %v, want it to include the mail error&#34;, err)
+	}
+	if got := len(m.Sent()); got != 8 {
+		t.Errorf(&#34;sent %d, want the other 8 to still go out&#34;, got)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-04/receipt" data-test-run="TestSendAll|TestSendAllReportsEveryFailure">=== RUN   TestSendAll
+--- PASS: TestSendAll
+=== RUN   TestSendAllReportsEveryFailure
+--- PASS: TestSendAllReportsEveryFailure
+PASS
+ok  	github.com/you/dukaan/receipt</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-04</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is a goroutine?</summary><div class="answer">
+    <p><b>Short answer:</b> a function running on its own, alongside other code, started with <code>go f()</code>; the Go runtime manages it, and it's very cheap.</p>
+    <p>A lightweight thread of execution managed by the Go runtime, started with the <code>go</code> keyword before a function call. It runs concurrently with the caller, which continues immediately. Goroutines start with small stacks of a few KB that grow on demand, so creating thousands is cheap. The runtime schedules them onto a small number of OS threads.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How is a goroutine different from an OS thread?</summary><div class="answer">
+    <p><b>Short answer:</b> it starts with a few KB of stack instead of megabytes, and the Go runtime switches between goroutines much faster than the OS switches threads.</p>
+    <p>Threads are created and scheduled by the kernel, with large fixed stacks (often 1–8 MB) and relatively expensive context switches. Goroutines are created and scheduled by the Go runtime in user space, start with a few KB of stack that grows and shrinks, and switch in nanoseconds. Many goroutines are multiplexed onto few threads (M:N), and a blocked goroutine doesn't block its thread for other goroutines.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What happens to running goroutines when <code>main</code> returns?</summary><div class="answer">
+    <p><b>Short answer:</b> they're stopped immediately, wherever they are; <code>main</code> doesn't wait for them.</p>
+    <p>The program exits and all other goroutines are terminated immediately: no deferred calls run in them and no cleanup happens. That's why you must wait for goroutines whose work matters, with a <code>WaitGroup</code>, channels or errgroup, and in servers wait for in-flight work during graceful shutdown.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you wait for several goroutines to finish?</summary><div class="answer">
+    <p><b>Short answer:</b> with a <code>sync.WaitGroup</code> (<code>Add</code>, <code>Done</code>, <code>Wait</code>, or <code>wg.Go</code>), or by receiving one result per goroutine from a channel.</p>
+    <p>Use <code>sync.WaitGroup</code>: <code>wg.Add(1)</code> before starting each goroutine, <code>defer wg.Done()</code> inside it, and <code>wg.Wait()</code> in the caller. Since Go 1.25, <code>wg.Go(func(){…})</code> does the Add, the go statement and Done in one call. Alternatively each goroutine sends its result on a channel and the caller receives exactly N values. errgroup adds error propagation and cancellation.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What's the difference between concurrency and parallelism?</summary><div class="answer">
+    <p><b>Short answer:</b> concurrency is arranging work as independent tasks; parallelism is actually running tasks at the same moment on several cores.</p>
+    <p>Concurrency is about <em>structure</em>: composing a program from independently executing tasks that may overlap in time. Parallelism is about <em>execution</em>: tasks literally running at the same instant on multiple cores. A concurrent program can run on one core (interleaved), and it becomes parallel when the hardware and <code>GOMAXPROCS</code> allow. Rob Pike's phrase: "concurrency is dealing with lots of things at once; parallelism is doing lots of things at once."</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why must <code>wg.Add</code> be called before the <code>go</code> statement?</summary><div class="answer">
+    <p><b>Short answer:</b> because otherwise <code>Wait</code> might run before <code>Add</code> and return too early.</p>
+    <p>If <code>Add</code> runs inside the new goroutine, <code>Wait</code> in the caller might execute first, see a counter of zero, and return before the goroutine has registered, which is a race. Adding before starting guarantees the counter is positive when <code>Wait</code> runs. <code>wg.Go</code> removes the possibility entirely.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What changed with loop variables and goroutines in Go 1.22?</summary><div class="answer">
+    <p><b>Short answer:</b> each loop round now has its own variable, so goroutines started in a loop see the right value.</p>
+    <p>Before 1.22, a <code>for</code> loop had one variable reused across iterations, so goroutines or closures capturing it often all saw the final value. The usual fix was <code>v := v</code> inside the loop. From Go 1.22 (in modules with <code>go 1.22</code> or later in <code>go.mod</code>), each iteration creates a fresh variable, so capturing it in a goroutine works as you'd expect. Knowing the old behavior still matters when reading older code.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you return a value or an error from a goroutine?</summary><div class="answer">
+    <p><b>Short answer:</b> send it on a channel, or write it into the goroutine's own slot of a slice the caller reads after waiting.</p>
+    <p>A goroutine has no return value you can read. Common options: send the result on a channel (<code>results &lt;- r</code>, often a struct with a value and an error); write into a pre-allocated slice slot owned only by that goroutine (indexed by the loop counter); append to a shared slice under a mutex; or use errgroup, whose <code>Wait</code> returns the first error. Don't read shared variables without synchronization.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Is it a problem to start a goroutine per request or per item?</summary><div class="answer">
+    <p><b>Short answer:</b> per request is normal; per item without a limit can run out of memory or flood other systems, so cap it with a worker pool or a semaphore.</p>
+    <p>Per request is the standard model: <code>net/http</code> runs each connection in its own goroutine. Per item <em>without a bound</em> is risky: a 1-million-row import spawning 1 million goroutines that each open a DB connection will exhaust memory or the connection pool, or overwhelm downstream services. Bound the concurrency with a worker pool, a semaphore channel or <code>errgroup.SetLimit</code>, sized to what the slowest dependency can handle.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do goroutine stacks grow?</summary><div class="answer">
+    <p><b>Short answer:</b> they start small, and when one runs out of space the runtime copies it to a stack twice the size; stacks can shrink again later.</p>
+    <p>Every function prologue checks whether there's enough stack space. If not, the runtime allocates a larger stack (typically double), copies the existing frames over, and adjusts pointers into the stack. Go uses contiguous stacks, having replaced the older segmented stacks that caused a "hot split" problem. Stacks can also shrink during GC when much of the space is unused. This is why Go can't let C code hold pointers into goroutine stacks, and why a deep recursion costs some copying as it grows. The runtime also adapts the starting stack size based on observed average usage.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you shut down a server without losing in-flight goroutine work?</summary><div class="answer">
+    <p><b>Short answer:</b> stop taking new work, signal goroutines to finish through a context, wait for them with a WaitGroup, and give up after a deadline.</p>
+    <p>Catch SIGTERM with <code>signal.NotifyContext</code>, stop accepting new work (<code>http.Server.Shutdown(ctx)</code> stops the listener and waits for active requests), cancel a root context so background workers stop taking new jobs, then wait for them on a WaitGroup with a deadline (a context with timeout), and finally close shared resources like DB pools and flush logs. Kubernetes gives a grace period (30s by default), so the shutdown deadline must fit inside it. Work that can't finish in time should be resumable or idempotent (outbox pattern, job queues with acknowledgements).</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What does <code>GOMAXPROCS</code> control, and why does it matter in containers?</summary><div class="answer">
+    <p><b>Short answer:</b> how many OS threads can run Go code at the same moment; in containers it should match the CPU limit, which Go 1.25+ does automatically.</p>
+    <p><code>GOMAXPROCS</code> sets how many OS threads can execute Go code simultaneously (the number of Ps in the scheduler). It doesn't limit goroutines, and threads blocked in syscalls don't count. It defaults to the number of usable CPUs. Historically, in a container with a CPU limit of 2 on a 64-core node, Go would still use 64, causing CFS throttling and latency spikes, and people used <code>automaxprocs</code>. Since Go 1.25 the runtime considers the cgroup CPU limit by default and updates it if the limit changes (<code>runtime.SetDefaultGOMAXPROCS</code> restores that behavior after a manual override). Topic 30 covers the scheduler in depth.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>go f()</code> starts a goroutine and returns immediately. Arguments are evaluated first.</li>
+    <li>Goroutines are cheap (KB stacks, user-space scheduling, M:N onto threads).</li>
+    <li>When main returns, the program ends: wait for work that matters with <code>WaitGroup</code>, <code>wg.Go</code> or channels.</li>
+    <li>Return results through channels, owned slice slots, or mutex-protected state.</li>
+    <li>Bound concurrency for per-item work, and know how every goroutine ends.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex36">Parallel sum</a></p>
+</section>
+</main>
+</body>
+</html>

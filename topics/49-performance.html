@@ -1,0 +1,639 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Performance Tuning · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/escape-alloc.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="49-performance">
+<main class="topic">
+<header>
+  <p class="kicker">Part 8, topic 49</p>
+  <h1>Performance Tuning</h1>
+  <p class="lede">Go is fast by default. When it isn't fast enough, the cause is usually one of a few things: too many allocations, too much copying, goroutines fighting over a lock, or waiting on I/O. This topic covers the workflow (measure, find, fix, prove) and the techniques that come up again and again, with real numbers from this machine.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>The workflow: measure before you change anything</h3>
+  <ol>
+    <li><strong>Set the goal</strong> in terms users feel: p99 under 100 ms at 2,000 requests a second, or memory under 512 MB.</li>
+    <li><strong>Measure in conditions like production:</strong> metrics (Topic 47), load tests, and <code>pprof</code> CPU, heap, allocs, block and mutex profiles (Topic 32).</li>
+    <li><strong>Find the biggest cost</strong> in the profile. Speeding up a function that takes 2% of the time gains at most 2%.</li>
+    <li><strong>Write a benchmark</strong> that shows the problem, change one thing, and compare with <code>benchstat</code> over several runs (<code>-count=10</code>).</li>
+    <li><strong>Keep the win:</strong> an allocation test (<code>testing.AllocsPerRun</code>) or a benchmark in CI stops it getting slow again.</li>
+  </ol>
+  <aside class="hook"><p>Optimizing without a profile is a doctor operating without an X-ray. You might fix something, but probably not what hurts. The profile shows where the time actually goes; my guess for this topic was JSON encoding, and the profile said garbage collection.</p><p><b>Remember:</b> Benchmark, profile, fix the biggest thing, benchmark again.</p></aside>
+
+  <h3>Why allocations matter</h3>
+  <ul>
+    <li><strong>Escape analysis</strong> decides, when compiling, whether a value can live on the goroutine's stack (free to throw away) or must go on the heap (allocated, then tracked and freed by the GC). See its decisions with <code>go build -gcflags=-m</code>.</li>
+    <li>Things that often escape: returning a pointer to a local variable, storing pointers in long-lived structures, values turned into interfaces (sometimes), closures that capture variables living past the call, and slices whose size isn't known when compiling.</li>
+    <li>The GC runs alongside your code with short pauses, but its CPU cost grows with the <em>allocation rate</em> (how fast you allocate). Fewer allocations mean fewer GC cycles and steadier response times.</li>
+    <li><strong>GC settings:</strong> <code>GOGC</code> (default 100: collect when the heap has grown 100% over the live heap) and <code>GOMEMLIMIT</code> (a soft memory limit, ideal in containers: set it to around 90% of the container's limit). Make less garbage before you change settings.</li>
+  </ul>
+  <aside class="hook"><p>Every allocation is a plate the dishwasher (the garbage collector) must wash later. One request that dirties a thousand plates keeps the dishwasher running all day, even if the cooking itself was quick.</p><p><b>Remember:</b> Fewer bytes allocated means less GC work: copy only what you need.</p></aside>
+
+  <h3>Techniques that pay off</h3>
+  <table>
+    <tr><th>Technique</th><th>When</th></tr>
+    <tr><td>Allocate the size up front: <code>make([]T, 0, n)</code>, <code>make(map[K]V, n)</code>, <code>strings.Builder.Grow</code></td><td>You know (or can guess) the final size</td></tr>
+    <tr><td>Avoid <code>+=</code> on strings in loops</td><td>Building output piece by piece</td></tr>
+    <tr><td>Return small structs as values, not pointers</td><td>Short-lived data, so it stays on the stack</td></tr>
+    <tr><td><code>sync.Pool</code> for temporary buffers</td><td>Busy code that keeps allocating the same kind of object</td></tr>
+    <tr><td>Stream instead of loading everything (<code>io.Reader</code>, <code>json.Decoder</code>)</td><td>Large files and request bodies (Topic 51)</td></tr>
+    <tr><td>Less fighting over locks: split the data into shards, <code>RWMutex</code>, atomics, or work per goroutine then combine</td><td>The mutex profile shows goroutines waiting</td></tr>
+    <tr><td>Batch I/O: buffered writers, bulk inserts, pipelining</td><td>Many small writes or trips to the database</td></tr>
+    <tr><td>Order struct fields largest first</td><td>Millions of structs in memory</td></tr>
+    <tr><td>Profile-guided optimization: put <code>default.pgo</code> in the main package</td><td>A few percent of CPU for free, from a production CPU profile</td></tr>
+  </table>
+  <p>Readability comes first. Most code isn't busy enough to matter, and these techniques belong where a profile points, not everywhere.</p>
+
+  <aside class="js-note"><b>In JS →</b> V8 also has a garbage collector and hidden "allocation costs", but you rarely control how memory is laid out. Go lets you see and decide: values versus pointers, stack versus heap (through escape analysis), slices allocated up front, struct layout. The habit to bring from JS is the same: measure first (Chrome DevTools ↔ pprof).</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: stack, heap and the garbage collector</h2>
+  <div class="anim" data-anim="escape-alloc" aria-label="Animation of a value staying on the stack versus escaping to the heap and being collected by the GC"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Halving the p99 of a JSON event ingester</h3>
+    <p>An analytics service accepted batches of click events. At peak, p99 hit 400 ms and the pods used 4 GB. CPU profiles showed 35% of the time in the garbage collector (<code>runtime.gcBgMarkWorker</code>, <code>mallocgc</code>).</p>
+    <ul>
+      <li>The <code>-sample_index=alloc_space</code> heap profile pointed at three places: reading each body with <code>io.ReadAll</code>, building a <code>[]Event</code> with <code>append</code> and no capacity, and making a cache key with <code>fmt.Sprintf</code> for every event.</li>
+      <li>The fixes: decode with <code>json.NewDecoder(r.Body)</code>, allocate up front using the batch-size header, pool the buffers used per request, and build keys in a reused byte buffer. Each fix was benchmarked with <code>-benchmem</code> and compared with benchstat.</li>
+      <li><code>GOMEMLIMIT</code> was set to 90% of the container's limit.</li>
+      <li>Allocations per batch dropped by 80%, GC CPU went from 35% to 8%, p99 went from 400 ms to 160 ms, and the service needed half the pods.</li>
+      <li>An <code>AllocsPerRun</code> test now guards the busy path in CI.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Allocations, measured</h3>
+  <figure class="code" data-src="49-performance/allocs/allocs.go"><pre><code class="language-go">// Package allocs pairs common code with its lower-allocation version.
+// Fewer allocations means less GC work, usually the biggest Go perf win.
+package allocs
+
+import &#34;strings&#34;
+
+// JoinNaive builds a string with +=, copying the whole string each time.
+func JoinNaive(parts []string) string {
+	s := &#34;&#34;
+	for i, p := range parts {
+		if i &gt; 0 {
+			s += &#34;,&#34;
+		}
+		s += p
+	}
+	return s
+}
+
+// JoinBuilder sizes one buffer up front and writes into it.
+func JoinBuilder(parts []string) string {
+	n := len(parts)
+	for _, p := range parts {
+		n += len(p)
+	}
+	var b strings.Builder
+	b.Grow(n)
+	for i, p := range parts {
+		if i &gt; 0 {
+			b.WriteByte(&#39;,&#39;)
+		}
+		b.WriteString(p)
+	}
+	return b.String()
+}
+
+// SquaresAppend grows the slice as it goes: several reallocations.
+func SquaresAppend(n int) []int {
+	var out []int
+	for i := range n {
+		out = append(out, i*i)
+	}
+	return out
+}
+
+// SquaresPrealloc allocates exactly once.
+func SquaresPrealloc(n int) []int {
+	out := make([]int, 0, n)
+	for i := range n {
+		out = append(out, i*i)
+	}
+	return out
+}
+
+// CountNoHint lets the map grow and rehash as it fills.
+func CountNoHint(words []string) map[string]int {
+	m := map[string]int{}
+	for _, w := range words {
+		m[w]++
+	}
+	return m
+}
+
+// CountHint tells make how many keys to expect.
+func CountHint(words []string) map[string]int {
+	m := make(map[string]int, len(words))
+	for _, w := range words {
+		m[w]++
+	}
+	return m
+}
+
+type Point struct{ X, Y int }
+
+// NewPoint returns a pointer, so the Point escapes to the heap.
+func NewPoint(x, y int) *Point { return &amp;Point{x, y} }
+
+// MakePoint returns a value, which stays on the caller&#39;s stack.
+func MakePoint(x, y int) Point { return Point{x, y} }
+</code></pre></figure>
+  <figure class="code" data-src="49-performance/allocs/allocs_test.go"><pre><code class="language-go">package allocs
+
+import (
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+var parts = []string{&#34;alpha&#34;, &#34;beta&#34;, &#34;gamma&#34;, &#34;delta&#34;, &#34;epsilon&#34;, &#34;zeta&#34;, &#34;eta&#34;, &#34;theta&#34;}
+
+var sinkS string
+var sinkI []int
+var sinkP *Point
+var sinkV Point
+var sinkM map[string]int
+
+var words = func() []string {
+	w := make([]string, 500)
+	for i := range w {
+		w[i] = strings.Repeat(&#34;x&#34;, i%7+1) + string(rune(&#39;a&#39;+i%26))
+	}
+	return w
+}()
+
+// testing.AllocsPerRun counts heap allocations per call: unlike timings,
+// it&#39;s deterministic, so it makes a stable regression test.
+func TestAllocations(t *testing.T) {
+	tests := []struct {
+		name    string
+		fn      func()
+		atMost  float64
+		atLeast float64
+	}{
+		{&#34;JoinNaive&#34;, func() { sinkS = JoinNaive(parts) }, 100, 5},
+		{&#34;JoinBuilder&#34;, func() { sinkS = JoinBuilder(parts) }, 1, 0},
+		{&#34;SquaresAppend&#34;, func() { sinkI = SquaresAppend(1000) }, 100, 5},
+		{&#34;SquaresPrealloc&#34;, func() { sinkI = SquaresPrealloc(1000) }, 1, 1},
+		{&#34;CountNoHint&#34;, func() { sinkM = CountNoHint(words) }, 100, 5},
+		{&#34;CountHint&#34;, func() { sinkM = CountHint(words) }, 4, 1},
+		{&#34;NewPoint (escapes)&#34;, func() { sinkP = NewPoint(1, 2) }, 1, 1},
+		{&#34;MakePoint (stack)&#34;, func() { sinkV = MakePoint(1, 2) }, 0, 0},
+	}
+	for _, tt := range tests {
+		got := testing.AllocsPerRun(100, tt.fn)
+		t.Logf(&#34;%-20s %2.0f allocs/op&#34;, tt.name, got)
+		if got &gt; tt.atMost || got &lt; tt.atLeast {
+			t.Errorf(&#34;%s: %v allocs/op, want between %v and %v&#34;, tt.name, got, tt.atLeast, tt.atMost)
+		}
+	}
+}
+
+func TestSameResults(t *testing.T) {
+	if JoinNaive(parts) != JoinBuilder(parts) {
+		t.Error(&#34;joins differ&#34;)
+	}
+	if len(CountNoHint(words)) != len(CountHint(words)) {
+		t.Error(&#34;counts differ&#34;)
+	}
+	a, b := SquaresAppend(50), SquaresPrealloc(50)
+	for i := range a {
+		if a[i] != b[i] {
+			t.Fatal(&#34;squares differ&#34;)
+		}
+	}
+}
+
+// Benchmarks for timings (run with: go test -bench . -benchmem).
+func BenchmarkJoinNaive(b *testing.B) {
+	for b.Loop() {
+		sinkS = JoinNaive(parts)
+	}
+}
+
+func BenchmarkJoinBuilder(b *testing.B) {
+	for b.Loop() {
+		sinkS = JoinBuilder(parts)
+	}
+}
+
+func BenchmarkSquaresAppend(b *testing.B) {
+	for b.Loop() {
+		sinkI = SquaresAppend(1000)
+	}
+}
+
+func BenchmarkSquaresPrealloc(b *testing.B) {
+	for b.Loop() {
+		sinkI = SquaresPrealloc(1000)
+	}
+}
+</code></pre><pre class="output" data-test="49-performance/allocs">=== RUN   TestAllocations
+    allocs_test.go:44: JoinNaive            14 allocs/op
+    allocs_test.go:44: JoinBuilder           1 allocs/op
+    allocs_test.go:44: SquaresAppend         9 allocs/op
+    allocs_test.go:44: SquaresPrealloc       1 allocs/op
+    allocs_test.go:44: CountNoHint          13 allocs/op
+    allocs_test.go:44: CountHint             4 allocs/op
+    allocs_test.go:44: NewPoint (escapes)    1 allocs/op
+    allocs_test.go:44: MakePoint (stack)     0 allocs/op
+--- PASS: TestAllocations
+=== RUN   TestSameResults
+--- PASS: TestSameResults
+PASS
+ok  	goguide/49-performance/allocs</pre></figure>
+  <p><code>testing.AllocsPerRun</code> counts allocations. Unlike timings, they're the same on every run, which makes them a reliable test against slowdowns. One surprise while writing this example: <code>fmt.Sprintf("%s-%d", p, n)</code> measured 1 allocation here, and <code>p + "-" + strconv.Itoa(n)</code> measured 2. The "obviously faster" version wasn't, which is why you measure instead of guessing.</p>
+
+  <h3>Benchmarks: time and memory per call</h3>
+  <figure class="code"><pre class="output">$ go test -run '^$' -bench . -benchmem ./49-performance/allocs
+goos: darwin
+goarch: arm64
+pkg: goguide/49-performance/allocs
+cpu: Apple M4
+BenchmarkJoinNaive-10          	 6044150	       194.1 ns/op	     424 B/op	      14 allocs/op
+BenchmarkJoinBuilder-10        	32210622	        37.57 ns/op	      48 B/op	       1 allocs/op
+BenchmarkSquaresAppend-10      	  668121	      1768 ns/op	   25208 B/op	      12 allocs/op
+BenchmarkSquaresPrealloc-10    	 1698632	       708.5 ns/op	    8192 B/op	       1 allocs/op
+PASS
+ok  	goguide/49-performance/allocs	4.864s</pre></figure>
+  <p>This is a real run on this machine, shown exactly as captured (timings differ on every machine and every run). Fewer allocations gave big speedups: joining with a builder is about 5× faster, and allocating up front about 2.5× faster. The benchmark counted 12 allocations for <code>SquaresAppend</code>, where <code>AllocsPerRun</code> above counted 9. Each place a function is called from is compiled separately, so exact counts can differ. What to read is the comparison: many versus one.</p>
+
+  <h3>Escape analysis: what goes to the heap</h3>
+  <figure class="code"><pre class="output">$ go build -gcflags=-m ./49-performance/allocs   # selected lines
+49-performance/allocs/allocs.go:75:6: can inline NewPoint
+49-performance/allocs/allocs.go:78:6: can inline MakePoint
+49-performance/allocs/allocs.go:8:16: leaking param: parts to result ~r0 level=1
+49-performance/allocs/allocs.go:20:18: parts does not escape
+49-performance/allocs/allocs.go:40:15: append escapes to heap
+49-performance/allocs/allocs.go:47:13: make([]int, 0, n) escapes to heap
+49-performance/allocs/allocs.go:75:41: &amp;Point{...} escapes to heap</pre></figure>
+  <p><code>&amp;Point{...} escapes to heap</code> is <code>NewPoint</code>'s 1 allocation. <code>MakePoint</code> has no escape line, so it allocates nothing. <code>make([]int, 0, n)</code> escapes because the slice is returned and its size isn't a constant.</p>
+
+  <h3>Reusing buffers with sync.Pool</h3>
+  <figure class="code" data-src="49-performance/pool/main.go"><pre><code class="language-go">// sync.Pool reuses temporary objects (here, buffers) across requests, so
+// a hot path stops allocating a fresh one each time. Objects in a pool can
+// be dropped at any GC, so it&#39;s a cache, never a place to keep state.
+package main
+
+import (
+	&#34;bytes&#34;
+	&#34;fmt&#34;
+	&#34;strconv&#34;
+	&#34;sync&#34;
+	&#34;testing&#34;
+)
+
+type Event struct {
+	ID    int
+	Kind  string
+	Short string
+}
+
+var bufPool = sync.Pool{
+	New: func() any { return new(bytes.Buffer) },
+}
+
+func render(buf *bytes.Buffer, e Event) {
+	buf.WriteString(`{&#34;id&#34;:`)
+	buf.WriteString(strconv.Itoa(e.ID))
+	buf.WriteString(`,&#34;kind&#34;:&#34;`)
+	buf.WriteString(e.Kind)
+	buf.WriteString(`&#34;,&#34;short&#34;:&#34;`)
+	buf.WriteString(e.Short)
+	buf.WriteString(`&#34;}`)
+}
+
+var out []byte // where the bytes go (a socket, a file) in real code
+
+// writeFresh allocates a new buffer (and grows it) for every event.
+func writeFresh(e Event) {
+	buf := new(bytes.Buffer)
+	render(buf, e)
+	out = append(out[:0], buf.Bytes()...)
+}
+
+// writePooled borrows a buffer, resets it, and puts it back when done.
+func writePooled(e Event) {
+	buf := bufPool.Get().(*bytes.Buffer)
+	buf.Reset() // a pooled object still holds its last user&#39;s data
+	render(buf, e)
+	out = append(out[:0], buf.Bytes()...)
+	bufPool.Put(buf) // only after we&#39;re done: never use buf after Put
+}
+
+func main() {
+	e := Event{ID: 42, Kind: &#34;click&#34;, Short: &#34;abc123&#34;}
+	writeFresh(e)
+	a := string(out)
+	writePooled(e)
+	fmt.Println(&#34;output:&#34;, string(out))
+	fmt.Println(&#34;same output:&#34;, a == string(out))
+
+	out = make([]byte, 0, 256)
+	fresh := testing.AllocsPerRun(1000, func() { writeFresh(e) })
+	pooled := testing.AllocsPerRun(1000, func() { writePooled(e) })
+	fmt.Printf(&#34;fresh: %.0f allocs per event, pooled: %.0f\n&#34;, fresh, pooled)
+}
+</code></pre><pre class="output" data-run="49-performance/pool">output: {&#34;id&#34;:42,&#34;kind&#34;:&#34;click&#34;,&#34;short&#34;:&#34;abc123&#34;}
+same output: true
+fresh: 1 allocs per event, pooled: 0</pre></figure>
+
+  <h3>Struct layout and padding</h3>
+  <figure class="code" data-src="49-performance/layout/main.go"><pre><code class="language-go">// Field order changes struct size: the compiler pads fields to their
+// alignment. Ordering fields from largest to smallest removes the padding,
+// which matters when you hold millions of these in a slice or cache.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;unsafe&#34;
+)
+
+// Padded wastes space: each small field before a big one gets padded.
+type Padded struct {
+	Active  bool    // 1 byte, then 7 bytes padding
+	Clicks  int64   // 8
+	Premium bool    // 1 byte, then 3 bytes padding
+	Region  int32   // 4
+	Deleted bool    // 1 byte, then 7 bytes padding
+	Score   float64 // 8
+}
+
+// Packed holds the same fields, largest first.
+type Packed struct {
+	Clicks  int64
+	Score   float64
+	Region  int32
+	Active  bool
+	Premium bool
+	Deleted bool
+}
+
+func main() {
+	var p Padded
+	var q Packed
+	fmt.Printf(&#34;Padded: %2d bytes (offsets: Active %d, Clicks %d, Premium %d, Region %d, Deleted %d, Score %d)\n&#34;,
+		unsafe.Sizeof(p), unsafe.Offsetof(p.Active), unsafe.Offsetof(p.Clicks), unsafe.Offsetof(p.Premium),
+		unsafe.Offsetof(p.Region), unsafe.Offsetof(p.Deleted), unsafe.Offsetof(p.Score))
+	fmt.Printf(&#34;Packed: %2d bytes (offsets: Clicks %d, Score %d, Region %d, Active %d, Premium %d, Deleted %d)\n&#34;,
+		unsafe.Sizeof(q), unsafe.Offsetof(q.Clicks), unsafe.Offsetof(q.Score), unsafe.Offsetof(q.Region),
+		unsafe.Offsetof(q.Active), unsafe.Offsetof(q.Premium), unsafe.Offsetof(q.Deleted))
+
+	const n = 10_000_000
+	saved := (unsafe.Sizeof(p) - unsafe.Sizeof(q)) * n
+	fmt.Printf(&#34;for %d items in a slice: %d MB vs %d MB (%d MB saved)\n&#34;,
+		n, unsafe.Sizeof(p)*n&gt;&gt;20, unsafe.Sizeof(q)*n&gt;&gt;20, saved&gt;&gt;20)
+
+	// A slice header is 3 words; an interface is 2; a string is 2.
+	fmt.Println(&#34;[]int:&#34;, unsafe.Sizeof([]int{}), &#34;string:&#34;, unsafe.Sizeof(&#34;&#34;), &#34;any:&#34;, unsafe.Sizeof(any(nil)), &#34;bytes (64-bit)&#34;)
+}
+</code></pre><pre class="output" data-run="49-performance/layout">Padded: 40 bytes (offsets: Active 0, Clicks 8, Premium 16, Region 20, Deleted 24, Score 32)
+Packed: 24 bytes (offsets: Clicks 0, Score 8, Region 16, Active 20, Premium 21, Deleted 22)
+for 10000000 items in a slice: 381 MB vs 228 MB (152 MB saved)
+[]int: 24 string: 16 any: 16 bytes (64-bit)</pre></figure>
+  <p>The <code>fieldalignment</code> checker (in <code>golang.org/x/tools</code>) finds these for you. Only reorder structs that are busy and numerous. For everything else, keeping fields in a logical order reads better.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Optimizing without a profile</strong><p>Gut feelings about Go performance are often wrong (see the Sprintf result above). Profile, benchmark, compare with benchstat, and keep only changes that measurably help.</p></div>
+  <div class="gotcha"><strong>Benchmarks the compiler optimizes away</strong><p>If a result is never used, the compiler may delete the work. Use <code>b.Loop()</code> (Go 1.24), which keeps the loop body from being optimized away, or store results in a package-level "sink" variable.</p></div>
+  <div class="gotcha"><strong>Misusing sync.Pool</strong><p>Pooled objects can disappear at any GC, still hold old data until you reset them, and must not be used after <code>Put</code>. Don't pool huge buffers that are rarely needed, or memory stays high.</p></div>
+  <div class="gotcha"><strong>Small pieces keeping big memory alive</strong><p>A small slice of a big array (or a substring of a huge string) keeps the whole underlying array alive. Copy out what you keep (<code>strings.Clone</code>, <code>slices.Clone</code>).</p></div>
+  <div class="gotcha"><strong>Pointers everywhere</strong><p>Using <code>*T</code> "for performance" often makes things slower: more heap allocations, and more for the GC to scan. Small structs are cheap to copy.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Customers browse the catalog page by page, so <code>GET /v1/products</code> is the busiest endpoint. Measure it, find out where the time goes, and fix the biggest cost.</p>
+  <ol class="build-files">
+    <li>Add <code>httpapi/bench_test.go</code>: page 6 of a 5,000-product catalog through the whole API:
+      <figure class="code" data-src="shop/part-08/httpapi/bench_test.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;fmt&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/memstore&#34;
+	&#34;github.com/you/dukaan/money&#34;
+	&#34;github.com/you/dukaan/payment&#34;
+)
+
+// BenchmarkListProducts asks for page 6 of a 5,000-product catalog, the
+// way a customer browsing the shop does.
+func BenchmarkListProducts(b *testing.B) {
+	items := make([]catalog.Product, 5000)
+	for i := range items {
+		items[i] = catalog.Product{SKU: fmt.Sprintf(&#34;SKU-%05d&#34;, i), Name: &#34;Product&#34;, Category: &#34;Pantry&#34;, Price: money.Paise(1000 + i), Stock: 10}
+	}
+	store := memstore.New(items...)
+	h := New(&amp;checkout.Service{Store: store, Payments: &amp;payment.Fake{}}, store, slog.New(slog.DiscardHandler), nil)
+	req := httptest.NewRequest(&#34;GET&#34;, &#34;/v1/products?offset=100&amp;limit=20&#34;, nil)
+	b.ReportAllocs()
+	for b.Loop() {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			b.Fatal(w.Code)
+		}
+	}
+}
+</code></pre></figure></li>
+    <li>Run it six times with a CPU profile. My numbers (yours will differ; compare on one machine):
+      <figure class="code"><pre><code class="language-sh">$ go test -run &#x27;^$&#x27; -bench ListProducts -benchmem -count=6 -cpuprofile cpu.out ./httpapi
+BenchmarkListProducts-10   1882   637343 ns/op   1415068 B/op   102 allocs/op
+…
+$ go tool pprof -top -cum httpapi.test cpu.out
+      flat  flat%   sum%        cum   cum%
+         0     0%     0%      7.13s 74.35%  runtime.systemstack
+         0     0%     0%      4.18s 43.59%  runtime.startTheWorldWithSema
+         0     0% 43.38%      4.15s 43.27%  runtime.gcStart.func4
+…
+         0     0% 60.38%      1.39s 14.49%  github.com/you/dukaan/httpapi.(*api).listProducts
+      0.06s  0.63% …     1.39s 14.49%  github.com/you/dukaan/memstore.(*Store).sorted</code></pre></figure></li>
+    <li>Read it: three quarters of the time is the garbage collector, not our code. Each request allocates 1.4 MB, because <code>sorted</code> copies all 5,000 products (and sorts their SKUs) to return 20. The fix: keep a sorted list of SKUs, and copy only the products on the page. First a test that a product added later still shows up, in order. Add <code>memstore/list_test.go</code>:
+      <figure class="code" data-src="shop/part-08/memstore/list_test.go"><pre><code class="language-go">package memstore
+
+import (
+	&#34;context&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+)
+
+// Topic 49 keeps a sorted SKU index so a page doesn&#39;t copy the catalog.
+// A product added later must land in the index, in SKU order.
+func TestListAfterUpsert(t *testing.T) {
+	ctx := context.Background()
+	s := New(catalog.Product{SKU: &#34;MUG-02&#34;, Name: &#34;Steel mug&#34;, Price: 19900, Stock: 1})
+	s.UpsertProduct(ctx, catalog.Product{SKU: &#34;TEA-01&#34;, Name: &#34;Assam tea&#34;, Price: 25000, Stock: 5})
+	s.UpsertProduct(ctx, catalog.Product{SKU: &#34;JAR-03&#34;, Name: &#34;Glass jar&#34;, Price: 1250, Stock: 9})
+	s.UpsertProduct(ctx, catalog.Product{SKU: &#34;MUG-02&#34;, Name: &#34;Steel mug (new)&#34;, Price: 19900, Stock: 1}) // an update, not a new SKU
+	p, _ := s.ListProducts(ctx, 0, 10)
+	var got []string
+	for _, prod := range p.Items {
+		got = append(got, prod.SKU+&#34; &#34;+prod.Name)
+	}
+	want := []string{&#34;JAR-03 Glass jar&#34;, &#34;MUG-02 Steel mug (new)&#34;, &#34;TEA-01 Assam tea&#34;}
+	if p.Total != 3 || len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Errorf(&#34;list = %q (total %d), want %q&#34;, got, p.Total, want)
+	}
+	n := 0
+	for range s.All() {
+		n++
+	}
+	if n != 3 {
+		t.Errorf(&#34;All yielded %d products, want 3&#34;, n)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-08/memstore" data-test-run="TestListAfterUpsert">=== RUN   TestListAfterUpsert
+--- PASS: TestListAfterUpsert
+PASS
+ok  	github.com/you/dukaan/memstore</pre></figure></li>
+    <li>In <code>memstore/memstore.go</code>, add the index, build it in <code>New</code>, and replace <code>ListProducts</code> and <code>sorted</code>:
+      <figure class="code" data-in="shop/part-08/memstore/memstore.go"><pre><code class="language-go">	orders   map[string]order.Order
+	skus     []string // every SKU, kept sorted: a page needs no sort and no full copy (Topic 49)
+// ...
+		s.products[p.SKU] = p
+	}
+	s.skus = slices.Sorted(maps.Keys(s.products))
+	return s
+// ...
+// ListProducts returns one page of products in SKU order. It copies
+// only the products on the page: the SKU index is already sorted.
+func (s *Store) ListProducts(ctx context.Context, offset, limit int) (page.Page[catalog.Product], error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	skus := page.Of(s.skus, offset, limit) // a page of SKUs; nothing copied yet
+	out := page.Page[catalog.Product]{Items: make([]catalog.Product, len(skus.Items)), Offset: skus.Offset, Limit: skus.Limit, Total: skus.Total}
+	for i, sku := range skus.Items {
+		out.Items[i] = s.products[sku]
+	}
+	return out, nil
+}
+
+// sorted returns a copy of every product in SKU order.
+func (s *Store) sorted() []catalog.Product {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]catalog.Product, len(s.skus))
+	for i, sku := range s.skus {
+		out[i] = s.products[sku]
+	}
+	return out
+}
+</code></pre></figure></li>
+    <li>A new SKU joins the index in <code>UpsertProduct</code> (<code>memstore/admin.go</code>). <code>slices.BinarySearch</code> finds its place:
+      <figure class="code" data-in="shop/part-08/memstore/admin.go"><pre><code class="language-go">&quot;slices&quot;
+// ...
+	defer s.mu.Unlock()
+	if _, ok := s.products[p.SKU]; !ok { // a new SKU joins the sorted index (Topic 49)
+		i, _ := slices.BinarySearch(s.skus, p.SKU)
+		s.skus = slices.Insert(s.skus, i, p.SKU)
+	}
+	s.products[p.SKU] = p
+</code></pre></figure></li>
+    <li>Benchmark again. When I took the <code>slices.Insert</code> line out, <code>TestListAfterUpsert</code> failed; with it, every test passes and:
+      <figure class="code"><pre><code class="language-sh">$ go test -run &#x27;^$&#x27; -bench ListProducts -benchmem -count=6 ./httpapi
+BenchmarkListProducts-10   171644     6983 ns/op      8330 B/op    59 allocs/op
+…</code></pre></figure></li>
+  </ol>
+  <p>About 90 times faster, and 170 times less memory per request, from one profile and a few lines. The Postgres store never had this problem: <code>LIMIT</code> and <code>OFFSET</code> run in the database, on the primary key's index. That's Part 8: the shop builds into a small image, reports metrics, has CI, and its busiest endpoint is measured. Part 9 adds an admin command-line tool and Kubernetes manifests.</p>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-08</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How do you find out why a Go program is slow?</summary><div class="answer">
+    <p><b>Short answer:</b> measure first: check metrics, take CPU and allocation profiles, find the biggest cost, then prove a fix with a benchmark.</p>
+    <p>Measure first. Check metrics to see what's slow (which endpoint, CPU or waiting), then profile with pprof: CPU profile for compute, heap and allocs profiles for memory and GC, block and mutex profiles for contention, and the execution tracer for scheduling and latency issues. Fix the biggest item, prove it with a benchmark (<code>-benchmem</code>, several runs, benchstat), and re-measure.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is the difference between stack and heap allocation in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> stack values are freed automatically when the function returns; heap values are allocated and later freed by the garbage collector, which costs more.</p>
+    <p>Each goroutine has a growable stack. Values that don't outlive their function can live there, and freeing them is free when the function returns. Values that must outlive the function (or whose size is unknown) are allocated on the heap, and the garbage collector later finds and frees them. You don't choose directly: the compiler's escape analysis decides, and <code>go build -gcflags=-m</code> shows its decisions.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why should you preallocate slices and maps when you can?</summary><div class="answer">
+    <p><b>Short answer:</b> it avoids repeated growing and copying, which saves allocations and time.</p>
+    <p>Appending past capacity allocates a bigger array and copies everything, repeatedly as the slice grows. Maps rehash as they grow. <code>make([]T, 0, n)</code> or <code>make(map[K]V, n)</code> does one allocation of the right size. In the example, preallocation went from 9–12 allocations to 1 and was about 2.5× faster.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What causes a value to escape to the heap?</summary><div class="answer">
+    <p><b>Short answer:</b> the compiler can't prove it isn't used after the function returns: returned pointers, values stored in long-lived places, some interface conversions and closures.</p>
+    <p>Returning a pointer to a local, storing a pointer in a heap object, global or channel, capture by a closure that outlives the frame, conversion to an interface when the compiler can't prove it stays local, sizes not known at compile time (<code>make([]T, n)</code> with variable n, unless small and local), and values too large for the stack. Calling functions that can't be inlined, with pointer parameters the compiler can't prove don't leak, also contributes.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you write a reliable Go benchmark?</summary><div class="answer">
+    <p><b>Short answer:</b> use <code>for b.Loop()</code> with <code>-benchmem</code>, run several times with <code>-count</code>, compare with <code>benchstat</code>, on a quiet machine.</p>
+    <p>Write <code>func BenchmarkX(b *testing.B)</code> with <code>for b.Loop() {...}</code> (Go 1.24, which also prevents dead-code elimination), keeping setup out of the loop (or <code>b.ResetTimer</code>). Run with <code>-benchmem</code> to see allocations, <code>-count=10</code> for several samples, on a quiet machine. Compare old and new with <code>benchstat</code>, which reports the delta and whether it's statistically significant. Use <code>b.ReportAllocs</code> and sub-benchmarks for input sizes.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What do GOGC and GOMEMLIMIT do?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>GOGC</code> sets how much the heap may grow before the next GC; <code>GOMEMLIMIT</code> is a soft cap on total memory, very useful in containers.</p>
+    <p><code>GOGC</code> sets how much the heap may grow over the live heap before the next GC: 100 means double. Higher means fewer GCs and more memory, and <code>off</code> disables it. <code>GOMEMLIMIT</code> (Go 1.19) is a soft memory limit: the GC works harder as the heap approaches it, which helps avoid OOM kills in containers. A common setup is GOMEMLIMIT at around 90% of the container limit with default GOGC. Reducing allocations is still better than tuning.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>When is sync.Pool appropriate, and what are its pitfalls?</summary><div class="answer">
+    <p><b>Short answer:</b> for short-lived objects reused often on busy paths; pooled objects can disappear at any GC, must be reset, and must not be used after <code>Put</code>.</p>
+    <p>For frequently allocated, short-lived, same-shaped temporary objects in hot paths: buffers, encoders, scratch structs. <code>fmt</code> and <code>encoding/json</code> use it internally. Pitfalls: objects can be dropped at any GC (it's not a cache for state), they must be reset before reuse, you must not use them after <code>Put</code>, and pooling objects of wildly varying size can hold lots of memory. Measure: if allocations didn't drop, remove it.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>A service's latency spikes every few seconds. How would you investigate?</summary><div class="answer">
+    <p><b>Short answer:</b> line the spikes up with GC, scheduling and lock metrics, take execution traces and profiles during a spike, and look for periodic jobs.</p>
+    <p>Correlate spikes with GC (GC pause and CPU metrics, <code>GODEBUG=gctrace=1</code>), CPU throttling in containers (cgroup throttling metrics, GOMAXPROCS versus CPU limit), lock contention (mutex and block profiles), and periodic jobs (cache refreshes, tickers, log rotation). Use the execution tracer (<code>runtime/trace</code> or <code>/debug/pprof/trace</code>) to see goroutine scheduling, GC phases and blocking during a spike. Typical fixes: cut allocation rate, set GOMEMLIMIT, fix GOMAXPROCS (automatic since Go 1.25), shard a hot lock, or spread out periodic work.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you reduce lock contention on a hot shared map?</summary><div class="answer">
+    <p><b>Short answer:</b> split it into shards with their own locks, use <code>RWMutex</code> if reads dominate, use atomics, or give each goroutine its own copy and combine later.</p>
+    <p>First confirm it with the mutex profile. Options: <code>RWMutex</code> if reads dominate, sharding (N maps each with its own lock, chosen by key hash), <code>sync.Map</code> for write-once read-many or disjoint-key patterns, copy-on-write with <code>atomic.Pointer</code> for rarely updated config, per-goroutine local aggregation merged periodically, or moving state to a single owner goroutine with channels. Keep critical sections tiny, and never do I/O while holding the lock.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What is profile-guided optimization in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> giving the compiler a production CPU profile (<code>default.pgo</code>) so it optimizes the code that's actually busy, usually a few percent faster.</p>
+    <p>If a CPU profile named <code>default.pgo</code> sits in the main package's directory, <code>go build</code> uses it to inline hot calls more aggressively and devirtualize hot interface calls. Typical gains are a few percent of CPU. Collect the profile from production (<code>/debug/pprof/profile</code>), commit it, and refresh it periodically. It's robust to code changes and is a cheap win after you've fixed algorithmic problems.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you keep performance from regressing over time?</summary><div class="answer">
+    <p><b>Short answer:</b> benchmarks and allocation tests in CI, continuous profiling, and alerts on latency and resource use.</p>
+    <p>Put allocation tests on critical paths in the normal test suite (<code>AllocsPerRun</code> is deterministic), run benchmarks in CI on stable hardware and compare against the main branch with benchstat (flag significant regressions), load-test before major releases, watch production SLO and latency dashboards with deploy markers, and use continuous profiling to compare profiles across versions.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Does struct field order matter in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> yes, a little: padding between fields can make structs bigger; ordering fields largest first saves memory when you have millions of them.</p>
+    <p>Yes, for size: fields are aligned to their natural alignment, and the compiler inserts padding between them (it never reorders fields). Interleaving bools and int64s can waste a lot. In the example, the same six fields take 40 bytes or 24 bytes depending on order, which is 152 MB across 10 million items. Order fields largest to smallest for hot, numerous structs (<code>fieldalignment</code> finds candidates). Also watch false sharing: separate frequently written fields used by different goroutines onto different cache lines.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Measure, profile, benchmark, compare (benchstat), and keep the win with a test.</li>
+    <li>The allocation rate drives GC cost. Escape analysis (<code>-gcflags=-m</code>) shows what reaches the heap.</li>
+    <li>Allocate up front, use builders, return small values, pool busy buffers, stream large data.</li>
+    <li>GOMEMLIMIT in containers. GOGC only after making less garbage. PGO for a free CPU gain.</li>
+    <li>Readability first. Optimize where the profile points.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

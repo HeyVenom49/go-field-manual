@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Races, Deadlocks &amp; Goroutine Leaks · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/race-interleave.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="27-races-leaks">
+<main class="topic">
+<header>
+  <p class="kicker">Part 4, topic 27</p>
+  <h1>Races, Deadlocks &amp; Goroutine Leaks</h1>
+  <p class="lede">The three classic concurrency bugs: data races give wrong values, deadlocks freeze the program, and leaks slowly eat memory. Go gives you a race detector, a deadlock check and goroutine profiles. You should know how to read all three.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <table>
+    <tr><th>Bug</th><th>What happens</th><th>How you find it</th></tr>
+    <tr><td><strong>Data race</strong></td><td>Two goroutines touch the same memory at the same time, at least one of them writing, with no lock or other protection. The results are wrong, or the program crashes.</td><td><code>go test -race</code>, <code>go run -race</code>, <code>go build -race</code></td></tr>
+    <tr><td><strong>Deadlock</strong></td><td>Goroutines wait for each other forever (a channel nobody sends on, two locks taken in opposite orders).</td><td>If <em>every</em> goroutine is stuck: <code>fatal error: all goroutines are asleep - deadlock!</code>. If only some are: a goroutine dump.</td></tr>
+    <tr><td><strong>Goroutine leak</strong></td><td>A goroutine gets stuck forever while the program keeps running. Memory and the goroutine count grow until it falls over.</td><td><code>runtime.NumGoroutine()</code> metrics, <code>/debug/pprof/goroutine</code>, leak checks in tests</td></tr>
+  </table>
+
+  <h3>The race detector</h3>
+  <ul>
+    <li>Add <code>-race</code> to <code>go test</code>, <code>run</code> or <code>build</code>. It watches every memory access, and reports clashing accesses with <strong>both stack traces</strong>.</li>
+    <li>It has <strong>no false alarms</strong>: every report is a real race. But it only sees code that actually ran, so it's only as good as how well your tests exercise the concurrent paths.</li>
+    <li>It costs CPU and memory (usually several times slower, and much more memory), so use it in CI and test environments, not usually in production.</li>
+    <li>A program where a race was found exits with status 66 at the end of the run.</li>
+  </ul>
+  <aside class="hook"><p>The race detector is a CCTV camera on your memory. It only records what happens while it's switched on, so it only catches races in code your tests actually run.</p><p><b>Remember:</b> Run tests with <code>-race</code>, in CI too.</p></aside>
+
+  <h3>Testing concurrent code</h3>
+  <p>Since <strong>Go 1.25</strong>, <code>testing/synctest</code> runs a test inside a "bubble" with a fake clock. <code>time.Sleep</code> and timers jump forward instantly once every goroutine in the bubble is waiting, and <code>synctest.Wait()</code> waits until they are. Tests of timeouts and tickers become fast and give the same result every time (Topic 31).</p>
+  <aside class="hook"><p>A leaked goroutine is a tap left running in an empty house: nothing looks wrong today, but the bill grows every hour. Each goroutine needs a way to stop: a closed channel, or a cancelled context.</p><p><b>Remember:</b> Every goroutine you start needs a planned way to end.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> Node's single thread means you never see true data races on plain variables. You can still hit "async races" (two requests mixing at <code>await</code> points), and promises that never settle, which are cousins of goroutine leaks. In Go, data races are real memory-level bugs, and <code>-race</code> is the tool JS never needed.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: how an update gets lost</h2>
+  <div class="anim" data-anim="race-interleave" aria-label="Animation of two goroutines interleaving load and store, the race detector report, and a leaked goroutine"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Memory that grew 200 MB a day</h3>
+    <p>A notification service's memory kept climbing, and it was restarted every few days. A <code>/debug/pprof/goroutine?debug=1</code> dump showed 180,000 goroutines with the same stack, all stuck in <code>chan send</code> inside <code>fetchProfile</code>. The handler started a lookup in a goroutine, then returned early on validation errors without reading the result. Giving the result channel a buffer of 1, and passing the request's context, fixed it. A dashboard now alerts on the <code>go_goroutines</code> metric.</p>
+    <p>The same team had an unreliable "counts are off by a few" bug. It was a stats map updated without a lock. <code>go test -race ./...</code> found it on the first run, and it now runs on every pull request.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>A data race, and what <code>-race</code> reports</h3>
+  <p>This program is broken on purpose, so it isn't run when the page is built. Below it is trimmed output from a real run on Go 1.27.5 (paths and addresses shortened).</p>
+  <figure class="code" data-src="27-races-leaks/race/main.go"><pre><code class="language-go">// BROKEN ON PURPOSE: a data race on a shared session counter.
+// Run with: go run -race ./27-races-leaks/race
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+)
+
+type Sessions struct {
+	active int // read and written by many goroutines with no lock
+}
+
+func main() {
+	s := &amp;Sessions{}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			s.active++ // write from goroutine A and goroutine B: DATA RACE
+		})
+	}
+	wg.Wait()
+	fmt.Println(&#34;active sessions:&#34;, s.active)
+}
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ go run -race ./27-races-leaks/race
+==================
+WARNING: DATA RACE
+Read at 0x00c00009e038 by goroutine 8:
+  main.main.func1()
+      …/27-races-leaks/race/main.go:19 +0x30
+
+Previous write at 0x00c00009e038 by goroutine 7:
+  main.main.func1()
+      …/27-races-leaks/race/main.go:19 +0x40
+
+Goroutine 8 (running) created at:
+  sync.(*WaitGroup).Go()
+      …/src/sync/waitgroup.go:238 +0x6c
+
+Goroutine 7 (finished) created at:
+  sync.(*WaitGroup).Go()
+      …/src/sync/waitgroup.go:238 +0x6c
+==================
+active sessions: 2
+Found 1 data race(s)
+exit status 66</code></pre></figure>
+  <p>How to read it: the two accesses (the <em>read</em> half of <code>++</code> in goroutine 8, and an earlier <em>write</em> in goroutine 7) are on the same address and the same line. The "created at" parts tell you where each goroutine was started. Notice the program printed the right answer, 2, this time. Races don't always give wrong output, which is exactly why you need the detector.</p>
+
+  <h3>The fix</h3>
+  <p><code>go run -race</code> on this version prints only the result.</p>
+  <figure class="code" data-src="27-races-leaks/fixed/main.go"><pre><code class="language-go">// The race fixed: the shared field is only touched under a mutex.
+// `go run -race` reports nothing for this version.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+)
+
+type Sessions struct {
+	mu     sync.Mutex
+	active int
+}
+
+func (s *Sessions) Inc() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active++
+}
+
+func main() {
+	s := &amp;Sessions{}
+	var wg sync.WaitGroup
+	for range 1000 {
+		wg.Go(s.Inc)
+	}
+	wg.Wait()
+	fmt.Println(&#34;active sessions:&#34;, s.active)
+}
+</code></pre><pre class="output" data-run="27-races-leaks/fixed">active sessions: 1000</pre></figure>
+
+  <h3>A deadlock the runtime notices</h3>
+  <figure class="code" data-src="27-races-leaks/deadlock/main.go"><pre><code class="language-go">// BROKEN ON PURPOSE: main waits on a channel nobody will ever send on.
+// The runtime notices every goroutine is blocked and crashes the program.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	results := make(chan string)
+	fmt.Println(&#34;waiting for a result…&#34;)
+	&lt;-results // no other goroutine exists to send: deadlock
+}
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ go run ./27-races-leaks/deadlock
+waiting for a result…
+fatal error: all goroutines are asleep - deadlock!
+
+goroutine 1 [chan receive]:
+main.main()
+	…/27-races-leaks/deadlock/main.go:10 +0x6c
+exit status 2</code></pre></figure>
+  <p>The check only fires when <em>all</em> goroutines are stuck. In a server, the HTTP listener and other background goroutines keep running, so a deadlock in one request just hangs that request. You find those with goroutine dumps and timeouts.</p>
+
+  <h3>A goroutine leak, measured and fixed</h3>
+  <figure class="code" data-src="27-races-leaks/leak/main.go"><pre><code class="language-go">// A goroutine leak: the caller gives up (an error, a timeout) and never
+// receives, so the worker blocks forever on its send. Count them with
+// runtime.NumGoroutine, then fix it with a buffer of 1.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;runtime&#34;
+	&#34;time&#34;
+)
+
+var errValidation = errors.New(&#34;invalid input&#34;)
+
+// validate pretends every request in this demo fails validation.
+func validate(id int) error { return fmt.Errorf(&#34;id %d: %w&#34;, id, errValidation) }
+
+// fetchLeaky starts a lookup, but returns early on a validation error
+// without ever reading the result channel.
+func fetchLeaky(id int) error {
+	ch := make(chan string)                          // unbuffered
+	go func() { ch &lt;- fmt.Sprintf(&#34;user-%d&#34;, id) }() // blocks forever if nobody receives
+	if err := validate(id); err != nil {
+		return err // early return: ch is never read
+	}
+	&lt;-ch
+	return nil
+}
+
+func fetchFixed(id int) error {
+	ch := make(chan string, 1) // the send always succeeds, so the goroutine exits
+	go func() { ch &lt;- fmt.Sprintf(&#34;user-%d&#34;, id) }()
+	if err := validate(id); err != nil {
+		return err
+	}
+	&lt;-ch
+	return nil
+}
+
+// settle waits (up to 1s) until the goroutine count stops changing at `want`.
+func settle(want int) int {
+	deadline := time.Now().Add(time.Second)
+	for runtime.NumGoroutine() != want &amp;&amp; time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	return runtime.NumGoroutine()
+}
+
+func main() {
+	base := runtime.NumGoroutine()
+
+	for i := range 100 {
+		_ = fetchLeaky(i)
+	}
+	fmt.Println(&#34;leaky: goroutines stuck forever:&#34;, settle(base+100)-base)
+
+	base = runtime.NumGoroutine()
+	for i := range 100 {
+		_ = fetchFixed(i)
+	}
+	fmt.Println(&#34;fixed: goroutines left behind:&#34;, settle(base)-base)
+}
+</code></pre><pre class="output" data-run="27-races-leaks/leak">leaky: goroutines stuck forever: 100
+fixed: goroutines left behind: 0</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>"It works on my machine"</strong><p>Races depend on timing and on how many cores there are, so a test that passes on your laptop can fail on a 64-core server. Never decide "no race" because the output looked right. Run <code>-race</code>.</p></div>
+  <div class="gotcha"><strong>There's no such thing as a harmless race</strong><p>"It's just a bool flag" or "it's only stats" still has undefined behavior. Values made of several words (strings, interfaces, slices) can be half-written, and the compiler may reorder or cache reads. Use <code>atomic.Bool</code>.</p></div>
+  <div class="gotcha"><strong>Lock order</strong><p>Goroutine 1 locks A then B, while goroutine 2 locks B then A. Under load, they deadlock. Always take several locks in one fixed order, or restructure so you only need one.</p></div>
+  <div class="gotcha"><strong>Leaks hide in error paths</strong><p>Early returns, timeouts, and <code>break</code>s out of loops that read channels are where senders get stranded. Use buffered result channels, contexts, and checks on the goroutine count in tests.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Prove that the concurrent parts of the shop are safe. Run every test with the race detector, and add a test that fails if the receipt pool leaves goroutines behind after <code>Close</code>.</p>
+  <ol class="build-files">
+    <li>Add <code>receipt/leak_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-04/receipt/leak_test.go"><pre><code class="language-go">package receipt_test
+
+import (
+	&#34;runtime&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/receipt&#34;
+	&#34;github.com/you/dukaan/receipt/fakemail&#34;
+)
+
+// After Close, every worker goroutine must be gone.
+func TestPoolCloseNoLeak(t *testing.T) {
+	before := runtime.NumGoroutine()
+	p := receipt.NewPool(&amp;fakemail.Mailer{}, 8, 16)
+	for _, j := range jobs(50) {
+		p.Submit(j)
+	}
+	p.Close()
+	deadline := time.Now().Add(time.Second)
+	for runtime.NumGoroutine() &gt; before &amp;&amp; time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after &gt; before {
+		t.Errorf(&#34;goroutines: %d before, %d after Close: workers leaked&#34;, before, after)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-04/receipt" data-test-run="TestPoolCloseNoLeak">=== RUN   TestPoolCloseNoLeak
+--- PASS: TestPoolCloseNoLeak
+PASS
+ok  	github.com/you/dukaan/receipt</pre></figure></li>
+    <li>Run the whole shop's tests with the race detector. Every package should say <code>ok</code>; a race would print <code>WARNING: DATA RACE</code> with both stack traces:
+      <figure class="code"><pre><code class="language-sh">$ go test -race ./...</code></pre></figure></li>
+  </ol>
+  <p>That's Part 4. Receipts go out in the background through a worker pool, the store is safe under many customers at once, slow payments time out and give the stock back, and the race detector finds nothing. Part 5 looks at how Go manages memory, and makes the receipt cheaper to build.</p>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-04</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is a data race?</summary><div class="answer">
+    <p><b>Short answer:</b> two goroutines accessing the same memory at the same time, at least one writing, with nothing coordinating them.</p>
+    <p>Two or more goroutines access the same memory location concurrently, at least one access is a write, and nothing orders them (no mutex, channel or atomic establishing happens-before). The result can be lost updates, torn reads of multi-word values, or crashes. Go treats racy programs as incorrect, with no guarantees about their behavior.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you detect data races in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> run tests (or the program) with the <code>-race</code> flag: <code>go test -race ./...</code>.</p>
+    <p>With the built-in race detector: <code>go test -race ./...</code> (most common), <code>go run -race</code> or <code>go build -race</code>. It reports each race with the stacks of both conflicting accesses and where the goroutines were created. It finds only races on executed code paths, so run it in CI with tests that exercise concurrency.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is a deadlock, and what does "all goroutines are asleep" mean?</summary><div class="answer">
+    <p><b>Short answer:</b> goroutines waiting on each other forever; "all goroutines are asleep" means every goroutine is stuck, so the runtime stops the program.</p>
+    <p>A deadlock is when goroutines wait for each other forever. If <em>every</em> goroutine in the program is blocked (on channels, mutexes or <code>select {}</code>), the runtime detects it and crashes with <code>fatal error: all goroutines are asleep - deadlock!</code> plus the stacks. Typical causes: an unbuffered send with no receiver in <code>main</code>, forgetting to close a channel before <code>range</code>, or <code>wg.Wait()</code> with a wrong count.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is a goroutine leak?</summary><div class="answer">
+    <p><b>Short answer:</b> a goroutine that's stuck forever, usually on a channel, while the program keeps running, so it never frees its memory.</p>
+    <p>A goroutine that never finishes, usually because it's blocked forever on a channel operation, a lock or I/O without a timeout, while the program keeps running. Each leaked goroutine retains its stack and everything it references, so memory and goroutine counts grow over time until the service slows down or gets OOM-killed.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you prevent goroutine leaks?</summary><div class="answer">
+    <p><b>Short answer:</b> give every goroutine a way to finish: close its input, pass a context it watches, and use buffered result channels where the receiver might leave early.</p>
+    <p>Before starting a goroutine, know how it ends. Pass a context and select on <code>ctx.Done()</code> in every blocking operation. Use buffered channels (capacity 1) for single results so the sender never blocks. The sender closes channels so <code>range</code> loops end. Put timeouts on network I/O (HTTP client timeouts, DB contexts). Track background goroutines with WaitGroups for shutdown. In tests, compare goroutine counts before and after, or use a leak-checking library.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How would you debug a goroutine leak in production?</summary><div class="answer">
+    <p><b>Short answer:</b> watch the goroutine count metric, take a goroutine dump from <code>/debug/pprof/goroutine</code>, and look for many goroutines stuck on the same line.</p>
+    <p>Watch the goroutine count metric (<code>runtime.NumGoroutine</code>, or <code>go_goroutines</code> from the Prometheus client) for steady growth. Then grab a dump from <code>net/http/pprof</code>: <code>/debug/pprof/goroutine?debug=1</code> groups identical stacks with counts, so thousands of goroutines blocked at the same line (<code>chan send</code>, <code>select</code>, <code>IO wait</code>) point straight at the leak. Compare two dumps taken minutes apart to see what's growing.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Does the race detector have false positives or false negatives?</summary><div class="answer">
+    <p><b>Short answer:</b> no false positives (every report is real), but false negatives: it only finds races in code that actually ran.</p>
+    <p>No false positives: each report is a real unsynchronized access pair. It does have false negatives: it only observes executed code and interleavings that actually occurred during that run, and it has limits on history (very old accesses can be forgotten). So a clean <code>-race</code> run means "no races found on these paths", not "race-free".</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why are "benign" races on a bool or an int still bugs?</summary><div class="answer">
+    <p><b>Short answer:</b> because the language doesn't define what happens: values can be half-written, and the compiler may reorder or cache reads.</p>
+    <p>The memory model gives no guarantees for racy programs. The compiler may hoist a read out of a loop (so a <code>for !done {}</code> spins forever), reorder writes so another goroutine sees a flag before the data it guards, and multi-word values (strings, slices, interfaces) can tear into inconsistent halves, which can even crash. Use <code>atomic.Bool</code>, <code>atomic.Int64</code> or a mutex. They cost almost nothing.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you avoid deadlocks with multiple mutexes?</summary><div class="answer">
+    <p><b>Short answer:</b> always take the locks in the same fixed order, or redesign so each operation needs only one lock.</p>
+    <p>Acquire locks in one consistent global order (by a level, or by address or ID for same-type objects). Hold as few locks as possible and for as short as possible. Never call unknown code (callbacks, interfaces) or block on channels while holding a lock. Don't re-lock a non-reentrant mutex. Prefer designs where one goroutine owns the state. Timeouts via contexts turn hidden hangs into visible errors.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How does the race detector work?</summary><div class="answer">
+    <p><b>Short answer:</b> it records every memory access along with which goroutine made it and what it was synchronized with, and reports accesses that clash.</p>
+    <p>It's built on ThreadSanitizer. With <code>-race</code>, the compiler instruments memory reads and writes and synchronization operations (channel ops, mutexes, atomics, WaitGroup and others). The runtime maintains vector clocks per goroutine and shadow memory recording recent accesses for each 8-byte word. On each access it checks whether a conflicting earlier access from another goroutine is unordered by happens-before, and if so it reports both stacks. That's why it costs significantly more CPU and memory, and why it only catches races that happen in the run.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you write deterministic tests for concurrent, time-based code?</summary><div class="answer">
+    <p><b>Short answer:</b> use <code>testing/synctest</code> (Go 1.25+), whose fake clock jumps forward when all goroutines are waiting, instead of real sleeps.</p>
+    <p>Avoid <code>time.Sleep</code>-based synchronization. Use <code>testing/synctest</code> (Go 1.25+): code in a bubble uses a fake clock that jumps forward when all bubble goroutines are blocked, and <code>synctest.Wait()</code> blocks until they are, so tests of timeouts, tickers and retries run instantly and deterministically. Otherwise, inject a clock interface, synchronize via channels or WaitGroups, and run with <code>-race</code> and <code>-count=N</code> (or <code>-shuffle</code>) to shake out flakiness.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Can a data race crash a Go program, and what happens with concurrent map writes?</summary><div class="answer">
+    <p><b>Short answer:</b> yes; most races just give wrong values, but concurrent map writes are detected by the runtime and kill the program with a fatal error.</p>
+    <p>Yes. Racy writes to an interface, string or slice can leave a pointer paired with the wrong type or length, which can lead to segfaults or memory corruption. Maps have a cheap built-in check: concurrent writes (or a write during iteration) trigger <code>fatal error: concurrent map writes</code>, which can't be recovered, because continuing with a corrupted hash table would be worse. That's why shared maps need a mutex or <code>sync.Map</code>, and why the race detector belongs in CI.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Data race: goroutines accessing the same data at the same time, at least one writing, unprotected. Find them with <code>-race</code> in CI.</li>
+    <li>"All goroutines are asleep" only catches total deadlocks. Partial ones need goroutine dumps and timeouts.</li>
+    <li>Leaks: goroutines stuck forever. Prevent them with contexts, buffered result channels and closing; detect them with goroutine counts and pprof.</li>
+    <li>No race is harmless: use atomics or locks, even for flags.</li>
+    <li>Test timing with <code>testing/synctest</code> (1.25+), never with sleeps.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

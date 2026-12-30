@@ -1,0 +1,788 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go in the Cloud-Native World · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/k8s-reconcile.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="52-cloud-native">
+<main class="topic">
+<header>
+  <p class="kicker">Part 9, topic 52</p>
+  <h1>Go in the Cloud-Native World</h1>
+  <p class="lede">Kubernetes, Docker, etcd, Prometheus, Terraform, containerd, Helm, CoreDNS: much of the infrastructure modern backends run on is written in Go. As a Go backend developer, you'll deploy services onto that platform, and sometimes extend it. This topic covers what a Go service needs to behave well on Kubernetes, and how Kubernetes itself works inside: the reconcile loop.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Why Go took over infrastructure</h3>
+  <p>Self-contained programs in tiny images (Topic 46), fast startup, low memory use, cheap goroutines for watching thousands of resources at once, a strong standard library for networking and HTTP, and easy builds for other systems. Kubernetes being written in Go also means its client libraries (<code>client-go</code>, <code>controller-runtime</code>) are best supported in Go.</p>
+
+  <h3>Kubernetes in one table (for someone writing a service)</h3>
+  <table>
+    <tr><th>Object</th><th>What it does for your Go service</th></tr>
+    <tr><td><strong>Pod</strong></td><td>One or more containers running together: your program, maybe a helper container (a <em>sidecar</em>)</td></tr>
+    <tr><td><strong>Deployment</strong></td><td>Keeps N identical pods running, and replaces them step by step when you update (a <em>rolling update</em>)</td></tr>
+    <tr><td><strong>Service</strong></td><td>A fixed internal IP and DNS name (<code>shortener.default.svc</code>) that spreads traffic across the pods that are ready</td></tr>
+    <tr><td><strong>ConfigMap / Secret</strong></td><td>Configuration and credentials, handed in as environment variables or files (Topic 39)</td></tr>
+    <tr><td><strong>Probes</strong></td><td><em>Readiness</em>: send me traffic? <em>Liveness</em>: restart me? <em>Startup</em>: still starting up, don't judge yet.</td></tr>
+    <tr><td><strong>Requests / limits</strong></td><td>What you're guaranteed when pods are placed, and hard caps. Going over the memory limit gets the pod killed (OOM kill). A CPU limit slows it down (<em>throttling</em>).</td></tr>
+    <tr><td><strong>HPA</strong></td><td>The Horizontal Pod Autoscaler: adds or removes pods based on CPU or your own metrics (Topic 47)</td></tr>
+    <tr><td><strong>Ingress / Gateway</strong></td><td>HTTP routing and TLS from outside the cluster</td></tr>
+  </table>
+
+  <h3>Behaving well: a checklist for a Go service</h3>
+  <ul>
+    <li><strong>Configuration from the environment</strong>, refusing to start on bad config. Logs as JSON to stdout (Topic 39). Metrics on <code>/metrics</code>, and traces through OTLP (Topic 47).</li>
+    <li><strong>Separate probes:</strong> <code>/healthz</code> checks only that the program works. <code>/readyz</code> also checks the dependencies it can't work without. Never fail liveness because the database is down, or every pod restarts at once.</li>
+    <li><strong>Graceful shutdown on SIGTERM:</strong>
+      <ol>
+        <li>Fail readiness, or rely on the preStop delay, so load balancers stop sending new traffic.</li>
+        <li><code>srv.Shutdown(ctx)</code> lets running requests finish.</li>
+        <li>Close pools and send off the last telemetry.</li>
+        <li>Exit before <code>terminationGracePeriodSeconds</code> runs out.</li>
+      </ol>
+    </li>
+    <li><strong>Memory and CPU:</strong> set <code>GOMEMLIMIT</code> to around 90% of the memory limit. Since Go 1.25, the runtime reads the container's CPU limit for GOMAXPROCS (Topic 46). Before that, use <code>automaxprocs</code>.</li>
+    <li><strong>Pods keep no state:</strong> state lives in Postgres, Redis or object storage, so any pod can die or move at any time.</li>
+    <li><strong>Security:</strong> a non-root user, a read-only root file system, extra permissions (capabilities) removed, minimal images, and secrets never baked in.</li>
+  </ul>
+  <aside class="hook"><p>Kubernetes is a building manager for your programs. It keeps the number of copies you asked for running, restarts the ones that stop answering (liveness), and only sends visitors to the ones that say they're open (readiness).</p><p><b>Remember:</b> Liveness: "am I stuck?" Readiness: "send me traffic?" Never check the database in liveness.</p></aside>
+
+  <h3>Controllers, operators and CRDs</h3>
+  <p>Everything in Kubernetes is a <strong>controller</strong> running a loop: read the desired state (the spec), look at the actual state, take steps to make them match, and record the status. Controllers are <strong>level-triggered</strong>: they react to the current state, not to single events, so a missed or repeated event does no harm. And they're <strong>idempotent</strong> (running them again changes nothing). You can add your own resource types with <strong>CRDs</strong> (custom resource definitions), and write an <strong>operator</strong> (a custom controller) in Go with <code>controller-runtime</code> or Kubebuilder. For example: "a <code>PostgresCluster</code> resource that creates a StatefulSet, backups and failover".</p>
+
+  <h3>Other cloud-native targets</h3>
+  <p><strong>Serverless:</strong> Go suits AWS Lambda (<code>aws-lambda-go</code>), Google Cloud Run (any container listening on <code>$PORT</code>) and Azure Functions custom handlers, because it starts quickly from cold. <strong>Service meshes</strong> (Istio, Linkerd) add encryption between services (mTLS) and retries through sidecar proxies, so your service code stays plain HTTP or gRPC (Topic 41).</p>
+
+  <aside class="js-note"><b>In JS →</b> Node services deploy to Kubernetes the same way: the same probes, SIGTERM handling and keeping no state in pods. The differences are in running them. Go images are usually around 10 MB against 100 MB or more for typical Node images, start in milliseconds, and use every core in one process (Node needs cluster mode or more pods). And to write operators, or extend Kubernetes itself, Go is the natural choice.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: the reconcile loop</h2>
+  <div class="anim" data-anim="k8s-reconcile" aria-label="Animation of a Kubernetes controller reconciling desired and actual pods through a rolling update and a pod crash"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>"Zero-downtime" deploys that weren't</h3>
+    <p>A team moved the shortener to Kubernetes. Every deploy produced a burst of 502 errors and a few minutes of slower responses, even with a rolling update set up.</p>
+    <ul>
+      <li><strong>Cause 1:</strong> the service exited the instant it got SIGTERM, while the load balancer was still sending it traffic. Fix: <code>signal.NotifyContext</code> plus <code>srv.Shutdown</code> with a 10-second timeout, a 5-second preStop sleep so the routing updates first, and a 30-second grace period.</li>
+      <li><strong>Cause 2:</strong> the readiness probe was <code>/healthz</code>, which returned 200 before the database pool and cache were ready. Fix: a real <code>/readyz</code> that pings the store.</li>
+      <li><strong>Cause 3:</strong> liveness also checked the database, so a 20-second database failover restarted every pod at once. Fix: liveness checks only the program itself.</li>
+      <li><strong>Cause 4:</strong> a 256 Mi memory limit without <code>GOMEMLIMIT</code> got pods killed during traffic spikes. Fix: <code>GOMEMLIMIT=230MiB</code>.</li>
+      <li>Deploys became invisible to users. A load test running during a deploy proved it, and it's now a CI step (Topic 48).</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>A reconcile loop, simulated</h3>
+  <figure class="code" data-src="52-cloud-native/reconcile/main.go"><pre><code class="language-go">// How a Kubernetes controller thinks: compare desired state with actual
+// state, take one step to close the gap, repeat. This simulation runs a
+// Deployment-style controller for &#34;shortener&#34; through a rolling update and
+// a crashed pod. Everything is in memory and driven by ticks, so it&#39;s
+// deterministic. Real controllers do the same thing with client-go.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;slices&#34;
+	&#34;strings&#34;
+)
+
+type Desired struct {
+	Replicas int
+	Image    string
+	MaxSurge int // extra pods allowed during an update
+}
+
+type Pod struct {
+	Name  string
+	Image string
+	Age   int // ticks since created; ready after 2 (readiness probe passes)
+	Dead  bool
+}
+
+func (p Pod) Ready() bool { return !p.Dead &amp;&amp; p.Age &gt;= 2 }
+
+type Cluster struct {
+	pods []*Pod
+	next int
+}
+
+func (c *Cluster) create(image string) string {
+	c.next++
+	name := fmt.Sprintf(&#34;shortener-%d&#34;, c.next)
+	c.pods = append(c.pods, &amp;Pod{Name: name, Image: image})
+	return name
+}
+
+func (c *Cluster) remove(name string) {
+	c.pods = slices.DeleteFunc(c.pods, func(p *Pod) bool { return p.Name == name })
+}
+
+// Reconcile looks at the whole current state (level-triggered, not &#34;what
+// event happened&#34;) and returns the actions it took. It&#39;s idempotent:
+// running it when nothing is wrong does nothing.
+func Reconcile(d Desired, c *Cluster) []string {
+	var actions []string
+	// 1. Dead pods are replaced (a real kubelet restarts containers; a
+	// ReplicaSet replaces pods that are gone).
+	for _, p := range slices.Clone(c.pods) {
+		if p.Dead {
+			c.remove(p.Name)
+			actions = append(actions, &#34;remove dead &#34;+p.Name)
+		}
+	}
+	var current, old []*Pod
+	readyCurrent := 0
+	for _, p := range c.pods {
+		if p.Image == d.Image {
+			current = append(current, p)
+			if p.Ready() {
+				readyCurrent++
+			}
+		} else {
+			old = append(old, p)
+		}
+	}
+	// 2. Scale up new pods, never above Replicas+MaxSurge in total.
+	for len(current) &lt; d.Replicas &amp;&amp; len(c.pods) &lt; d.Replicas+d.MaxSurge {
+		name := c.create(d.Image)
+		current = append(current, c.pods[len(c.pods)-1])
+		actions = append(actions, &#34;create &#34;+name+&#34; (&#34;+d.Image+&#34;)&#34;)
+	}
+	// 3. Remove an old pod only when a new one is ready to take its place,
+	// so ready capacity never drops below Replicas (maxUnavailable: 0).
+	readyTotal := readyCurrent
+	for _, p := range old {
+		if p.Ready() {
+			readyTotal++
+		}
+	}
+	for _, p := range old {
+		if readyTotal-1 &lt; d.Replicas {
+			break
+		}
+		c.remove(p.Name)
+		if p.Ready() {
+			readyTotal--
+		}
+		actions = append(actions, &#34;remove old &#34;+p.Name)
+	}
+	// 4. Scale down extra current pods (e.g. after Replicas was lowered).
+	for len(current) &gt; d.Replicas {
+		p := current[len(current)-1]
+		current = current[:len(current)-1]
+		c.remove(p.Name)
+		actions = append(actions, &#34;scale down &#34;+p.Name)
+	}
+	return actions
+}
+
+func (c *Cluster) String() string {
+	var parts []string
+	ready := 0
+	for _, p := range c.pods {
+		state := &#34;starting&#34;
+		if p.Ready() {
+			state = &#34;ready&#34;
+			ready++
+		}
+		if p.Dead {
+			state = &#34;CRASHED&#34;
+		}
+		parts = append(parts, fmt.Sprintf(&#34;%s[%s %s]&#34;, strings.TrimPrefix(p.Name, &#34;shortener-&#34;), p.Image, state))
+	}
+	return fmt.Sprintf(&#34;ready %d/%d  %s&#34;, ready, len(c.pods), strings.Join(parts, &#34; &#34;))
+}
+
+func main() {
+	c := &amp;Cluster{}
+	d := Desired{Replicas: 3, Image: &#34;v1&#34;, MaxSurge: 1}
+	// Things that happen to the system, keyed by tick. Everything else is
+	// the controller reacting to whatever state it finds.
+	events := map[int]func() string{
+		0: func() string { return &#34;kubectl apply: replicas=3 image=v1&#34; },
+		3: func() string { d.Image = &#34;v2&#34;; return &#34;kubectl set image shortener=v2 (rolling update)&#34; },
+		13: func() string {
+			c.pods[1].Dead = true
+			return c.pods[1].Name + &#34; crashed (OOMKilled)&#34;
+		},
+	}
+	for t := 0; t &lt;= 16; t++ {
+		if ev, ok := events[t]; ok {
+			fmt.Printf(&#34;t=%-2d EVENT  %s\n&#34;, t, ev())
+		}
+		acts := Reconcile(d, c)
+		if len(acts) == 0 {
+			acts = []string{&#34;(in sync)&#34;}
+			if slices.ContainsFunc(c.pods, func(p *Pod) bool { return !p.Ready() }) {
+				acts = []string{&#34;(no change: waiting for readiness)&#34;}
+			}
+		}
+		fmt.Printf(&#34;t=%-2d act    %s\n&#34;, t, strings.Join(acts, &#34;; &#34;))
+		fmt.Printf(&#34;t=%-2d state  %s\n&#34;, t, c)
+		for _, p := range c.pods {
+			p.Age++
+		}
+	}
+}
+</code></pre><pre class="output" data-run="52-cloud-native/reconcile">t=0  EVENT  kubectl apply: replicas=3 image=v1
+t=0  act    create shortener-1 (v1); create shortener-2 (v1); create shortener-3 (v1)
+t=0  state  ready 0/3  1[v1 starting] 2[v1 starting] 3[v1 starting]
+t=1  act    (no change: waiting for readiness)
+t=1  state  ready 0/3  1[v1 starting] 2[v1 starting] 3[v1 starting]
+t=2  act    (in sync)
+t=2  state  ready 3/3  1[v1 ready] 2[v1 ready] 3[v1 ready]
+t=3  EVENT  kubectl set image shortener=v2 (rolling update)
+t=3  act    create shortener-4 (v2)
+t=3  state  ready 3/4  1[v1 ready] 2[v1 ready] 3[v1 ready] 4[v2 starting]
+t=4  act    (no change: waiting for readiness)
+t=4  state  ready 3/4  1[v1 ready] 2[v1 ready] 3[v1 ready] 4[v2 starting]
+t=5  act    remove old shortener-1
+t=5  state  ready 3/3  2[v1 ready] 3[v1 ready] 4[v2 ready]
+t=6  act    create shortener-5 (v2)
+t=6  state  ready 3/4  2[v1 ready] 3[v1 ready] 4[v2 ready] 5[v2 starting]
+t=7  act    (no change: waiting for readiness)
+t=7  state  ready 3/4  2[v1 ready] 3[v1 ready] 4[v2 ready] 5[v2 starting]
+t=8  act    remove old shortener-2
+t=8  state  ready 3/3  3[v1 ready] 4[v2 ready] 5[v2 ready]
+t=9  act    create shortener-6 (v2)
+t=9  state  ready 3/4  3[v1 ready] 4[v2 ready] 5[v2 ready] 6[v2 starting]
+t=10 act    (no change: waiting for readiness)
+t=10 state  ready 3/4  3[v1 ready] 4[v2 ready] 5[v2 ready] 6[v2 starting]
+t=11 act    remove old shortener-3
+t=11 state  ready 3/3  4[v2 ready] 5[v2 ready] 6[v2 ready]
+t=12 act    (in sync)
+t=12 state  ready 3/3  4[v2 ready] 5[v2 ready] 6[v2 ready]
+t=13 EVENT  shortener-5 crashed (OOMKilled)
+t=13 act    remove dead shortener-5; create shortener-7 (v2)
+t=13 state  ready 2/3  4[v2 ready] 6[v2 ready] 7[v2 starting]
+t=14 act    (no change: waiting for readiness)
+t=14 state  ready 2/3  4[v2 ready] 6[v2 ready] 7[v2 starting]
+t=15 act    (in sync)
+t=15 state  ready 3/3  4[v2 ready] 6[v2 ready] 7[v2 ready]
+t=16 act    (in sync)
+t=16 state  ready 3/3  4[v2 ready] 6[v2 ready] 7[v2 ready]</pre></figure>
+  <p>Notice that <code>Reconcile</code> never asks what just happened. It looks at the whole current state every time. The crash at t=13 needed no special code: the same rules that ran the rollout replaced the pod. Ready capacity dropped to 2/3 because the crash happened outside the controller's control. During the rollout it never dropped.</p>
+  <figure class="code" data-src="52-cloud-native/reconcile/reconcile_test.go"><pre><code class="language-go">package main
+
+import &#34;testing&#34;
+
+func readyCount(c *Cluster) int {
+	n := 0
+	for _, p := range c.pods {
+		if p.Ready() {
+			n++
+		}
+	}
+	return n
+}
+
+// A rolling update must never drop ready capacity below Replicas
+// (maxUnavailable 0) or run more than Replicas+MaxSurge pods.
+func TestRollingUpdateKeepsCapacity(t *testing.T) {
+	c := &amp;Cluster{}
+	d := Desired{Replicas: 3, Image: &#34;v1&#34;, MaxSurge: 1}
+	for range 3 { // initial rollout until ready
+		Reconcile(d, c)
+		for _, p := range c.pods {
+			p.Age++
+		}
+	}
+	d.Image = &#34;v2&#34;
+	for tick := range 30 {
+		Reconcile(d, c)
+		if r := readyCount(c); r &lt; d.Replicas {
+			t.Fatalf(&#34;tick %d: only %d ready, want &gt;= %d: %v&#34;, tick, r, d.Replicas, c)
+		}
+		if len(c.pods) &gt; d.Replicas+d.MaxSurge {
+			t.Fatalf(&#34;tick %d: %d pods, max %d&#34;, tick, len(c.pods), d.Replicas+d.MaxSurge)
+		}
+		for _, p := range c.pods {
+			p.Age++
+		}
+	}
+	for _, p := range c.pods {
+		if p.Image != &#34;v2&#34; {
+			t.Fatalf(&#34;rollout did not finish: %v&#34;, c)
+		}
+	}
+}
+
+// Reconcile is idempotent: in the desired state, it does nothing.
+func TestReconcileInSyncDoesNothing(t *testing.T) {
+	c := &amp;Cluster{}
+	d := Desired{Replicas: 2, Image: &#34;v1&#34;, MaxSurge: 1}
+	Reconcile(d, c)
+	for _, p := range c.pods {
+		p.Age = 5
+	}
+	if acts := Reconcile(d, c); len(acts) != 0 {
+		t.Fatalf(&#34;in sync but acted: %v&#34;, acts)
+	}
+}
+
+func TestScaleDown(t *testing.T) {
+	c := &amp;Cluster{}
+	d := Desired{Replicas: 4, Image: &#34;v1&#34;, MaxSurge: 1}
+	Reconcile(d, c)
+	d.Replicas = 2
+	Reconcile(d, c)
+	if len(c.pods) != 2 {
+		t.Fatalf(&#34;want 2 pods, got %v&#34;, c)
+	}
+}
+</code></pre><pre class="output" data-test="52-cloud-native/reconcile">=== RUN   TestRollingUpdateKeepsCapacity
+--- PASS: TestRollingUpdateKeepsCapacity
+=== RUN   TestReconcileInSyncDoesNothing
+--- PASS: TestReconcileInSyncDoesNothing
+=== RUN   TestScaleDown
+--- PASS: TestScaleDown
+PASS
+ok  	goguide/52-cloud-native/reconcile</pre></figure>
+  <p>Removing the "only when a new pod is ready" check makes <code>TestRollingUpdateKeepsCapacity</code> fail at the first step of the update, with 0 ready pods. That's exactly the outage <code>maxUnavailable: 0</code> prevents.</p>
+
+  <h3>The Deployment manifest</h3>
+  <figure class="code" data-src="52-cloud-native/k8s/deployment.yaml"><pre><code class="language-yaml"># Deployment and Service for the shortener (Topic 45), with the settings a
+# Go service needs to run well on Kubernetes. Shown for reference: the guide
+# doesn&#39;t apply it to a cluster.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shortener
+  labels: { app: shortener }
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app: shortener }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }   # the reconcile demo&#39;s rules
+  template:
+    metadata:
+      labels: { app: shortener }
+    spec:
+      terminationGracePeriodSeconds: 30     # &gt; the app&#39;s shutdown timeout (10s)
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534                     # matches USER in Dockerfile.scratch (Topic 46)
+      containers:
+        - name: shortener
+          image: ghcr.io/example/shortener:v1.4.0   # an immutable tag, never :latest
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: ADDR, value: &#34;0.0.0.0:8080&#34; }
+            - { name: BASE_URL, value: &#34;https://sho.rt&#34; }
+            - name: API_KEY
+              valueFrom: { secretKeyRef: { name: shortener, key: api-key } }
+            - name: GOMEMLIMIT                # soft limit ≈ 90% of the memory limit (Topic 49)
+              value: &#34;230MiB&#34;
+          resources:
+            requests: { cpu: 250m, memory: 128Mi }
+            limits: { memory: 256Mi }         # Go 1.25+ also reads a CPU limit for GOMAXPROCS
+          readinessProbe:                     # &#34;send me traffic?&#34; → /readyz checks the store
+            httpGet: { path: /readyz, port: 8080 }
+            periodSeconds: 5
+          livenessProbe:                      # &#34;restart me?&#34; → /healthz checks only the process
+            httpGet: { path: /healthz, port: 8080 }
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:                          # let load balancers stop sending traffic first;
+              # the sleep action needs a recent Kubernetes (scratch images have no sleep binary)
+              sleep: { seconds: 5 }
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [&#34;ALL&#34;] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shortener
+spec:
+  selector: { app: shortener }
+  ports: [{ port: 80, targetPort: 8080 }]
+</code></pre></figure>
+  <p>Shown for reference: the guide doesn't contact a cluster. Every setting matches something from earlier topics. The probes are the capstone's <code>/healthz</code> and <code>/readyz</code>, the user ID matches the scratch image, and the grace period is longer than the app's shutdown timeout.</p>
+
+  <h3>A real controller with client-go</h3>
+  <figure class="code" data-src="52-cloud-native/testdata/informer.go"><pre><code class="language-go">// A real controller&#39;s skeleton with client-go (k8s.io/client-go). Shown for
+// reference: it needs a cluster and the client-go module, so the guide does
+// not build or run it (it lives in testdata/, which the go tool ignores).
+package main
+
+import (
+	&#34;context&#34;
+	&#34;log/slog&#34;
+	&#34;os/signal&#34;
+	&#34;syscall&#34;
+	&#34;time&#34;
+
+	apierrors &#34;k8s.io/apimachinery/pkg/api/errors&#34;
+	&#34;k8s.io/client-go/informers&#34;
+	&#34;k8s.io/client-go/kubernetes&#34;
+	appslisters &#34;k8s.io/client-go/listers/apps/v1&#34;
+	&#34;k8s.io/client-go/rest&#34;
+	&#34;k8s.io/client-go/tools/cache&#34;
+	&#34;k8s.io/client-go/util/workqueue&#34;
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+
+	cfg, err := rest.InClusterConfig() // uses the pod&#39;s service account
+	if err != nil {
+		panic(err)
+	}
+	client := kubernetes.NewForConfigOrDie(cfg)
+
+	// An informer watches the API server and keeps a local cache, so the
+	// controller reads from memory instead of hammering the API.
+	factory := informers.NewSharedInformerFactory(client, 10*time.Minute)
+	deployments := factory.Apps().V1().Deployments()
+
+	// Events only enqueue a key; the worker reconciles whatever the current
+	// state is (level-triggered), and failures are retried with backoff.
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
+	enqueue := func(obj any) {
+		if key, err := cache.MetaNamespaceKeyFunc(obj); err == nil {
+			queue.Add(key)
+		}
+	}
+	deployments.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    enqueue,
+		UpdateFunc: func(_, obj any) { enqueue(obj) },
+		DeleteFunc: enqueue,
+	})
+
+	factory.Start(ctx.Done())
+	cache.WaitForCacheSync(ctx.Done(), deployments.Informer().HasSynced)
+
+	go func() { &lt;-ctx.Done(); queue.ShutDown() }()
+	for {
+		key, shutdown := queue.Get()
+		if shutdown {
+			return
+		}
+		if err := reconcile(ctx, deployments.Lister(), key); err != nil {
+			slog.Error(&#34;reconcile failed, retrying&#34;, &#34;key&#34;, key, &#34;err&#34;, err)
+			queue.AddRateLimited(key)
+		} else {
+			queue.Forget(key)
+		}
+		queue.Done(key)
+	}
+}
+
+func reconcile(ctx context.Context, lister appslisters.DeploymentLister, key string) error {
+	ns, name, err := cache.SplitMetaNamespaceKey(key)
+	if err != nil {
+		return nil // malformed key: retrying won&#39;t help
+	}
+	d, err := lister.Deployments(ns).Get(name) // from the local cache
+	if apierrors.IsNotFound(err) {
+		return nil // deleted: clean up anything we created for it, then done
+	}
+	if err != nil {
+		return err
+	}
+	// Compare d.Spec (desired) with what exists, create/update/delete the
+	// difference through the client, then write d.Status. Never assume the
+	// previous event: always work from the current state.
+	_ = d
+	return nil
+}
+</code></pre></figure>
+  <p>This is reference code only: it needs <code>k8s.io/client-go</code> and a cluster, so it isn't compiled or run here. The shape is what matters. <em>Informers</em> keep a local copy of the cluster's state, events only add keys to a queue, workers reconcile from the local copy, and failures are retried with growing, rate-limited waits. <code>controller-runtime</code> wraps exactly this into one <code>Reconcile(ctx, req)</code> method.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Liveness probes that check dependencies</strong><p>If liveness fails when the database is down, Kubernetes restarts every pod. That makes the outage worse, and every pod hits the database at once when it comes back. Dependencies belong in readiness only.</p></div>
+  <div class="gotcha"><strong>Exiting the instant SIGTERM arrives</strong><p>Routing and load balancers take seconds to update. Exiting at once drops running requests and the new ones still being sent to you. Wait, finish requests with <code>Shutdown</code>, then exit within the grace period.</p></div>
+  <aside class="hook"><p>When a shop closes, the sign on the motorway still points to it for a few minutes. A good shopkeeper keeps the door open a little after turning the sign around, so the last few drivers aren't turned away.</p><p><b>Remember:</b> On SIGTERM: fail readiness, keep serving a few seconds, then shut down.</p></aside>
+  <div class="gotcha"><strong>A memory limit without GOMEMLIMIT</strong><p>The GC aims at heap growth (GOGC), not the container's limit, so a spike can go over the limit and the kernel kills the pod. Set <code>GOMEMLIMIT</code> below the limit.</p></div>
+  <div class="gotcha"><strong>Controller logic that reacts to single events</strong><p>Code that only acts on "pod deleted" events breaks when events are missed or the controller restarts. Always reconcile from the full current state.</p></div>
+  <div class="gotcha"><strong>Tags that can change</strong><p><code>image: shortener:latest</code> makes rollbacks and audits meaningless, and different machines may run different code. Use fixed version tags or digests.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>The shop already behaves the way Kubernetes wants: config from the environment, JSON logs, <code>/healthz</code> and <code>/readyz</code>, a graceful shutdown on SIGTERM. One thing is missing, then the manifests.</p>
+  <ol class="build-files">
+    <li>After a pod's <code>/readyz</code> turns 503, Kubernetes takes a few seconds to stop sending it traffic. Requests that arrive in that time must still be served. Add a drain delay to <code>config/config.go</code>:
+      <figure class="code" data-in="shop/part-09/config/config.go"><pre><code class="language-go">	MemoryLimit     string        // DUKAAN_MEMORY_LIMIT, e.g. &quot;256MiB&quot;
+	// DrainDelay is how long to keep serving after /readyz turns 503,
+	// while load balancers stop sending traffic (Topic 52). Default 0.
+	// Kubernetes&#x27; grace period must cover DrainDelay + ShutdownTimeout.
+	DrainDelay time.Duration // DUKAAN_DRAIN_DELAY, e.g. &quot;5s&quot;
+}
+// ...
+	c.ShutdownTimeout = d
+	if c.DrainDelay, err = time.ParseDuration(or(&quot;DUKAAN_DRAIN_DELAY&quot;, &quot;0s&quot;)); err != nil || c.DrainDelay &lt; 0 {
+		errs = append(errs, fmt.Errorf(&quot;DUKAAN_DRAIN_DELAY: want a duration like 5s&quot;))
+	}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-09/config/drain_test.go"><pre><code class="language-go">package config
+
+import (
+	&#34;strings&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+)
+
+func TestDrainDelay(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	c, err := Load(env(nil))
+	if err != nil || c.DrainDelay != 0 {
+		t.Errorf(&#34;default = %v, %v; want 0 (no delay outside Kubernetes)&#34;, c.DrainDelay, err)
+	}
+	c, err = Load(env(map[string]string{&#34;DUKAAN_DRAIN_DELAY&#34;: &#34;5s&#34;}))
+	if err != nil || c.DrainDelay != 5*time.Second {
+		t.Errorf(&#34;5s = %v, %v&#34;, c.DrainDelay, err)
+	}
+	for _, bad := range []string{&#34;-1s&#34;, &#34;soon&#34;} {
+		if _, err := Load(env(map[string]string{&#34;DUKAAN_DRAIN_DELAY&#34;: bad})); err == nil || !strings.Contains(err.Error(), &#34;DUKAAN_DRAIN_DELAY&#34;) {
+			t.Errorf(&#34;%q: err = %v, want one naming DUKAAN_DRAIN_DELAY&#34;, bad, err)
+		}
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-09/config" data-test-run="TestDrainDelay">=== RUN   TestDrainDelay
+--- PASS: TestDrainDelay
+PASS
+ok  	github.com/you/dukaan/config</pre></figure></li>
+    <li>Wait that long in <code>cmd/dukaan/main.go</code>, between failing readiness and shutting down:
+      <figure class="code" data-in="shop/part-09/cmd/dukaan/main.go"><pre><code class="language-go">	app.health.Drain()
+	// Kubernetes needs a few seconds to stop sending traffic once /readyz
+	// fails; requests still arriving in that time get served (Topic 52).
+	time.Sleep(cfg.DrainDelay)
+</code></pre></figure></li>
+    <li>I checked it with the real program and <code>DUKAAN_DRAIN_DELAY=2s</code>: after SIGTERM, <code>/readyz</code> answered 503 while a product request still got 200, and two seconds later the log said <code>stopped cleanly</code>.</li>
+    <li>Now the manifests, in <code>deploy/k8s/</code>. The ConfigMap holds settings; the Secret example shows the shape of the secret ones (commit only the example):
+      <figure class="code" data-src="shop/part-09/deploy/k8s/configmap.yaml"><pre><code class="language-yaml"># Settings that aren&#39;t secret. The pods read them as environment
+# variables (Topic 39). Change one, then restart the pods:
+#   kubectl rollout restart deployment/dukaan
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dukaan
+data:
+  DUKAAN_ADDR: &#34;:8080&#34;
+  DUKAAN_METRICS_ADDR: &#34;:9090&#34;
+  DUKAAN_LOG_LEVEL: info
+  DUKAAN_SHUTDOWN_TIMEOUT: 20s
+  # Keep serving for 5s after /readyz fails, while Kubernetes takes the
+  # pod out of the Service. 5s + 20s fits in the 30s grace period.
+  DUKAAN_DRAIN_DELAY: 5s
+  # About 90% of the 256Mi memory limit, so the GC works harder before
+  # the kernel kills the pod (Topic 49).
+  DUKAAN_MEMORY_LIMIT: 230MiB
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-09/deploy/k8s/secret.example.yaml"><pre><code class="language-yaml"># An example only. Copy it to secret.yaml, fill in real values, and
+# apply it; never commit the real file (add it to .gitignore). Better
+# still, let a secret manager create it.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: dukaan
+type: Opaque
+stringData:
+  DUKAAN_DATABASE_URL: postgres://dukaan:CHANGE-ME@postgres.example.internal:5432/dukaan?sslmode=require
+  DUKAAN_REDIS_URL: redis://redis.example.internal:6379/0
+</code></pre></figure></li>
+    <li>The Deployment: three pods, probes, resource requests and limits, and a locked-down container. The grace period (30s) covers the drain delay (5s) plus the shutdown timeout (20s):
+      <figure class="code" data-src="shop/part-09/deploy/k8s/deployment.yaml"><pre><code class="language-yaml">apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dukaan
+  labels:
+    app: dukaan
+spec:
+  replicas: 3 # the HPA (hpa.yaml) takes over from here
+  selector:
+    matchLabels:
+      app: dukaan
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0 # never fewer than 3 ready pods during a deploy
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: dukaan
+    spec:
+      # SIGTERM, then this long before SIGKILL. It must cover the drain
+      # delay (5s) plus the shutdown timeout (20s).
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: dukaan
+          # A fixed version (or a digest), never :latest, so a rollback
+          # means something and every pod runs the same code.
+          image: registry.example.com/dukaan:0.2.0
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: metrics
+              containerPort: 9090
+          envFrom:
+            - configMapRef:
+                name: dukaan
+            - secretRef:
+                name: dukaan
+          resources:
+            requests: # what the scheduler reserves
+              cpu: 250m
+              memory: 128Mi
+            limits: # Go 1.25+ sets GOMAXPROCS from the CPU limit by itself
+              cpu: &#34;1&#34;
+              memory: 256Mi
+          # Liveness: &#34;is the program stuck?&#34; Failing restarts the pod, so
+          # it must not check the database: a database outage would
+          # restart every pod for nothing.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          # Readiness: &#34;send me traffic?&#34; Failing only takes the pod out of
+          # the Service. /readyz checks the database and turns 503 while
+          # the pod shuts down.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true # the shop never writes to disk
+            capabilities:
+              drop: [&#34;ALL&#34;]
+</code></pre></figure></li>
+    <li>The Service gives the pods one name; the HorizontalPodAutoscaler adds pods when CPU use passes 70%:
+      <figure class="code" data-src="shop/part-09/deploy/k8s/service.yaml"><pre><code class="language-yaml"># One stable name and address for all the dukaan pods. Only ready pods
+# (readinessProbe passing) get traffic. Metrics (9090) stay inside the
+# cluster: Prometheus scrapes the pods directly.
+apiVersion: v1
+kind: Service
+metadata:
+  name: dukaan
+spec:
+  selector:
+    app: dukaan
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-09/deploy/k8s/hpa.yaml"><pre><code class="language-yaml"># Adds pods when the average CPU use passes 70% of the requested CPU
+# (250m), and removes them when it falls, between 3 and 10 pods.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: dukaan
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: dukaan
+  minReplicas: 3
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+</code></pre></figure></li>
+    <li>Apply them to a cluster you control (a local kind or minikube cluster is fine). The guide doesn't run a cluster; I only checked that each file parses as YAML:
+      <figure class="code"><pre><code class="language-sh">$ kubectl apply -f deploy/k8s/configmap.yaml -f secret.yaml -f deploy/k8s/
+$ kubectl rollout status deployment/dukaan
+$ kubectl get pods -l app=dukaan</code></pre></figure></li>
+  </ol>
+  <p>That's Part 9. The owner has an admin tool, catalogs move in and out as CSV without half-written files, and the shop has everything it needs to run on Kubernetes. Part 10 steps back: how it would scale, cleaner constructors, a gotchas checklist, and turning the project into a portfolio piece.</p>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-09</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>Why is Go so popular for cloud-native and infrastructure software?</summary><div class="answer">
+    <p><b>Short answer:</b> self-contained programs, fast startup, low memory, cheap concurrency and a strong networking library; and Kubernetes itself is written in Go.</p>
+    <p>It compiles to small static binaries that fit in minimal containers, starts fast, uses little memory, handles massive concurrency cheaply with goroutines (perfect for watching and serving many connections), has an excellent networking standard library, and cross-compiles easily. Kubernetes, Docker, etcd, Prometheus and Terraform are written in Go, which also makes Go the natural language for extending them.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between liveness and readiness probes?</summary><div class="answer">
+    <p><b>Short answer:</b> liveness asks "is the program broken?" (failing restarts it); readiness asks "can it take traffic now?" (failing takes it out of the Service).</p>
+    <p>Readiness asks "should this pod receive traffic now?" Failing removes it from Service endpoints without restarting it, which is useful during startup, warmup or dependency outages. Liveness asks "is this process broken beyond repair?" Failing restarts the container. Liveness should check only the process itself (it can respond), never external dependencies. A startup probe delays both checks for slow-booting apps.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What should a Go service do when it receives SIGTERM in Kubernetes?</summary><div class="answer">
+    <p><b>Short answer:</b> stop taking new traffic, finish running requests with <code>srv.Shutdown</code>, close pools, flush telemetry, and exit before the grace period ends.</p>
+    <p>Stop getting new traffic (fail readiness, or rely on a preStop delay while endpoints update), then call <code>http.Server.Shutdown(ctx)</code> to stop accepting connections and wait for in-flight requests, close database pools and flush telemetry, and exit with code 0 before <code>terminationGracePeriodSeconds</code> runs out, at which point Kubernetes sends SIGKILL. In Go: <code>signal.NotifyContext(ctx, syscall.SIGTERM)</code>, then the shutdown sequence.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How does a Kubernetes Deployment perform a rolling update?</summary><div class="answer">
+    <p><b>Short answer:</b> it starts new pods and stops old ones a few at a time, within the <code>maxSurge</code> and <code>maxUnavailable</code> limits, waiting for readiness.</p>
+    <p>The Deployment controller creates a new ReplicaSet for the new pod template and gradually scales it up while scaling the old one down, bounded by <code>maxSurge</code> (extra pods allowed) and <code>maxUnavailable</code> (pods allowed below desired). Old pods are removed only as new pods pass readiness. Pause, resume and rollback are supported via revision history. It works only if old and new versions can run side by side (expand/contract, Topic 48).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What do resource requests and limits mean for a Go program?</summary><div class="answer">
+    <p><b>Short answer:</b> requests are what the pod is guaranteed when it's placed; limits are hard caps: over the memory limit gets it killed, and a CPU limit slows it.</p>
+    <p>Requests reserve CPU and memory for scheduling. Limits cap usage: exceeding the memory limit OOM-kills the container, and a CPU limit throttles it, which shows up as latency. For Go, set <code>GOMEMLIMIT</code> to around 90% of the memory limit so the GC works harder before the kernel kills you, and make GOMAXPROCS match the CPU limit. Go 1.25 does this automatically from cgroups, and older versions use <code>automaxprocs</code>. Otherwise a 2-CPU pod on a 64-core node runs 64 Ps and gets throttled.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does "level-triggered" mean for controllers, and why does it matter?</summary><div class="answer">
+    <p><b>Short answer:</b> the controller acts on the current state, not on single events, so missed or repeated events don't break it.</p>
+    <p>A level-triggered controller acts on the current observed state ("there are 2 pods, 3 are wanted") rather than on individual events ("a pod was deleted"). Events can be missed, duplicated or reordered, and controllers restart. Recomputing from the full state each time makes reconciliation correct anyway and idempotent: running it again when in sync does nothing. Events are used only as hints for <em>when</em> to reconcile.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do services find each other inside a Kubernetes cluster?</summary><div class="answer">
+    <p><b>Short answer:</b> through Services: each one gets a stable DNS name, like <code>name.namespace.svc</code>, that points at its ready pods.</p>
+    <p>Through Services and cluster DNS: a Service gets a stable virtual IP and a name like <code>orders.shop.svc.cluster.local</code>, resolving to that IP, and kube-proxy or the CNI load-balances to ready pod endpoints. Go clients just dial the DNS name. For gRPC, which keeps long-lived HTTP/2 connections, use a headless Service with client-side load balancing, or a mesh, so load spreads across pods.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What is an operator, and how would you build one in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> a custom controller that manages your own resource type (a CRD); build it in Go with controller-runtime or Kubebuilder.</p>
+    <p>An operator is a custom controller managing a custom resource (a CRD) that encodes operational knowledge, for example a <code>Database</code> resource that provisions a StatefulSet, users, backups and handles upgrades. In Go, use Kubebuilder or <code>controller-runtime</code>: define the API types, generate the CRD and DeepCopy code, and implement <code>Reconcile(ctx, req)</code>. That method reads the object from the informer cache, computes the desired child resources, creates or updates them (owner references for garbage collection), updates status with conditions, uses finalizers for external cleanup, and returns requeue or error for retries. Make it idempotent and test with envtest.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>gRPC load balancing in Kubernetes is uneven. Why, and how do you fix it?</summary><div class="answer">
+    <p><b>Short answer:</b> one long-lived HTTP/2 connection sticks to one pod, so use client-side balancing over a headless Service, or a mesh or L7 proxy.</p>
+    <p>gRPC multiplexes all calls over one long-lived HTTP/2 connection. A ClusterIP Service balances <em>connections</em> (layer 4), so each client sticks to one pod. Fixes: a headless Service plus gRPC's DNS resolver and <code>round_robin</code> policy (client-side balancing), a service mesh or L7 proxy (Envoy, Linkerd) balancing per request, or periodically recycling connections (<code>MaxConnectionAge</code> on the server) so clients redistribute.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you make a Go service ready for autoscaling?</summary><div class="answer">
+    <p><b>Short answer:</b> keep pods stateless, start fast, set accurate resource requests, have a good readiness probe, and shut down gracefully.</p>
+    <p>Keep it stateless (sessions and caches in Redis, files in object storage), start fast with honest readiness, shut down gracefully so scale-in drops nothing, expose the right signal (CPU if CPU-bound, otherwise requests in flight or queue depth via custom metrics for the HPA or KEDA), set accurate requests so the scheduler and HPA math work, size connection pools per pod with the database's total limit in mind, and load-test the scaling behavior including cold-start latency.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Kubernetes runs your Go program in pods, managed by Deployments, behind Services, configured by ConfigMaps and Secrets.</li>
+    <li>Readiness checks dependencies, liveness checks only the program. Graceful shutdown on SIGTERM, with a preStop delay.</li>
+    <li>Set <code>GOMEMLIMIT</code> under the memory limit. GOMAXPROCS follows the CPU limit (Go 1.25+).</li>
+    <li>Controllers are level-triggered reconcile loops that are safe to repeat. A rolling update is that loop, with limits on extra and missing pods.</li>
+    <li>Operators (a CRD plus a controller, built with controller-runtime) extend Kubernetes in Go.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

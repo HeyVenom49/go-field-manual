@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sync &amp; atomic · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/mutex-lock.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="24-sync">
+<main class="topic">
+<header>
+  <p class="kicker">Part 4, topic 24</p>
+  <h1>sync &amp; atomic</h1>
+  <p class="lede">When goroutines share data, something has to take turns for them. The <code>sync</code> package gives you locks, run-once setup, wait groups and object pools. <code>sync/atomic</code> gives you counters and pointer swaps that need no lock.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p>A <strong>critical section</strong> is a piece of code that must only run in one goroutine at a time. A <strong>mutex</strong> (short for "mutual exclusion") is a lock that guards it.</p>
+  <aside class="hook"><p>A mutex is the key to a shop's single changing room. Whoever holds the key goes in; everyone else waits outside. When they come out, they hand the key to the next person.</p><p><b>Remember:</b> Lock, do the shared work, unlock (with <code>defer</code>).</p></aside>
+  <table>
+    <tr><th>Tool</th><th>What it does</th><th>Typical backend use</th></tr>
+    <tr><td><code>sync.Mutex</code></td><td>Lets one goroutine at a time into a critical section</td><td>In-memory caches, counters, lists of connections</td></tr>
+    <tr><td><code>sync.RWMutex</code></td><td>Lets in many readers <em>or</em> one writer</td><td>Settings that are read a lot and rarely changed, feature flags, routing tables</td></tr>
+    <tr><td><code>sync.WaitGroup</code></td><td>Waits for a group of goroutines (<code>wg.Go</code> since 1.25)</td><td>Calling several services at once, shutdown</td></tr>
+    <tr><td><code>sync.Once</code> / <code>OnceValue</code> / <code>OnceValues</code></td><td>Runs setup exactly once (the value-returning ones since 1.21)</td><td>Opening a DB pool on first use, loading templates or keys</td></tr>
+    <tr><td><code>sync.Pool</code></td><td>Reuses temporary objects; the GC may empty it at any time</td><td>Buffers in busy encoders and loggers</td></tr>
+    <tr><td><code>sync.Map</code></td><td>A map that's safe for goroutines, tuned for two specific patterns</td><td>Caches written once, or goroutines using separate keys</td></tr>
+    <tr><td><code>sync.Cond</code></td><td>Waits for a condition, and announces changes</td><td>Rare; channels usually fit better</td></tr>
+    <tr><td><code>atomic.Int64</code>, <code>atomic.Bool</code>, <code>atomic.Pointer[T]</code></td><td>Lock-free operations on one value, including compare-and-swap (CAS)</td><td>Request counters, swapping in reloaded settings</td></tr>
+  </table>
+
+  <h3>Mutex rules</h3>
+  <ul>
+    <li>Put the mutex <strong>next to the data it guards</strong>, lowercase, and write down which fields it protects.</li>
+    <li>Write <code>mu.Lock(); defer mu.Unlock()</code> straight away, unless the locked part must be shorter than the whole function.</li>
+    <li>Keep the locked part short. <strong>Never</strong> call the network or the database while holding a lock.</li>
+    <li>Don't copy a value that contains a mutex, so use pointer receivers. <code>go vet</code> catches "passes lock by value".</li>
+    <li>Go mutexes aren't <em>reentrant</em>: if a goroutine locks the same mutex twice, it waits for itself forever (a deadlock).</li>
+  </ul>
+  <aside class="hook"><p>Never phone a slow supplier while holding the changing-room key: everyone waits for your call. Keep the locked part short, and never call the network or the database while holding a lock.</p><p><b>Remember:</b> Short critical sections; no slow calls inside a lock.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> On Node's single thread, <code>count++</code> between two <code>await</code>s can't be interrupted, so most JS developers have never needed a lock. In Go, goroutines really run in parallel. Any shared variable that one goroutine writes while another reads needs a mutex, an atomic, or a channel. That's why the <code>racy</code> example below gets the wrong answer.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: lost update, Mutex, RWMutex</h2>
+  <div class="anim" data-anim="mutex-lock" aria-label="Animation of a lost update race, a mutex serializing access, and RWMutex readers and writer"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Counters, flags and a database pool opened on first use</h3>
+    <p>An API gateway counts hits per endpoint for a dashboard. The first version used a plain map, and crashed under load with <code>fatal error: concurrent map writes</code> (Topic 10). Now it's a struct with a <code>sync.Mutex</code>. The total request count is an <code>atomic.Int64</code>, which is cheaper than a lock for a single number.</p>
+    <p>Feature flags are read on every request but change a few times a day. So they sit behind an <code>RWMutex</code>, or as a map that's never changed but replaced whole through <code>atomic.Pointer</code>. The database pool is opened with <code>sync.OnceValue</code> on first use. So even when 50 requests arrive at once right after startup, it connects exactly once.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>The bug: a counter with no protection</h3>
+  <p>The output is <strong>just an example</strong>: the number changes on every run, and that's the bug. Topic 27 shows what the race detector says about this program.</p>
+  <figure class="code" data-src="24-sync/racy/main.go"><pre><code class="language-go">// BROKEN ON PURPOSE: counter++ from many goroutines without synchronization.
+// It is a read-modify-write, so concurrent updates get lost (a data race).
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+)
+
+func main() {
+	counter := 0
+	var wg sync.WaitGroup
+	for range 1000 {
+		wg.Go(func() {
+			for range 1000 {
+				counter++ // DATA RACE
+			}
+		})
+	}
+	wg.Wait()
+	fmt.Println(&#34;expected 1000000, got&#34;, counter)
+}
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ go run ./24-sync/racy   # trimmed output from a real run; differs every time
+expected 1000000, got 252584</code></pre></figure>
+
+  <h3>The fix: a Mutex</h3>
+  <figure class="code" data-src="24-sync/mutex/main.go"><pre><code class="language-go">// A Mutex makes the read-modify-write a critical section: one goroutine at a time.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+)
+
+// Stats counts requests per endpoint for a whole server.
+type Stats struct {
+	mu   sync.Mutex // guards hits; keep it next to the data it protects
+	hits map[string]int
+}
+
+func (s *Stats) Hit(path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock() // unlocks even if the code below panics
+	s.hits[path]++
+}
+
+func (s *Stats) Get(path string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hits[path]
+}
+
+func main() {
+	s := &amp;Stats{hits: map[string]int{}}
+	var wg sync.WaitGroup
+	for range 1000 {
+		wg.Go(func() {
+			for range 1000 {
+				s.Hit(&#34;/orders&#34;)
+			}
+		})
+	}
+	wg.Wait()
+	fmt.Println(&#34;expected 1000000, got&#34;, s.Get(&#34;/orders&#34;))
+}
+</code></pre><pre class="output" data-run="24-sync/mutex">expected 1000000, got 1000000</pre></figure>
+
+  <h3>RWMutex for data that's mostly read</h3>
+  <figure class="code" data-src="24-sync/rwcache/main.go"><pre><code class="language-go">// RWMutex: many readers at once, writers get exclusive access.
+// Good for read-mostly data such as feature flags or config.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+)
+
+type Flags struct {
+	mu    sync.RWMutex
+	flags map[string]bool
+}
+
+func (f *Flags) Enabled(name string) bool {
+	f.mu.RLock() // shared lock: other readers can hold it too
+	defer f.mu.RUnlock()
+	return f.flags[name]
+}
+
+func (f *Flags) Set(name string, on bool) {
+	f.mu.Lock() // exclusive: waits for readers to finish, blocks new ones
+	defer f.mu.Unlock()
+	f.flags[name] = on
+}
+
+func main() {
+	f := &amp;Flags{flags: map[string]bool{&#34;new-checkout&#34;: false}}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	seenOn := 0
+	f.Set(&#34;new-checkout&#34;, true) // an admin flips the flag
+	for range 500 {             // 500 concurrent requests read it
+		wg.Go(func() {
+			if f.Enabled(&#34;new-checkout&#34;) {
+				mu.Lock()
+				seenOn++
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	fmt.Println(&#34;requests that saw the flag on:&#34;, seenOn)
+}
+</code></pre><pre class="output" data-run="24-sync/rwcache">requests that saw the flag on: 500</pre></figure>
+
+  <h3><code>sync.Once</code> and <code>sync.OnceValue</code></h3>
+  <figure class="code" data-src="24-sync/once/main.go"><pre><code class="language-go">// sync.Once runs initialization exactly once, even when many goroutines race
+// to trigger it. sync.OnceValue (Go 1.21+) also returns the value.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+	&#34;sync/atomic&#34;
+)
+
+type DB struct{ DSN string }
+
+var connects atomic.Int32
+
+// getDB lazily opens the pool on first use and returns the same one afterwards.
+var getDB = sync.OnceValue(func() *DB {
+	connects.Add(1) // pretend this is an expensive connect
+	return &amp;DB{DSN: &#34;postgres://orders&#34;}
+})
+
+func main() {
+	var wg sync.WaitGroup
+	pools := make([]*DB, 50)
+	for i := range 50 { // 50 requests arrive at once on a cold start
+		wg.Go(func() { pools[i] = getDB() })
+	}
+	wg.Wait()
+
+	same := true
+	for _, p := range pools {
+		same = same &amp;&amp; p == pools[0]
+	}
+	fmt.Println(&#34;connect calls:&#34;, connects.Load(), &#34;| everyone got the same pool:&#34;, same)
+
+	var once sync.Once
+	for range 3 {
+		once.Do(func() { fmt.Println(&#34;migrations ran&#34;) }) // printed once
+	}
+}
+</code></pre><pre class="output" data-run="24-sync/once">connect calls: 1 | everyone got the same pool: true
+migrations ran</pre></figure>
+
+  <h3>Atomics: counters, settings pointers, compare-and-swap</h3>
+  <figure class="code" data-src="24-sync/atomics/main.go"><pre><code class="language-go">// sync/atomic: lock-free operations on single values. Faster than a mutex for
+// simple counters and for swapping a pointer to immutable data.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+	&#34;sync/atomic&#34;
+)
+
+type Config struct {
+	RateLimit int
+	Region    string
+}
+
+func main() {
+	var requests atomic.Int64
+	var wg sync.WaitGroup
+	for range 100 {
+		wg.Go(func() {
+			for range 100 {
+				requests.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	fmt.Println(&#34;requests:&#34;, requests.Load())
+
+	// Hot-reload config: readers Load the current pointer, a writer Stores a new one.
+	var cfg atomic.Pointer[Config]
+	cfg.Store(&amp;Config{RateLimit: 100, Region: &#34;ap-south-1&#34;})
+
+	old := cfg.Load()
+	cfg.Store(&amp;Config{RateLimit: 250, Region: &#34;ap-south-1&#34;}) // never mutate a published Config
+	fmt.Println(&#34;old:&#34;, old.RateLimit, &#34;new:&#34;, cfg.Load().RateLimit)
+
+	// Compare-and-swap: only succeeds if the value is still what we expect
+	var state atomic.Int32 // 0 = idle, 1 = running
+	fmt.Println(&#34;first start:&#34;, state.CompareAndSwap(0, 1))
+	fmt.Println(&#34;second start:&#34;, state.CompareAndSwap(0, 1)) // already running
+}
+</code></pre><pre class="output" data-run="24-sync/atomics">requests: 10000
+old: 100 new: 250
+first start: true
+second start: false</pre></figure>
+
+  <h3><code>sync.Pool</code> for reusable buffers</h3>
+  <figure class="code" data-src="24-sync/pool/main.go"><pre><code class="language-go">// sync.Pool reuses temporary objects (like buffers) to cut allocations in hot
+// paths. Pooled objects may be dropped at any GC: never store state you need.
+package main
+
+import (
+	&#34;bytes&#34;
+	&#34;fmt&#34;
+	&#34;sync&#34;
+)
+
+var bufPool = sync.Pool{
+	New: func() any { return new(bytes.Buffer) }, // called when the pool is empty
+}
+
+func renderInvoice(id, cents int) string {
+	buf := bufPool.Get().(*bytes.Buffer)
+	defer func() {
+		buf.Reset() // clean it before giving it back
+		bufPool.Put(buf)
+	}()
+	fmt.Fprintf(buf, &#34;INVOICE #%d: ₹%d.%02d&#34;, id, cents/100, cents%100)
+	return buf.String() // copy out: buf will be reused
+}
+
+func main() {
+	for i, amount := range []int{49900, 1250, 79900} {
+		fmt.Println(renderInvoice(1000+i, amount))
+	}
+}
+</code></pre><pre class="output" data-run="24-sync/pool">INVOICE #1000: ₹499.00
+INVOICE #1001: ₹12.50
+INVOICE #1002: ₹799.00</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Holding a lock during slow calls</strong><p>Holding a mutex during a database query or an HTTP call makes every other goroutine wait for the network. Copy what you need while locked, unlock, then do the slow work.</p></div>
+  <div class="gotcha"><strong>Returning internal maps or slices</strong><p>A getter that returns <code>s.hits</code> lets callers read it without the lock. Return a copy (<code>maps.Clone</code>) made while holding the lock.</p></div>
+  <div class="gotcha"><strong>Mixing atomic and plain access</strong><p>If one goroutine uses <code>atomic.AddInt64(&amp;n, 1)</code> and another reads <code>n</code> directly, that's still a race. The typed atomics (<code>atomic.Int64</code>) make plain access impossible.</p></div>
+  <div class="gotcha"><strong>Using <code>sync.Pool</code> as a cache</strong><p>The garbage collector may empty a pool at any time. Only put objects in it that you can make again, and always reset them before <code>Put</code>.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Until now the in-memory store assumed one customer at a time. A web server serves many at once, and two checkouts changing the same map at the same moment is a data race: the program can crash, or sell the same kettle twice. Guard the store with a <code>sync.Mutex</code>.</p>
+  <ol class="build-files">
+    <li>In <code>memstore/memstore.go</code>: import <code>sync</code>, add a <code>mu</code> field, and start every method that reads or changes the maps with <code>s.mu.Lock()</code> and <code>defer s.mu.Unlock()</code>. Then replace the loop inside <code>All</code>: it takes a snapshot under the lock and yields without holding it, so a loop body that calls the store doesn't wait for itself forever:
+      <figure class="code" data-in="shop/part-04/memstore/memstore.go"><pre><code class="language-go">import (
+	// ...
+	&quot;sync&quot;
+)
+// ...
+type Store struct {
+	mu       sync.Mutex // guards products and orders: many requests use the store at once
+	products map[string]catalog.Product
+// ...
+func (s *Store) GetProduct(ctx context.Context, sku string) (catalog.Product, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+// ...
+func (s *Store) ListProducts(ctx context.Context) ([]catalog.Product, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+// ...
+func (s *Store) PlaceOrder(ctx context.Context, o order.Order) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+// ...
+func (s *Store) GetOrder(ctx context.Context, id string) (order.Order, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+// ...
+func (s *Store) SetStatus(ctx context.Context, id string, st order.Status) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+// ...
+func (s *Store) All() iter.Seq[catalog.Product] {
+	return func(yield func(catalog.Product) bool) {
+		// Take a snapshot under the lock, then yield without holding it,
+		// so the loop body can call the store without waiting on itself.
+		products, _ := s.ListProducts(context.Background())
+		for _, p := range products {
+			if !yield(p) {
+				return
+			}
+		}
+	}
+}
+</code></pre></figure></li>
+    <li>Add <code>memstore/race_test.go</code>: 100 customers try to buy the last 10 kettles at the same moment. Run it. Exactly 10 succeed and 90 hear "out of stock". Topic 27 runs it again with the race detector, which reports any unguarded access:
+      <figure class="code" data-src="shop/part-04/memstore/race_test.go"><pre><code class="language-go">package memstore
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;sync&#34;
+	&#34;sync/atomic&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// 100 customers try to buy the last 10 kettles at the same moment.
+func TestPlaceOrderConcurrentNeverOversells(t *testing.T) {
+	ctx := context.Background()
+	s := New(catalog.Product{SKU: &#34;KETL-05&#34;, Price: 129900, Stock: 10})
+	var ok, out atomic.Int32
+	var wg sync.WaitGroup
+	for i := range 100 {
+		wg.Go(func() {
+			o := order.Order{ID: fmt.Sprintf(&#34;o%d&#34;, i), Status: order.Pending, Lines: []order.Line{{SKU: &#34;KETL-05&#34;, Qty: 1}}}
+			err := s.PlaceOrder(ctx, o)
+			switch {
+			case err == nil:
+				ok.Add(1)
+			case errors.Is(err, checkout.ErrOutOfStock):
+				out.Add(1)
+			default:
+				t.Errorf(&#34;unexpected error: %v&#34;, err)
+			}
+		})
+	}
+	wg.Wait()
+	p, _ := s.GetProduct(ctx, &#34;KETL-05&#34;)
+	if ok.Load() != 10 || out.Load() != 90 || p.Stock != 0 {
+		t.Errorf(&#34;sold %d, refused %d, stock left %d; want 10, 90, 0&#34;, ok.Load(), out.Load(), p.Stock)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-04/memstore" data-test-run="TestPlaceOrderConcurrentNeverOversells">=== RUN   TestPlaceOrderConcurrentNeverOversells
+--- PASS: TestPlaceOrderConcurrentNeverOversells
+PASS
+ok  	github.com/you/dukaan/memstore</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-04</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>Why is <code>counter++</code> from multiple goroutines unsafe?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>counter++</code> is really three steps (read, add, write), so two goroutines can read the same old value and one update gets lost.</p>
+    <p>It's a read-modify-write: load the value, add one, store it. Two goroutines can both load the same old value and both store old+1, losing an increment. Without synchronization it's also a data race, which the Go memory model treats as undefined behavior. Fix it with a <code>sync.Mutex</code> around the increment, an <code>atomic.Int64</code>, or by giving the counter a single owning goroutine.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between <code>Mutex</code> and <code>RWMutex</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> a <code>Mutex</code> lets in one goroutine at a time; an <code>RWMutex</code> lets in many readers at once, or one writer.</p>
+    <p>A Mutex allows exactly one holder. An RWMutex has two modes: any number of goroutines can hold the read lock (<code>RLock</code>) together, while the write lock (<code>Lock</code>) is exclusive and waits for readers to leave. RWMutex helps when reads vastly outnumber writes and critical sections are non-trivial. For short critical sections or frequent writes, its extra bookkeeping can make it slower than a plain Mutex.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is <code>sync.Once</code> used for?</summary><div class="answer">
+    <p><b>Short answer:</b> to run setup code exactly once, even if many goroutines ask for it at the same time.</p>
+    <p>Running a function exactly once, no matter how many goroutines call <code>once.Do(f)</code> concurrently. All callers block until the first call completes, so they see the initialized result. It's used for lazy initialization: DB pools, loading config or keys, building expensive lookup tables. Go 1.21 added <code>sync.OnceValue</code> and <code>OnceValues</code>, which wrap a function returning a value (and an error).</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why use <code>defer mu.Unlock()</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> so the lock is always released, on every return path and even during a panic.</p>
+    <p>It guarantees the unlock happens on every return path, including early returns and panics. Forgetting an unlock on one error path is a classic deadlock bug. The cost of <code>defer</code> is negligible in modern Go. Only skip it when you deliberately need to release the lock before the function ends, for example to do slow I/O afterwards.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>When would you use atomics instead of a mutex?</summary><div class="answer">
+    <p><b>Short answer:</b> for a single independent value, like a counter or a pointer to swap; use a mutex when several values must change together.</p>
+    <p>For single-word state updated independently: counters, gauges, flags, and swapping a pointer to an immutable struct (copy-on-write config with <code>atomic.Pointer[T]</code>). Atomics avoid lock overhead and can't deadlock. Use a mutex as soon as several values must change together consistently (an invariant across fields, or map plus counter), because a series of atomics doesn't make a compound update atomic.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>When is <code>sync.Map</code> better than a map with a mutex?</summary><div class="answer">
+    <p><b>Short answer:</b> when keys are written once and then read many times, or when goroutines work on separate keys; otherwise a map with a mutex is usually better.</p>
+    <p>The docs name two cases: entries written once and then read many times (growing caches), and goroutines reading, writing and overwriting disjoint sets of keys. There it reduces lock contention. For other patterns, including frequent updates to the same keys, needing the length, or typed values, a regular map with a <code>Mutex</code>/<code>RWMutex</code> (or a sharded map) is usually simpler, type-safe and as fast or faster.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is <code>sync.Pool</code>, and what are its pitfalls?</summary><div class="answer">
+    <p><b>Short answer:</b> a store of reusable temporary objects that saves memory allocations; the GC can empty it at any time, and you must reset objects before putting them back.</p>
+    <p>A pool of temporary objects to reuse, reducing allocations and GC pressure in hot paths (<code>encoding/json</code> and <code>fmt</code> use it internally). <code>Get</code> returns a pooled object or calls <code>New</code>, and <code>Put</code> returns one. Pitfalls: the GC may clear the pool at any time, so it's not a cache; objects must be reset before reuse or data leaks between requests; putting back huge buffers keeps memory pinned (many libraries drop buffers over a size limit); and storing non-pointer values in it allocates.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why must you not copy a struct containing a mutex?</summary><div class="answer">
+    <p><b>Short answer:</b> the copy gets its own copy of the lock's state, so the two no longer protect the same data, which leads to races or deadlocks.</p>
+    <p>The copy duplicates the lock's internal state. If it's copied while locked, the copy starts locked, and the copy and the original protect nothing in common. Methods with value receivers on such types silently operate on copies. Use pointer receivers, and pass and store pointers. <code>go vet</code>'s copylocks check reports "passes lock by value". For the same reason a <code>WaitGroup</code> must be passed by pointer.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Are Go mutexes reentrant?</summary><div class="answer">
+    <p><b>Short answer:</b> no; locking a mutex you already hold makes the goroutine wait for itself forever.</p>
+    <p>No. If a goroutine holding a Mutex calls <code>Lock</code> again (say, a locked method calling another locked method), it deadlocks. The Go team considers reentrancy a design smell that hides unclear invariants. The usual fix is to split into an exported method that locks and an unexported <code>…Locked</code> helper that assumes the lock is held, which both can call.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How does <code>sync.Mutex</code> work internally, and what is starvation mode?</summary><div class="answer">
+    <p><b>Short answer:</b> it first spins briefly, then puts waiters to sleep; if a waiter has waited over 1 ms, it switches to starvation mode and hands the lock to waiters in order.</p>
+    <p>A Mutex is a state word plus a semaphore. Uncontended Lock and Unlock are a single atomic compare-and-swap, the fast path. Under contention, a goroutine spins briefly (on multicore, when likely to succeed soon) and then parks on the semaphore. In normal mode, a woken waiter competes with newly arriving goroutines, which often win because they're already running. That's good for throughput but can starve a waiter. If a waiter fails to get the lock for more than 1 ms, the mutex switches to starvation mode: ownership is handed directly to the waiter at the front of the queue, and newcomers don't spin. It returns to normal mode when the queue drains or the waiter waited less than 1 ms.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you reduce lock contention on a hot shared structure?</summary><div class="answer">
+    <p><b>Short answer:</b> hold the lock for less time, split the data into shards with their own locks, or use atomics or copy-on-write for data that's mostly read.</p>
+    <p>First measure with the mutex profile (<code>runtime.SetMutexProfileFraction</code>, pprof). Then: shorten critical sections (no I/O, precompute outside), shard the data into N maps with their own locks by key hash, use atomics for simple counters (or per-CPU or per-shard counters summed on read), use copy-on-write immutable snapshots behind <code>atomic.Pointer</code> for read-mostly data, batch updates, or confine the state to one goroutine fed by a channel. Watch for false sharing: counters updated by different cores sitting on the same cache line can be padded apart.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What does the Go memory model guarantee about <code>sync</code> and atomics?</summary><div class="answer">
+    <p><b>Short answer:</b> an <code>Unlock</code> happens before the next <code>Lock</code> returns, and atomic operations are ordered, so anything written before them is seen by the goroutine on the other side.</p>
+    <p>For any Mutex, the n-th <code>Unlock</code> happens-before the (n+1)-th <code>Lock</code> returns, so writes made inside one critical section are visible in the next. <code>once.Do(f)</code>'s single call of <code>f</code> completes before any <code>Do</code> returns. Since Go 1.19, atomics are documented as sequentially consistent: if an atomic read observes an atomic write, the write happens-before the read, so publishing an object through <code>atomic.Pointer.Store</code> makes its fully initialized fields visible to goroutines that <code>Load</code> it. Programs without such synchronization on shared data have races, and Go makes no guarantees about racy programs beyond not corrupting memory for word-sized values.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Data that goroutines write needs a Mutex, an atomic, or a single goroutine that owns it.</li>
+    <li>Use <code>Lock</code> with <code>defer Unlock</code>, keep the locked part short, never do slow I/O while locked, and never copy locks.</li>
+    <li>RWMutex for data that's mostly read. Measure, because a plain Mutex is often just as fast.</li>
+    <li><code>Once</code>/<code>OnceValue</code> for setup that runs once. <code>Pool</code> for reusable temporary objects.</li>
+    <li>Atomics for single independent values and pointer swaps; a mutex when several values must change together.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex39">Concurrency-safe counter</a></p>
+</section>
+</main>
+</body>
+</html>

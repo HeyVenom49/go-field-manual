@@ -1,0 +1,1147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Databases · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/db-pool.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="37-databases">
+<main class="topic">
+<header>
+  <p class="kicker">Part 7, topic 37</p>
+  <h1>Databases</h1>
+  <p class="lede">Almost every backend job is "an HTTP API in front of a database". This topic covers <code>database/sql</code> and pgx with PostgreSQL: the connection pool, running queries and reading results, transactions that stay correct when many users act at once, migrations, and the classic mistakes interviewers ask about (SQL injection, N+1 queries, leaked rows).</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Two ways to talk to Postgres</h3>
+  <table>
+    <tr><th></th><th><code>database/sql</code> + a driver</th><th>pgx's own API (<code>pgxpool</code>)</th></tr>
+    <tr><td>API</td><td>Standard, and works with any SQL database (Postgres through the pgx <code>stdlib</code> driver, MySQL, SQLite)</td><td>Postgres only, a little faster, with Postgres types (arrays, JSONB, <code>COPY</code>, <code>LISTEN/NOTIFY</code>)</td></tr>
+    <tr><td>Pool</td><td><code>*sql.DB</code></td><td><code>*pgxpool.Pool</code></td></tr>
+    <tr><td>Not found</td><td><code>sql.ErrNoRows</code></td><td><code>pgx.ErrNoRows</code></td></tr>
+    <tr><td>Placeholders</td><td><code>$1, $2</code> for Postgres (<code>?</code> for MySQL/SQLite)</td><td><code>$1, $2</code></td></tr>
+  </table>
+
+  <h3>The rules that prevent most database bugs</h3>
+  <ul>
+    <li><strong><code>*sql.DB</code> and <code>*pgxpool.Pool</code> are pools</strong>: a set of open connections that requests borrow and give back. Create one at startup, share it everywhere, and close it on shutdown. Never open one per request.</li>
+    <li><strong>Always pass a context</strong> (<code>QueryContext</code>, <code>ExecContext</code>, <code>QueryRowContext</code>), usually <code>r.Context()</code>, so a cancelled request stops its query.</li>
+    <li><strong>Rows:</strong> <code>defer rows.Close()</code>, loop with <code>rows.Next()</code>, then check <code>rows.Err()</code>. A <code>Rows</code> you never close holds a connection forever.</li>
+    <li><strong>Placeholders only.</strong> Never build SQL by joining strings or with <code>fmt.Sprintf</code> from user input.</li>
+    <li><strong>NULL</strong> needs a type that can be empty: <code>sql.Null[T]</code> (Go 1.22+), <code>sql.NullString</code> and friends, or a pointer (<code>*string</code>).</li>
+    <li><strong>Transactions</strong> (a group of statements that all happen or none do): <code>tx, err := db.BeginTx(ctx, opts)</code>, then <code>defer tx.Rollback()</code> (harmless after a commit), use <code>tx</code> for every statement, and <code>tx.Commit()</code> at the end.</li>
+  </ul>
+  <aside class="hook"><p>A connection pool is a taxi stand. Requests don't build a new taxi each time (slow), they take one from the stand and give it back when done. Forget to give it back (an unclosed <code>rows</code>) and the stand empties: everyone waits.</p><p><b>Remember:</b> One pool for the whole program; always close rows; placeholders (<code>$1</code>), never string joining.</p></aside>
+
+  <h3>Isolation and locking in one table</h3>
+  <table>
+    <tr><th>Tool</th><th>Use it when</th></tr>
+    <tr><td>One all-in-one statement (<code>UPDATE … SET stock = stock - 1 WHERE stock &gt;= 1</code>)</td><td>The check and the change fit in one statement. It's the simplest and fastest option.</td></tr>
+    <tr><td><code>SELECT … FOR UPDATE</code> in a transaction</td><td>You read, decide in Go, then write. It locks the rows until commit ("pessimistic" locking).</td></tr>
+    <tr><td>Version column (<code>WHERE id=$1 AND version=$2</code>)</td><td>"Optimistic" locking: clashes are rare, so you retry or return 409 when one happens.</td></tr>
+    <tr><td>Isolation level <code>SERIALIZABLE</code></td><td>Complex rules across many rows. Expect "serialization failure" errors, and retry the whole transaction.</td></tr>
+    <tr><td>Unique constraints and <code>ON CONFLICT</code></td><td>Duplicates (emails, idempotency keys). Let the database enforce it.</td></tr>
+  </table>
+  <aside class="hook"><p><code>SELECT … FOR UPDATE</code> is putting your hand on the last packet on the shelf: others can look, but nobody else can take it until you've paid or walked away. Lock in the same order every time (by SKU) and two shoppers can never each hold the packet the other needs.</p><p><b>Remember:</b> Lock rows inside a transaction, always in the same order.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> <code>pg</code>'s <code>new Pool()</code> and <code>pool.query(sql, [params])</code> are <code>pgxpool.New</code> and <code>pool.Query(ctx, sql, args...)</code>. ORMs like Prisma or TypeORM are less common in Go. Teams usually write SQL directly with pgx, or generate type-safe Go code from SQL with <strong>sqlc</strong>. GORM exists for those who want an ORM. You'll copy rows into structs yourself, which is more typing, but every query stays visible and easy to tune.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: the connection pool</h2>
+  <div class="anim" data-anim="db-pool" aria-label="Animation of requests borrowing pooled database connections, a transaction holding one, and a request waiting when the pool is exhausted"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>A flash sale that must never oversell</h3>
+    <p>An electronics store sells 500 discounted phones at 12:00, and 20,000 users click "Buy" in the first few seconds. The checkout must create an order and reduce the stock <em>together</em> (both or neither), and two buyers must never both get the last phone.</p>
+    <ul>
+      <li>Checkout runs in a transaction. <code>SELECT stock … FOR UPDATE</code> locks the product row, the Go code checks the stock, then the <code>UPDATE</code> and <code>INSERT INTO orders</code> run, then it commits. A <code>CHECK (stock &gt;= 0)</code> rule in the table is the last line of defense.</li>
+      <li>The pool is capped at 20 connections per server across 10 servers, below Postgres's <code>max_connections</code>. Every query gets the request's context with a 2-second deadline, so overload gives fast 503s instead of a pile-up.</li>
+      <li>Schema changes ship as numbered SQL migrations, embedded in the program and applied at deploy.</li>
+      <li>The order history page went from 101 queries to 2 after an N+1 fix.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <p>These examples need a running PostgreSQL. So they live in the guide's <code>code/ext</code> module (which uses pgx), and are compiled and checked offline on every check. Their outputs are <strong>from a real run against <code>postgres:17-alpine</code> in Docker</strong>, started with:</p>
+  <figure class="code"><pre><code class="language-sh">docker run --rm -d --name guide-pg -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=guide postgres:17-alpine
+cd code/ext &amp;&amp; go run ./37-databases/basics      # each example reads DATABASE_URL, default shown below
+docker stop guide-pg</code></pre></figure>
+  <figure class="code" data-src="ext/37-databases/internal/dbdemo/dbdemo.go"><pre><code class="language-go">// Package dbdemo holds the connection string shared by the topic 37 examples.
+package dbdemo
+
+import &#34;os&#34;
+
+// DSN reads DATABASE_URL, defaulting to the throwaway container the guide uses:
+//
+//	docker run --rm -d --name guide-pg -p 127.0.0.1:55432:5432 \
+//	  -e POSTGRES_PASSWORD=guide postgres:17-alpine
+func DSN() string {
+	if v := os.Getenv(&#34;DATABASE_URL&#34;); v != &#34;&#34; {
+		return v
+	}
+	return &#34;postgres://postgres:guide@127.0.0.1:55432/postgres?sslmode=disable&#34;
+}
+</code></pre></figure>
+
+  <h3><code>database/sql</code> basics: pool, Exec, Query, QueryRow, NULL</h3>
+  <figure class="code" data-src="ext/37-databases/basics/main.go"><pre><code class="language-go">// database/sql basics with the pgx driver: the pool, queries, scanning,
+// sql.ErrNoRows and NULLs.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;database/sql&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;log&#34;
+	&#34;time&#34;
+
+	&#34;goguide/ext/37-databases/internal/dbdemo&#34;
+
+	_ &#34;github.com/jackc/pgx/v5/stdlib&#34; // registers the &#34;pgx&#34; driver
+)
+
+type Product struct {
+	ID       int64
+	Name     string
+	Price    int64           // paise
+	Discount sql.Null[int64] // Go 1.22+: a nullable column of any type
+}
+
+func main() {
+	ctx := context.Background()
+	db, err := sql.Open(&#34;pgx&#34;, dbdemo.DSN()) // no connection yet: *sql.DB is a pool
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	db.SetMaxOpenConns(10)                  // cap connections to the database
+	db.SetMaxIdleConns(5)                   // keep some warm
+	db.SetConnMaxLifetime(30 * time.Minute) // recycle (load balancers, failovers)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+
+	if err := db.PingContext(ctx); err != nil { // now it really connects
+		log.Fatal(err)
+	}
+
+	mustExec(ctx, db, `DROP TABLE IF EXISTS products`)
+	mustExec(ctx, db, `CREATE TABLE products (
+		id bigserial PRIMARY KEY, name text NOT NULL, price bigint NOT NULL, discount bigint)`)
+
+	// ExecContext for statements without rows. $1, $2 are placeholders: never
+	// build SQL by concatenating input.
+	res, err := db.ExecContext(ctx,
+		`INSERT INTO products (name, price, discount) VALUES ($1, $2, $3), ($4, $5, NULL)`,
+		&#34;kettle&#34;, 149900, 10000, &#34;toaster&#34;, 249900)
+	if err != nil {
+		log.Fatal(err)
+	}
+	n, _ := res.RowsAffected()
+	fmt.Println(&#34;inserted rows:&#34;, n)
+
+	// QueryContext returns rows: always Close, always check rows.Err.
+	rows, err := db.QueryContext(ctx, `SELECT id, name, price, discount FROM products ORDER BY id`)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p Product
+		if err := rows.Scan(&amp;p.ID, &amp;p.Name, &amp;p.Price, &amp;p.Discount); err != nil {
+			log.Fatal(err)
+		}
+		disc := &#34;none&#34;
+		if p.Discount.Valid {
+			disc = fmt.Sprint(p.Discount.V)
+		}
+		fmt.Printf(&#34;  #%d %-8s price=%d discount=%s\n&#34;, p.ID, p.Name, p.Price, disc)
+	}
+	if err := rows.Err(); err != nil { // errors during iteration land here
+		log.Fatal(err)
+	}
+
+	// QueryRowContext for exactly one row; &#34;not found&#34; is sql.ErrNoRows.
+	var name string
+	err = db.QueryRowContext(ctx, `SELECT name FROM products WHERE id = $1`, 99).Scan(&amp;name)
+	if errors.Is(err, sql.ErrNoRows) {
+		fmt.Println(&#34;product 99: not found (sql.ErrNoRows → HTTP 404)&#34;)
+	}
+
+	s := db.Stats()
+	fmt.Printf(&#34;pool: open=%d inUse=%d idle=%d maxOpen=%d\n&#34;, s.OpenConnections, s.InUse, s.Idle, s.MaxOpenConnections)
+}
+
+func mustExec(ctx context.Context, db *sql.DB, q string) {
+	if _, err := db.ExecContext(ctx, q); err != nil {
+		log.Fatal(err)
+	}
+}
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ go run ./37-databases/basics       # output from a real run against postgres:17-alpine in Docker
+inserted rows: 2
+  #1 kettle   price=149900 discount=10000
+  #2 toaster  price=249900 discount=none
+product 99: not found (sql.ErrNoRows → HTTP 404)
+pool: open=1 inUse=0 idle=1 maxOpen=10</code></pre></figure>
+  <p>Only one connection was ever opened: each statement borrowed it and gave it back.</p>
+
+  <h3>A checkout transaction with many buyers at once (pgxpool)</h3>
+  <figure class="code" data-src="ext/37-databases/checkout/main.go"><pre><code class="language-go">// Checkout: create an order and decrement stock atomically, with pgx&#39;s native
+// pool. SELECT … FOR UPDATE stops two buyers from taking the last item.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;log&#34;
+	&#34;sync&#34;
+	&#34;sync/atomic&#34;
+
+	&#34;goguide/ext/37-databases/internal/dbdemo&#34;
+
+	&#34;github.com/jackc/pgx/v5&#34;
+	&#34;github.com/jackc/pgx/v5/pgxpool&#34;
+)
+
+var ErrOutOfStock = errors.New(&#34;out of stock&#34;)
+
+func checkout(ctx context.Context, pool *pgxpool.Pool, sku string, qty int) (orderID int64, err error) {
+	tx, err := pool.Begin(ctx) // one connection is held until Commit/Rollback
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx) // no-op after a successful Commit
+
+	var stock int
+	// FOR UPDATE locks this row; a concurrent checkout waits here.
+	err = tx.QueryRow(ctx, `SELECT stock FROM inventory WHERE sku = $1 FOR UPDATE`, sku).Scan(&amp;stock)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, fmt.Errorf(&#34;sku %s: %w&#34;, sku, err)
+	} else if err != nil {
+		return 0, err
+	}
+	if stock &lt; qty {
+		return 0, ErrOutOfStock // deferred Rollback releases the lock
+	}
+	if _, err = tx.Exec(ctx, `UPDATE inventory SET stock = stock - $1 WHERE sku = $2`, qty, sku); err != nil {
+		return 0, err
+	}
+	err = tx.QueryRow(ctx, `INSERT INTO orders (sku, qty) VALUES ($1, $2) RETURNING id`, sku, qty).Scan(&amp;orderID)
+	if err != nil {
+		return 0, err
+	}
+	return orderID, tx.Commit(ctx)
+}
+
+func main() {
+	ctx := context.Background()
+	cfg, err := pgxpool.ParseConfig(dbdemo.DSN())
+	if err != nil {
+		log.Fatal(err)
+	}
+	cfg.MaxConns = 10
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer pool.Close()
+
+	for _, q := range []string{
+		`DROP TABLE IF EXISTS orders, inventory`,
+		`CREATE TABLE inventory (sku text PRIMARY KEY, stock int NOT NULL CHECK (stock &gt;= 0))`,
+		`CREATE TABLE orders (id bigserial PRIMARY KEY, sku text NOT NULL REFERENCES inventory, qty int NOT NULL)`,
+		`INSERT INTO inventory VALUES (&#39;KETTLE-1&#39;, 5)`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	// A flash sale: 8 buyers at once for 5 kettles.
+	var ok, sold atomic.Int32
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			_, err := checkout(ctx, pool, &#34;KETTLE-1&#34;, 1)
+			switch {
+			case err == nil:
+				ok.Add(1)
+			case errors.Is(err, ErrOutOfStock):
+				sold.Add(1)
+			default:
+				log.Println(&#34;unexpected:&#34;, err)
+			}
+		})
+	}
+	wg.Wait()
+
+	var stock, orders int
+	pool.QueryRow(ctx, `SELECT stock FROM inventory WHERE sku = &#39;KETTLE-1&#39;`).Scan(&amp;stock)
+	pool.QueryRow(ctx, `SELECT count(*) FROM orders`).Scan(&amp;orders)
+	fmt.Printf(&#34;successful checkouts: %d, out of stock: %d\n&#34;, ok.Load(), sold.Load())
+	fmt.Printf(&#34;stock left: %d, orders in table: %d\n&#34;, stock, orders)
+
+	_, err = checkout(ctx, pool, &#34;NOPE&#34;, 1)
+	fmt.Println(&#34;unknown sku:&#34;, err)
+}
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ go run ./37-databases/checkout     # output from a real run against postgres:17-alpine in Docker
+successful checkouts: 5, out of stock: 3
+stock left: 0, orders in table: 5
+unknown sku: sku NOPE: no rows in result set</code></pre></figure>
+  <p>Eight buyers at once, five kettles: exactly five orders, and zero stock left. Without <code>FOR UPDATE</code>, several transactions could read <code>stock = 1</code> at the same moment and all decide to sell. Here the database would reject the negative stock only because of the <code>CHECK</code> rule. With a less strict table, you'd get oversold orders.</p>
+
+  <h3>Embedded SQL migrations</h3>
+  <p>A <em>migration</em> is a numbered SQL file that changes the database's structure, applied once, in order.</p>
+  <figure class="code" data-src="ext/37-databases/migrate/migrations/001_create_customers.sql"><pre><code class="language-sql">CREATE TABLE customers (
+    id         bigserial PRIMARY KEY,
+    email      text NOT NULL UNIQUE,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+</code></pre></figure>
+  <figure class="code" data-src="ext/37-databases/migrate/migrations/002_add_customer_name.sql"><pre><code class="language-sql">ALTER TABLE customers ADD COLUMN name text NOT NULL DEFAULT &#39;&#39;;
+</code></pre></figure>
+  <figure class="code" data-src="ext/37-databases/migrate/main.go"><pre><code class="language-go">// A tiny migration runner: SQL files embedded in the binary, applied in order,
+// each in its own transaction, recorded in schema_migrations. Real projects use
+// goose, golang-migrate or atlas, which work the same way.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;embed&#34;
+	&#34;fmt&#34;
+	&#34;io/fs&#34;
+	&#34;log&#34;
+	&#34;sort&#34;
+
+	&#34;goguide/ext/37-databases/internal/dbdemo&#34;
+
+	&#34;github.com/jackc/pgx/v5/pgxpool&#34;
+)
+
+//go:embed migrations/*.sql
+var migrations embed.FS
+
+func migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	if _, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY)`); err != nil {
+		return err
+	}
+	names, err := fs.Glob(migrations, &#34;migrations/*.sql&#34;)
+	if err != nil {
+		return err
+	}
+	sort.Strings(names) // 001_, 002_, … apply in order
+	for _, name := range names {
+		var done bool
+		pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, name).Scan(&amp;done)
+		if done {
+			fmt.Println(&#34;skip   &#34;, name)
+			continue
+		}
+		sql, _ := migrations.ReadFile(name)
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, string(sql)); err != nil {
+			tx.Rollback(ctx)
+			return fmt.Errorf(&#34;%s: %w&#34;, name, err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations VALUES ($1)`, name); err != nil {
+			tx.Rollback(ctx)
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		fmt.Println(&#34;applied&#34;, name)
+	}
+	return nil
+}
+
+func main() {
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dbdemo.DSN())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer pool.Close()
+	pool.Exec(ctx, `DROP TABLE IF EXISTS customers, schema_migrations`) // fresh start for the demo
+
+	fmt.Println(&#34;first deploy:&#34;)
+	if err := migrate(ctx, pool); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(&#34;second deploy (nothing new):&#34;)
+	if err := migrate(ctx, pool); err != nil {
+		log.Fatal(err)
+	}
+}
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ go run ./37-databases/migrate      # output from a real run against postgres:17-alpine in Docker
+first deploy:
+applied migrations/001_create_customers.sql
+applied migrations/002_add_customer_name.sql
+second deploy (nothing new):
+skip    migrations/001_create_customers.sql
+skip    migrations/002_add_customer_name.sql</code></pre></figure>
+  <p>Migrations are only ever added: never edit one that has run in production. Write a new one. For deploys with no downtime, make each change work with both old and new code (add a nullable column, deploy code that uses it, fill in the old rows, then add the constraint).</p>
+
+  <h3>SQL injection, and the fix</h3>
+  <figure class="code" data-src="ext/37-databases/injection/main.go"><pre><code class="language-go">// SQL injection: what string concatenation lets an attacker do, and how
+// placeholders stop it.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;log&#34;
+
+	&#34;goguide/ext/37-databases/internal/dbdemo&#34;
+
+	&#34;github.com/jackc/pgx/v5/pgxpool&#34;
+)
+
+func main() {
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dbdemo.DSN())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer pool.Close()
+	pool.Exec(ctx, `DROP TABLE IF EXISTS users`)
+	pool.Exec(ctx, `CREATE TABLE users (email text, role text)`)
+	pool.Exec(ctx, `INSERT INTO users VALUES (&#39;asha@example.com&#39;,&#39;customer&#39;), (&#39;root@example.com&#39;,&#39;admin&#39;)`)
+
+	input := &#34;nobody@example.com&#39; OR &#39;1&#39;=&#39;1&#34; // typed into a login or search box
+
+	// VULNERABLE: user input concatenated into SQL. The quote in the input
+	// ends the string literal and the attacker&#39;s OR clause becomes SQL.
+	unsafe := &#34;SELECT email, role FROM users WHERE email = &#39;&#34; + input + &#34;&#39;&#34;
+	fmt.Println(&#34;concatenated:&#34;, count(ctx, pool, unsafe), &#34;rows (every user leaked)&#34;)
+
+	// FIX: a placeholder sends the value separately from the SQL text, so it
+	// can only ever be compared as data.
+	fmt.Println(&#34;placeholder: &#34;, count(ctx, pool, &#34;SELECT email, role FROM users WHERE email = $1&#34;, input), &#34;rows&#34;)
+}
+
+func count(ctx context.Context, pool *pgxpool.Pool, sql string, args ...any) int {
+	rows, err := pool.Query(ctx, sql, args...)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		n++
+	}
+	return n
+}
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ go run ./37-databases/injection    # output from a real run against postgres:17-alpine in Docker
+concatenated: 2 rows (every user leaked)
+placeholder:  0 rows</code></pre></figure>
+
+  <h3>Running out of pool connections</h3>
+  <figure class="code" data-src="ext/37-databases/pool/main.go"><pre><code class="language-go">// Pool exhaustion: with MaxConns=2, the third concurrent request waits for a
+// connection. Long transactions or leaked rows make this happen in production.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;log&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+
+	&#34;goguide/ext/37-databases/internal/dbdemo&#34;
+
+	&#34;github.com/jackc/pgx/v5/pgxpool&#34;
+)
+
+func main() {
+	ctx := context.Background()
+	cfg, err := pgxpool.ParseConfig(dbdemo.DSN())
+	if err != nil {
+		log.Fatal(err)
+	}
+	cfg.MaxConns = 2
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer pool.Close()
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			// pg_sleep holds the connection for 300ms, like a slow query.
+			if _, err := pool.Exec(ctx, `SELECT pg_sleep(0.3)`); err != nil {
+				log.Println(err)
+			}
+		})
+	}
+	wg.Wait()
+
+	s := pool.Stat()
+	fmt.Println(&#34;max conns:&#34;, s.MaxConns())
+	fmt.Println(&#34;acquires: &#34;, s.AcquireCount())
+	fmt.Println(&#34;had to wait for a connection:&#34;, s.EmptyAcquireCount() &gt; 0)
+	fmt.Println(&#34;total wait over 250ms:&#34;, s.AcquireDuration() &gt; 250*time.Millisecond)
+
+	// A request with a deadline gives up instead of queueing forever.
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	c1, _ := pool.Acquire(ctx)
+	c2, _ := pool.Acquire(ctx)
+	_, err = pool.Acquire(short)
+	fmt.Println(&#34;third acquire with 50ms deadline:&#34;, err)
+	c1.Release()
+	c2.Release()
+}
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ go run ./37-databases/pool         # output from a real run against postgres:17-alpine in Docker
+max conns: 2
+acquires:  4
+had to wait for a connection: true
+total wait over 250ms: true
+third acquire with 50ms deadline: context deadline exceeded</code></pre></figure>
+
+  <h3>The N+1 query problem</h3>
+  <figure class="code" data-src="ext/37-databases/nplus1/main.go"><pre><code class="language-go">// The N+1 query problem: one query for the orders, then one more per order.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;log&#34;
+
+	&#34;goguide/ext/37-databases/internal/dbdemo&#34;
+
+	&#34;github.com/jackc/pgx/v5/pgxpool&#34;
+)
+
+type countingDB struct {
+	*pgxpool.Pool
+	queries int
+}
+
+func main() {
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dbdemo.DSN())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer pool.Close()
+	for _, q := range []string{
+		`DROP TABLE IF EXISTS line_items, shop_orders`,
+		`CREATE TABLE shop_orders (id int PRIMARY KEY)`,
+		`CREATE TABLE line_items (order_id int REFERENCES shop_orders, sku text)`,
+		`INSERT INTO shop_orders SELECT generate_series(1, 10)`,
+		`INSERT INTO line_items SELECT g, &#39;SKU-&#39; || g FROM generate_series(1, 10) g`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			log.Fatal(err)
+		}
+	}
+	db := &amp;countingDB{Pool: pool}
+
+	// N+1: fetch IDs, then loop and query each order&#39;s items.
+	ids := db.orderIDs(ctx)
+	items := map[int][]string{}
+	for _, id := range ids {
+		db.queries++
+		rows, _ := db.Query(ctx, `SELECT sku FROM line_items WHERE order_id = $1`, id)
+		for rows.Next() {
+			var sku string
+			rows.Scan(&amp;sku)
+			items[id] = append(items[id], sku)
+		}
+		rows.Close()
+	}
+	fmt.Printf(&#34;N+1:     %d orders, %d queries\n&#34;, len(items), db.queries)
+
+	// Batched: one query for all items with = ANY($1).
+	db.queries = 0
+	ids = db.orderIDs(ctx)
+	items = map[int][]string{}
+	db.queries++
+	rows, _ := db.Query(ctx, `SELECT order_id, sku FROM line_items WHERE order_id = ANY($1)`, ids)
+	for rows.Next() {
+		var id int
+		var sku string
+		rows.Scan(&amp;id, &amp;sku)
+		items[id] = append(items[id], sku)
+	}
+	rows.Close()
+	fmt.Printf(&#34;batched: %d orders, %d queries\n&#34;, len(items), db.queries)
+}
+
+func (db *countingDB) orderIDs(ctx context.Context) []int {
+	db.queries++
+	rows, err := db.Query(ctx, `SELECT id FROM shop_orders ORDER BY id`)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer rows.Close()
+	var ids []int
+	for rows.Next() {
+		var id int
+		rows.Scan(&amp;id)
+		ids = append(ids, id)
+	}
+	return ids
+}
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ go run ./37-databases/nplus1       # output from a real run against postgres:17-alpine in Docker
+N+1:     10 orders, 11 queries
+batched: 10 orders, 2 queries</code></pre></figure>
+  <p>At 1ms per trip to the database, 1,000 orders cost about a second with N+1, and about 2ms done in one batch. A <code>JOIN</code> also works when you need the rows together.</p>
+
+  <h3>sqlc: SQL in, type-safe Go out</h3>
+  <p>The guide doesn't run sqlc. This shows the shape of what it does:</p>
+  <figure class="code"><pre><code class="language-sql">-- query.sql (you write this)
+-- name: GetProduct :one
+SELECT id, name, price FROM products WHERE id = $1;</code></pre></figure>
+  <figure class="code"><pre><code class="language-go">// query.sql.go (sqlc generates this; illustrative)
+func (q *Queries) GetProduct(ctx context.Context, id int64) (Product, error)</code></pre></figure>
+  <p>Your queries are checked when you compile, there's no reflection, and the SQL stays exactly what you wrote. That's why many Go teams prefer sqlc to an ORM.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Forgetting <code>rows.Close()</code></strong><p>Each open <code>Rows</code> holds a connection. Leak a few per request and the pool runs dry, and every request hangs. Always <code>defer rows.Close()</code> right after the error check.</p></div>
+  <div class="gotcha"><strong>Ignoring <code>rows.Err()</code></strong><p><code>rows.Next()</code> returns false both at the end and on a network error partway through. If you don't check <code>rows.Err()</code>, you quietly return half the results.</p></div>
+  <div class="gotcha"><strong>Using <code>db</code> inside a transaction</strong><p>Calling <code>db.Exec</code> instead of <code>tx.Exec</code> runs on a different connection, outside the transaction. It can even get stuck forever (deadlock), waiting on locks your own transaction holds.</p></div>
+  <div class="gotcha"><strong>Scanning NULL into a <code>string</code></strong><p>The scan fails when the program runs ("converting NULL to string is unsupported"). Use <code>sql.Null[T]</code> or pointers for columns that can be NULL.</p></div>
+  <div class="gotcha"><strong>A pool per request, or a pool with no limit</strong><p>Opening a pool per request defeats the point of a pool. An unlimited <code>MaxOpenConns</code> lets a traffic spike open thousands of connections and swamp Postgres. Set limits on purpose.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>The memory store forgets everything on restart. Add a second store, <code>pgstore</code>, backed by Postgres. It must pass the same store tests as the memory store (Topic 31), so the rest of the shop can't tell them apart.</p>
+  <ol class="build-files">
+    <li>Add pgx, the Postgres driver. <code>go get</code> downloads it and updates <code>go.mod</code>; yours may list slightly different versions for the <code>// indirect</code> lines (packages pgx itself needs):
+      <figure class="code"><pre><code class="language-sh">$ go get github.com/jackc/pgx/v5@v5.11.0</code></pre></figure>
+      <figure class="code" data-file="shop/part-07/go.mod"><pre><code class="language-text">module github.com/you/dukaan
+
+go 1.27
+
+require (
+	github.com/jackc/pgx/v5 v5.11.0
+)
+
+require (
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/puddle/v2 v2.2.2 // indirect
+	golang.org/x/sync v0.24.0 // indirect
+	golang.org/x/text v0.43.0 // indirect
+)
+</code></pre></figure></li>
+    <li>Write the tables as SQL. Prices are whole paise (<code>bigint</code>), and <code>CHECK (stock &gt;= 0)</code> makes overselling impossible even if the Go code has a bug. Save it as <code>pgstore/migrations/001_init.sql</code>:
+      <figure class="code" data-src="shop/part-07/pgstore/migrations/001_init.sql"><pre><code class="language-sql">-- Products, orders and order lines. Money is whole paise (bigint), never
+-- a float. CHECK constraints are a last line of defence: even a bug in
+-- the Go code can&#39;t make stock negative.
+CREATE TABLE products (
+    sku         text PRIMARY KEY,
+    name        text NOT NULL,
+    category    text NOT NULL DEFAULT &#39;&#39;,
+    price_paise bigint NOT NULL CHECK (price_paise &gt;= 0),
+    stock       integer NOT NULL CHECK (stock &gt;= 0)
+);
+
+CREATE TABLE orders (
+    id          text PRIMARY KEY,
+    customer_id text NOT NULL,
+    total_paise bigint NOT NULL,
+    status      text NOT NULL CHECK (status IN (&#39;pending&#39;, &#39;paid&#39;, &#39;cancelled&#39;)),
+    created_at  timestamptz NOT NULL,
+    updated_at  timestamptz NOT NULL
+);
+
+-- &#34;My orders, newest first&#34; is the common query.
+CREATE INDEX orders_by_customer ON orders (customer_id, created_at DESC);
+
+CREATE TABLE order_lines (
+    order_id    text NOT NULL REFERENCES orders (id) ON DELETE CASCADE,
+    line_no     integer NOT NULL,
+    sku         text NOT NULL REFERENCES products (sku),
+    qty         integer NOT NULL CHECK (qty &gt; 0),
+    price_paise bigint NOT NULL,
+    PRIMARY KEY (order_id, line_no)
+);
+</code></pre></figure></li>
+    <li>Add <code>pgstore/migrate.go</code>. The SQL files are built into the program with <code>embed</code>, run in name order, and recorded in <code>schema_migrations</code> so each runs once. An advisory lock stops two copies of the shop migrating at the same moment:
+      <figure class="code" data-src="shop/part-07/pgstore/migrate.go"><pre><code class="language-go">package pgstore
+
+import (
+	&#34;context&#34;
+	&#34;embed&#34;
+	&#34;fmt&#34;
+	&#34;io/fs&#34;
+	&#34;path&#34;
+	&#34;slices&#34;
+
+	&#34;github.com/jackc/pgx/v5&#34;
+	&#34;github.com/jackc/pgx/v5/pgxpool&#34;
+)
+
+// The SQL files are built into the program, so the binary carries its
+// own schema and can&#39;t be run against the wrong one.
+//
+//go:embed migrations/*.sql
+var migrations embed.FS
+
+// migrateLock is any fixed number: it names the advisory lock that stops
+// two copies of the shop starting at once from migrating at the same time.
+const migrateLock = 4207
+
+// Migrate applies every migration that hasn&#39;t run yet, in file name
+// order, each in its own transaction. Running it again does nothing.
+func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf(&#34;migrate: %w&#34;, err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, &#34;SELECT pg_advisory_lock($1)&#34;, migrateLock); err != nil {
+		return fmt.Errorf(&#34;migrate: lock: %w&#34;, err)
+	}
+	defer conn.Exec(context.Background(), &#34;SELECT pg_advisory_unlock($1)&#34;, migrateLock)
+
+	if _, err := conn.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version    text PRIMARY KEY,
+		applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		return fmt.Errorf(&#34;migrate: %w&#34;, err)
+	}
+	names, err := fs.Glob(migrations, &#34;migrations/*.sql&#34;)
+	if err != nil {
+		return err
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		version := path.Base(name)
+		var done bool
+		if err := conn.QueryRow(ctx, &#34;SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)&#34;, version).Scan(&amp;done); err != nil {
+			return fmt.Errorf(&#34;migrate %s: %w&#34;, version, err)
+		}
+		if done {
+			continue
+		}
+		sql, err := migrations.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, string(sql)); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, &#34;INSERT INTO schema_migrations (version) VALUES ($1)&#34;, version)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf(&#34;migrate %s: %w&#34;, version, err)
+		}
+	}
+	return nil
+}
+</code></pre></figure></li>
+    <li>Paging in SQL needs the same rules as <code>page.Of</code> (Topic 21): limit 0 means 20, no more than 100, no negative offset. Add <code>page/bounds.go</code> with a test, so both stores share one rule:
+      <figure class="code" data-src="shop/part-07/page/bounds.go"><pre><code class="language-go">package page
+
+// Bounds applies the paging rules to an offset and limit: a limit of 0 or
+// less means 20, no page holds more than 100, and a negative offset means
+// 0. A database store uses it to build OFFSET and LIMIT, so every store
+// pages the same way Of does.
+func Bounds(offset, limit int) (int, int) {
+	if limit &lt;= 0 {
+		limit = defaultLimit
+	}
+	return max(offset, 0), min(limit, maxLimit)
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/page/bounds_test.go"><pre><code class="language-go">package page
+
+import &#34;testing&#34;
+
+func TestBounds(t *testing.T) {
+	for _, c := range []struct{ off, lim, wantOff, wantLim int }{
+		{0, 0, 0, 20}, {5, 10, 5, 10}, {-3, 500, 0, 100}, {0, -1, 0, 20},
+	} {
+		if o, l := Bounds(c.off, c.lim); o != c.wantOff || l != c.wantLim {
+			t.Errorf(&#34;Bounds(%d, %d) = %d, %d; want %d, %d&#34;, c.off, c.lim, o, l, c.wantOff, c.wantLim)
+		}
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/page" data-test-run="TestBounds">=== RUN   TestBounds
+--- PASS: TestBounds
+PASS
+ok  	github.com/you/dukaan/page</pre></figure></li>
+    <li>Add <code>pgstore/pgstore.go</code>. <code>PlaceOrder</code> runs in one transaction and locks product rows <code>FOR UPDATE</code>, in SKU order. <code>SetStatus</code> locks the order row first, so two cancels can't both give the stock back. Topic 42 adds a few lines to <code>SetStatus</code>:
+      <figure class="code" data-file="shop/part-07/pgstore/pgstore.go"><pre><code class="language-go">// Package pgstore keeps the shop&#x27;s products and orders in Postgres.
+package pgstore
+
+import (
+	&quot;context&quot;
+	&quot;errors&quot;
+	&quot;fmt&quot;
+	&quot;maps&quot;
+	&quot;slices&quot;
+	&quot;time&quot;
+
+	&quot;github.com/jackc/pgx/v5&quot;
+	&quot;github.com/jackc/pgx/v5/pgxpool&quot;
+
+	&quot;github.com/you/dukaan/catalog&quot;
+	&quot;github.com/you/dukaan/checkout&quot;
+	&quot;github.com/you/dukaan/order&quot;
+	&quot;github.com/you/dukaan/page&quot;
+)
+
+// Store is a checkout.Store backed by a pool of Postgres connections.
+// It&#x27;s safe for many goroutines at once: the pool hands each query its
+// own connection.
+type Store struct {
+	pool *pgxpool.Pool
+}
+
+// New wraps an open pool. Call Migrate first.
+func New(pool *pgxpool.Pool) *Store {
+	return &amp;Store{pool: pool}
+}
+
+const productCols = &quot;sku, name, category, price_paise, stock&quot;
+
+func scanProduct(row pgx.Row) (catalog.Product, error) {
+	var p catalog.Product
+	err := row.Scan(&amp;p.SKU, &amp;p.Name, &amp;p.Category, &amp;p.Price, &amp;p.Stock)
+	return p, err
+}
+
+func (s *Store) GetProduct(ctx context.Context, sku string) (catalog.Product, error) {
+	p, err := scanProduct(s.pool.QueryRow(ctx, &quot;SELECT &quot;+productCols+&quot; FROM products WHERE sku = $1&quot;, sku))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.Product{}, fmt.Errorf(&quot;get product %s: %w&quot;, sku, catalog.ErrNotFound)
+	}
+	return p, err
+}
+
+func (s *Store) ListProducts(ctx context.Context, offset, limit int) (page.Page[catalog.Product], error) {
+	offset, limit = page.Bounds(offset, limit)
+	out := page.Page[catalog.Product]{Offset: offset, Limit: limit, Items: []catalog.Product{}}
+	if err := s.pool.QueryRow(ctx, &quot;SELECT count(*) FROM products&quot;).Scan(&amp;out.Total); err != nil {
+		return out, err
+	}
+	// $1, $2 are parameters: values never go into the SQL text itself,
+	// so a value can&#x27;t change what the query does (no SQL injection).
+	rows, err := s.pool.Query(ctx, &quot;SELECT &quot;+productCols+&quot; FROM products ORDER BY sku OFFSET $1 LIMIT $2&quot;, offset, limit)
+	if err != nil {
+		return out, err
+	}
+	out.Items, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (catalog.Product, error) { return scanProduct(r) })
+	return out, err
+}
+
+// UpsertProduct adds a product, or replaces the one with the same SKU.
+func (s *Store) UpsertProduct(ctx context.Context, p catalog.Product) error {
+	_, err := s.pool.Exec(ctx, `INSERT INTO products (`+productCols+`) VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (sku) DO UPDATE SET name = $2, category = $3, price_paise = $4, stock = $5`,
+		p.SKU, p.Name, p.Category, p.Price, p.Stock)
+	return err
+}
+
+// PlaceOrder saves a pending order and takes its stock in one
+// transaction: either all of it happens, or none of it.
+//
+// SELECT … FOR UPDATE locks each product row until the transaction ends,
+// so two checkouts can&#x27;t both read &quot;1 left&quot; and both take it. Rows are
+// locked in SKU order: if every transaction locks in the same order, two
+// of them can never each hold a row the other one is waiting for (a
+// deadlock).
+func (s *Store) PlaceOrder(ctx context.Context, o order.Order) error {
+	want := map[string]int{}
+	for _, l := range o.Lines {
+		want[l.SKU] += l.Qty
+	}
+	if o.CreatedAt.IsZero() {
+		o.Touch(time.Now())
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		for _, sku := range slices.Sorted(maps.Keys(want)) {
+			var stock int
+			err := tx.QueryRow(ctx, &quot;SELECT stock FROM products WHERE sku = $1 FOR UPDATE&quot;, sku).Scan(&amp;stock)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf(&quot;place order: %s: %w&quot;, sku, catalog.ErrNotFound)
+			}
+			if err != nil {
+				return err
+			}
+			if stock &lt; want[sku] {
+				return &amp;checkout.OutOfStockError{SKU: sku, Want: want[sku], Have: stock}
+			}
+			if _, err := tx.Exec(ctx, &quot;UPDATE products SET stock = stock - $2 WHERE sku = $1&quot;, sku, want[sku]); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO orders (id, customer_id, total_paise, status, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6)`, o.ID, o.CustomerID, o.Total, o.Status, o.CreatedAt, o.UpdatedAt)
+		if err != nil {
+			return err
+		}
+		for i, l := range o.Lines {
+			_, err := tx.Exec(ctx, `INSERT INTO order_lines (order_id, line_no, sku, qty, price_paise)
+				VALUES ($1, $2, $3, $4, $5)`, o.ID, i, l.SKU, l.Qty, l.Price)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) GetOrder(ctx context.Context, id string) (order.Order, error) {
+	var o order.Order
+	err := s.pool.QueryRow(ctx, `SELECT id, customer_id, total_paise, status, created_at, updated_at
+		FROM orders WHERE id = $1`, id).Scan(&amp;o.ID, &amp;o.CustomerID, &amp;o.Total, &amp;o.Status, &amp;o.CreatedAt, &amp;o.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return o, fmt.Errorf(&quot;get order %s: %w&quot;, id, order.ErrNotFound)
+	}
+	if err != nil {
+		return o, err
+	}
+	rows, err := s.pool.Query(ctx, &quot;SELECT sku, qty, price_paise FROM order_lines WHERE order_id = $1 ORDER BY line_no&quot;, id)
+	if err != nil {
+		return o, err
+	}
+	o.Lines, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (order.Line, error) {
+		var l order.Line
+		err := r.Scan(&amp;l.SKU, &amp;l.Qty, &amp;l.Price)
+		return l, err
+	})
+	return o, err
+}
+
+// SetStatus moves an order on. Cancelling puts its stock back, once:
+// the order row is locked first, so two cancels at the same moment
+// can&#x27;t both see &quot;not cancelled yet&quot;.
+func (s *Store) SetStatus(ctx context.Context, id string, st order.Status) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var cur order.Status
+		err := tx.QueryRow(ctx, &quot;SELECT status FROM orders WHERE id = $1 FOR UPDATE&quot;, id).Scan(&amp;cur)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf(&quot;set status %s: %w&quot;, id, order.ErrNotFound)
+		}
+		if err != nil {
+			return err
+		}
+		if cur == order.Cancelled {
+			return errors.New(&quot;set status: order is already cancelled&quot;)
+		}
+		if st == order.Cancelled {
+			rows, err := tx.Query(ctx, &quot;SELECT sku, sum(qty) FROM order_lines WHERE order_id = $1 GROUP BY sku ORDER BY sku&quot;, id)
+			if err != nil {
+				return err
+			}
+			type back struct {
+				sku string
+				qty int
+			}
+			give, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (back, error) {
+				var b back
+				err := r.Scan(&amp;b.sku, &amp;b.qty)
+				return b, err
+			})
+			if err != nil {
+				return err
+			}
+			for _, b := range give { // SKU order again, same as PlaceOrder
+				if _, err := tx.Exec(ctx, &quot;UPDATE products SET stock = stock + $2 WHERE sku = $1&quot;, b.sku, b.qty); err != nil {
+					return err
+				}
+			}
+		}
+		_, err = tx.Exec(ctx, &quot;UPDATE orders SET status = $2, updated_at = now() WHERE id = $1&quot;, id, st)
+		return err
+	})
+}
+
+var _ checkout.Store = (*Store)(nil) // the compiler checks Store has every method
+</code></pre></figure></li>
+    <li>Add <code>pgstore/contract_test.go</code>. Each test gets its own Postgres schema (a separate set of tables), so tests can't see each other's rows. Without <code>DUKAAN_TEST_POSTGRES</code> the tests skip, so <code>go test ./...</code> still works anywhere:
+      <figure class="code" data-file="shop/part-07/pgstore/contract_test.go"><pre><code class="language-go">package pgstore
+
+import (
+	&quot;context&quot;
+	&quot;crypto/rand&quot;
+	&quot;encoding/hex&quot;
+	&quot;os&quot;
+	&quot;testing&quot;
+
+	&quot;github.com/jackc/pgx/v5/pgxpool&quot;
+
+	&quot;github.com/you/dukaan/catalog&quot;
+	&quot;github.com/you/dukaan/checkout&quot;
+	&quot;github.com/you/dukaan/internal/storetest&quot;
+)
+
+// testPool connects to the test database and gives this test its own
+// empty schema, dropped afterwards, so tests never see each other&#x27;s rows.
+// Without DUKAAN_TEST_POSTGRES the test is skipped: `go test ./...` works
+// on any laptop, and `./check.sh --db` runs these against a real Postgres.
+func testPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	url := os.Getenv(&quot;DUKAAN_TEST_POSTGRES&quot;)
+	if url == &quot;&quot; {
+		t.Skip(&quot;DUKAAN_TEST_POSTGRES not set&quot;)
+	}
+	ctx := context.Background()
+	b := make([]byte, 6)
+	rand.Read(b)
+	schema := &quot;test_&quot; + hex.EncodeToString(b)
+
+	admin, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(admin.Close)
+	if _, err := admin.Exec(ctx, &quot;CREATE SCHEMA &quot;+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.Exec(context.Background(), &quot;DROP SCHEMA &quot;+schema+&quot; CASCADE&quot;) })
+
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams[&quot;search_path&quot;] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close) // runs before the DROP above: cleanups run last-in, first-out
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+
+// The Postgres store must pass exactly the tests the memory store passes.
+func TestContract(t *testing.T) {
+	storetest.Run(t, func(t *testing.T, seed ...catalog.Product) checkout.Store {
+		s := New(testPool(t))
+		for _, p := range seed {
+			if err := s.UpsertProduct(context.Background(), p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return s
+	})
+}
+
+func TestMigrateTwiceIsSafe(t *testing.T) {
+	pool := testPool(t)
+	if err := Migrate(context.Background(), pool); err != nil {
+		t.Errorf(&quot;second Migrate: %v&quot;, err)
+	}
+}
+</code></pre></figure></li>
+    <li>Start a throwaway Postgres in Docker and run the shared store tests against it. Every case that passed for the memory store must pass here; stop the container when you're done:
+      <figure class="code"><pre><code class="language-sh">$ docker run -d --rm --name shop-pg -e POSTGRES_PASSWORD=dev -p 127.0.0.1:5432:5432 postgres:17-alpine
+$ export DUKAAN_TEST_POSTGRES=&#x27;postgres://postgres:dev@127.0.0.1:5432/postgres?sslmode=disable&#x27;
+$ go test -count=1 -v ./pgstore
+…
+--- PASS: TestContract (…)
+    --- PASS: TestContract/ConcurrentNeverOversells (…)
+…
+ok  	github.com/you/dukaan/pgstore	…
+$ docker stop shop-pg</code></pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-07</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is <code>*sql.DB</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> a pool of database connections, safe to share between goroutines; create it once and use it everywhere.</p>
+    <p>A concurrency-safe <strong>pool</strong> of database connections, not a single connection. <code>sql.Open</code> only validates arguments, and connections are created lazily (call <code>PingContext</code> to verify). It reuses idle connections, opens new ones up to <code>MaxOpenConns</code>, and closes or recycles them by idle time and lifetime. Create it once and share it, typically injected into handlers or repositories.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between Query, QueryRow and Exec?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>Query</code> returns many rows, <code>QueryRow</code> returns one row, and <code>Exec</code> runs a statement that returns no rows (like INSERT or UPDATE).</p>
+    <p><code>QueryContext</code> returns <code>*Rows</code> for multi-row results (loop, close, check Err). <code>QueryRowContext</code> returns a <code>*Row</code> for exactly one row, and its <code>Scan</code> returns <code>sql.ErrNoRows</code> if there is none. Errors are deferred to Scan, and the connection is released after Scan. <code>ExecContext</code> runs statements that return no rows (INSERT/UPDATE/DELETE/DDL) and returns a <code>Result</code> with <code>RowsAffected</code>. In Postgres, use <code>INSERT … RETURNING id</code> with QueryRow to get generated IDs.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you prevent SQL injection in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> always use placeholders like <code>$1</code> for values, and never build SQL from user input with string joining or <code>Sprintf</code>.</p>
+    <p>Always pass user input as query arguments with placeholders (<code>$1</code> in Postgres, <code>?</code> in MySQL): <code>db.QueryContext(ctx, "… WHERE email = $1", email)</code>. The value travels separately from the SQL text, so it can never change the query's structure. Never use <code>fmt.Sprintf</code> or concatenation with input. For dynamic identifiers (sort column), map input to an allow-list of known column names.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you handle NULL columns?</summary><div class="answer">
+    <p><b>Short answer:</b> scan them into <code>sql.Null[T]</code>, a type like <code>sql.NullString</code>, or a pointer.</p>
+    <p>Scan into a type that can represent NULL: <code>sql.Null[T]</code> (generic, Go 1.22+) with <code>.Valid</code> and <code>.V</code>, the older <code>sql.NullString</code>/<code>NullInt64</code>/<code>NullTime</code>, or a pointer like <code>*string</code> that becomes nil. pgx also has <code>pgtype</code> types. Scanning NULL into a plain <code>string</code> or <code>int</code> returns an error. Use <code>COALESCE</code> in SQL when a default makes sense.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you write a transaction correctly in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>BeginTx</code>, <code>defer tx.Rollback()</code>, run every statement on <code>tx</code>, then <code>tx.Commit()</code>.</p>
+    <p><code>tx, err := db.BeginTx(ctx, nil)</code>, then immediately <code>defer tx.Rollback()</code> (a no-op after a successful commit, and it covers early returns and panics). Run every statement with <code>tx.ExecContext</code>/<code>tx.QueryRowContext</code>, never <code>db</code>, and finish with <code>return tx.Commit()</code>. Keep transactions short with no network calls or user waits inside, because they hold a connection and locks. Retry serialization failures or deadlocks if you use stricter isolation.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you configure the connection pool, and what goes wrong if you don't?</summary><div class="answer">
+    <p><b>Short answer:</b> set the maximum open and idle connections and their lifetimes; without limits, spikes swamp the database, and too-low limits make requests wait.</p>
+    <p><code>SetMaxOpenConns</code> caps total connections. Size it so instances × max stays below Postgres's <code>max_connections</code> (or use PgBouncer). <code>SetMaxIdleConns</code> keeps warm connections. <code>SetConnMaxLifetime</code> recycles connections (failovers, load balancers, DNS changes). <code>SetConnMaxIdleTime</code> closes unused ones. Defaults are unlimited open connections and 2 idle, so under load you can exhaust the database, or churn connections constantly. Monitor <code>db.Stats()</code> (WaitCount, WaitDuration, InUse).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Two users buy the last item at the same time. How do you prevent overselling?</summary><div class="answer">
+    <p><b>Short answer:</b> use one statement that checks and changes the stock together, or <code>SELECT … FOR UPDATE</code> in a transaction, backed by a <code>CHECK</code> constraint.</p>
+    <p>Options, simplest first: a single conditional statement, <code>UPDATE inventory SET stock = stock - 1 WHERE sku = $1 AND stock &gt;= 1</code>, then check RowsAffected. Or a transaction with <code>SELECT … FOR UPDATE</code>, which locks the row so the second buyer waits and then sees stock 0. Or optimistic locking with a version column and retry. Add a <code>CHECK (stock &gt;= 0)</code> constraint as a safety net. Avoid read-then-write without a lock: both transactions can read 1 and both sell.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is the N+1 query problem, and how do you fix it?</summary><div class="answer">
+    <p><b>Short answer:</b> running one query for a list and then one more query per item; fix it with a single batched query (<code>WHERE id = ANY($1)</code>) or a JOIN.</p>
+    <p>Loading a list with one query and then running one query per item for related data, so N items cost N+1 round trips. It's invisible with 5 rows in development and slow with 1,000 in production. Fix it by loading related data in one query: a <code>JOIN</code>, or <code>WHERE parent_id = ANY($1)</code> with all IDs and grouping in Go, or a dataloader that batches lookups. Find it by counting queries per request in logs or traces.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you manage schema migrations?</summary><div class="answer">
+    <p><b>Short answer:</b> as numbered SQL files kept in the repo, applied in order by a tool or by code at deploy, and never edited after they've run.</p>
+    <p>Versioned SQL files (up, and optionally down) applied in order by a tool like goose, golang-migrate or atlas, with applied versions recorded in a table. Migrations are often embedded in the binary with <code>embed</code> and run at deploy or startup (with a lock so only one instance runs them). Never edit an applied migration. For zero downtime, use expand/contract: add new columns or tables compatibly, deploy code, backfill, then remove the old ones in a later release.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Explain transaction isolation levels in Postgres.</summary><div class="answer">
+    <p><b>Short answer:</b> they decide what a transaction can see of other transactions' changes; Postgres defaults to Read Committed, and Repeatable Read and Serializable are stricter.</p>
+    <p>Read Committed (the default) means each statement sees data committed before it started, so two reads in one transaction can differ, and lost updates are possible with read-modify-write unless you lock. Repeatable Read means the transaction sees one snapshot, and concurrent updates to the same rows cause serialization errors to retry. Serializable adds detection of anomalies like write skew, as if transactions ran one at a time, with more retries. Pick the weakest level that keeps your invariants, use explicit locks or constraints where needed, and always handle retryable errors (SQLSTATE 40001, 40P01).</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary><code>database/sql</code>, pgx, sqlc or an ORM like GORM: how do you choose?</summary><div class="answer">
+    <p><b>Short answer:</b> pgx for Postgres-only speed and features, sqlc for type-safe code from plain SQL, <code>database/sql</code> for portability, an ORM for speed of writing.</p>
+    <p><code>database/sql</code> is portable and standard, but scanning is verbose. pgx native is fastest for Postgres with rich types, batching, COPY and LISTEN/NOTIFY. sqlc generates type-safe Go from hand-written SQL, so you get compile-time checking and no runtime reflection, and the SQL stays visible, which makes it a popular default. GORM speeds up CRUD but hides queries (N+1 risks, surprising SQL) and uses reflection. Many teams use pgx plus sqlc for production services, with plain pgx for dynamic queries.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you find and fix slow queries in a Go service?</summary><div class="answer">
+    <p><b>Short answer:</b> log slow queries, look at the plan with <code>EXPLAIN ANALYZE</code>, add the right indexes, and fix N+1s and too-large results.</p>
+    <p>Measure first: query latency metrics and tracing (OpenTelemetry instrumentation for pgx or database/sql), Postgres's <code>pg_stat_statements</code> for the top queries by total time, and slow query logs. Then <code>EXPLAIN (ANALYZE, BUFFERS)</code> the culprits to look for sequential scans, bad estimates and sorts on disk. Typical fixes: the right index (often composite or partial), removing N+1s, keyset pagination instead of large offsets, selecting only needed columns, batching writes, and caching hot reads (Topic 40). Watch pool wait time too, because "slow queries" are sometimes just waiting for a connection.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>*sql.DB</code>/<code>pgxpool.Pool</code> is a pool: create it once, set limits, pass contexts.</li>
+    <li>Close rows, check <code>rows.Err()</code>, handle <code>ErrNoRows</code>, and use <code>sql.Null[T]</code> for NULL.</li>
+    <li>Transactions: <code>defer Rollback</code>, use <code>tx</code> for every statement, keep them short, and use <code>FOR UPDATE</code> or one-statement updates for stock-like counters.</li>
+    <li>Placeholders always. Watch for N+1. Migrations are only added, and embedded in the program.</li>
+    <li>pgx plus sqlc is a popular modern default. ORMs trade visibility for speed of writing.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

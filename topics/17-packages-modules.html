@@ -1,0 +1,923 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Packages, Modules &amp; Project Layout · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/module-graph.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="17-packages-modules">
+<main class="topic">
+<header>
+  <p class="kicker">Part 2, topic 17</p>
+  <h1>Packages, Modules &amp; Project Layout</h1>
+  <p class="lede">How Go code is organized and shared: packages for structure and privacy, modules for versions, <code>internal/</code> for hiding code from other projects, and a folder layout a backend team can grow into.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Package</h3>
+  <p>A <strong>package</strong> is one folder of <code>.go</code> files that all start with the same <code>package name</code> line. Go compiles, names and hides things package by package. Names starting with a capital letter are exported; everything else is private to the package (Topic 2). You import a package by its <strong>import path</strong>: the module path plus the folder, like <code>example.com/shop/internal/order</code>.</p>
+
+  <h3>Module</h3>
+  <p>A <strong>module</strong> is a tree of packages that get a version number and are released together. A <code>go.mod</code> file at the top defines it:</p>
+  <figure class="code"><pre><code class="language-go">module example.com/shop
+
+go 1.27
+
+require (
+	github.com/jackc/pgx/v5 v5.7.1
+	golang.org/x/sync v0.10.0
+)</code></pre></figure>
+  <ul>
+    <li><code>go.mod</code> lists the module's path, the Go version, and the lowest version needed of each dependency.</li>
+    <li><code>go.sum</code> stores a checksum (a fingerprint) of every dependency version, so a tampered download fails. It is <em>not</em> a lock file: <code>go.mod</code> already fixes the versions.</li>
+    <li><strong>Minimal Version Selection (MVS):</strong> for each dependency, Go picks the highest of the minimum versions that anyone in the build asked for. Never "the latest". So builds are repeatable, and upgrades only happen when you run <code>go get pkg@version</code>.</li>
+    <li><strong>Major versions</strong> v2 and above change the import path (<code>…/pgx/v5</code>), so v1 and v5 can even be used in the same build.</li>
+  </ul>
+  <aside class="hook"><p>A module is a shipping box. <code>go.mod</code> is the label and the packing list; <code>go.sum</code> holds a fingerprint of every item, so a swapped item is caught. The packages are the items in the box.</p><p><b>Remember:</b> <code>go.mod</code> says what you need; <code>go.sum</code> proves you got exactly that.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> <code>go.mod</code> is like <code>package.json</code>, but there's no <code>node_modules</code> in each project: downloads are cached once in <code>$GOPATH/pkg/mod</code>. There are no version ranges like <code>^1.2.0</code>, and no separate lock file. And an import is a full path (<code>github.com/…</code>), not a short name looked up somewhere.</aside>
+
+  <h3>Everyday commands</h3>
+  <table>
+    <tr><th>Command</th><th>Does</th></tr>
+    <tr><td><code>go mod init example.com/shop</code></td><td>Create <code>go.mod</code>.</td></tr>
+    <tr><td><code>go get github.com/x/y@v1.4.0</code></td><td>Add or upgrade a dependency.</td></tr>
+    <tr><td><code>go mod tidy</code></td><td>Add missing dependencies and remove unused ones. Run it before committing.</td></tr>
+    <tr><td><code>go list -m all</code></td><td>Show every dependency version the build uses.</td></tr>
+    <tr><td><code>go mod why -m pkg</code></td><td>Explain why a dependency is needed.</td></tr>
+    <tr><td><code>go work init ./api ./worker</code></td><td>A workspace, to work on several local modules together.</td></tr>
+    <tr><td><code>go mod vendor</code></td><td>Copy dependencies into <code>vendor/</code>, for builds with no internet access.</td></tr>
+  </table>
+
+  <h3><code>internal/</code></h3>
+  <p>A package inside a folder named <code>internal</code> can only be imported by code under that <code>internal</code> folder's parent. The compiler enforces this. Libraries use it to hide their inner workings from users. Services use it to stop other teams' code from depending on their internals.</p>
+  <aside class="hook"><p><code>internal/</code> is a staff-only room. Anyone working under its parent folder can go in, but code from other modules can't.</p><p><b>Remember:</b> Code in <code>internal/</code> can't be imported from outside its parent folder.</p></aside>
+
+  <h3>A typical backend layout</h3>
+  <figure class="code"><pre><code class="language-sh">shop/
+├── go.mod
+├── cmd/
+│   ├── api/main.go          # HTTP server binary: wiring only
+│   └── worker/main.go       # background job binary
+├── internal/
+│   ├── order/               # domain: types + business rules
+│   ├── user/
+│   ├── platform/
+│   │   ├── db/              # Postgres connection, migrations
+│   │   └── money/
+│   └── httpapi/             # handlers, middleware, routing
+└── migrations/</code></pre></figure>
+  <p>Organize by <strong>business area</strong> (<code>order</code>, <code>user</code>), not by technical layer (<code>models</code>, <code>controllers</code>). Avoid catch-all <code>utils</code>/<code>common</code> packages: a package's name should say what it provides. Start small: a single <code>main.go</code> is fine until it isn't. There is no official layout. The popular "golang-standards/project-layout" repo is not an official Go standard.</p>
+  <aside class="hook"><p>Arrange packages like a supermarket: aisles by what's sold (<code>order</code>, <code>cart</code>, <code>catalog</code>), not one aisle of "all the boxes" and another of "all the labels".</p><p><b>Remember:</b> Package by business area, not by technical layer.</p></aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: packages, <code>internal/</code>, and version selection</h2>
+  <div class="anim" data-anim="module-graph" aria-label="Animation of module package tree, internal import rule, import cycles and minimal version selection"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>One repo, two programs, no leaking internals</h3>
+    <p>An online shop team ships an HTTP API and a background worker (emails, checking payments) from one module. Each program has a thin <code>cmd/&lt;name&gt;/main.go</code> that reads settings, opens the database, and connects the pieces. All the real logic lives in <code>internal/</code> packages, one per business area, shared by both programs.</p>
+    <p>When another team wanted to import the pricing code directly, <code>internal/</code> made the compiler refuse. That pushed them to ask for a proper API instead of quietly depending on code that could change. Dependency upgrades go through <code>go get</code> plus <code>go mod tidy</code> in a reviewed pull request. CI runs <code>go mod verify</code> to check the downloads against <code>go.sum</code>.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <p>These files live in this guide's own module (<code>module goguide</code>), so the import paths start with <code>goguide/</code>.</p>
+  <h3><code>internal/platform/money</code></h3>
+  <figure class="code" data-src="17-packages-modules/layout/internal/platform/money/money.go"><pre><code class="language-go">// Package money formats amounts stored as integer cents.
+package money
+
+import &#34;fmt&#34;
+
+// Cents is an amount of money in the smallest currency unit.
+type Cents int64
+
+// String implements fmt.Stringer, e.g. 49900 → &#34;₹499.00&#34;.
+func (c Cents) String() string {
+	return fmt.Sprintf(&#34;₹%d.%02d&#34;, c/100, c%100)
+}
+</code></pre></figure>
+
+  <h3><code>internal/order</code>: exported API, private details</h3>
+  <figure class="code" data-src="17-packages-modules/layout/internal/order/order.go"><pre><code class="language-go">// Package order holds the order domain logic. Being under internal/, it can
+// only be imported by code inside the layout/ tree.
+package order
+
+import (
+	&#34;errors&#34;
+
+	&#34;goguide/17-packages-modules/layout/internal/platform/money&#34;
+)
+
+// ErrEmpty is returned when an order has no lines. Exported: callers can check it.
+var ErrEmpty = errors.New(&#34;order has no lines&#34;)
+
+// Line is one product in an order.
+type Line struct {
+	SKU   string
+	Price money.Cents
+	Qty   int
+}
+
+// Order is exported; its lines field is not, so other packages can&#39;t bypass Add.
+type Order struct {
+	ID    int
+	lines []Line
+}
+
+// New creates an empty order.
+func New(id int) *Order { return &amp;Order{ID: id} }
+
+// Add appends a line, ignoring non-positive quantities.
+func (o *Order) Add(l Line) {
+	if l.Qty &gt; 0 {
+		o.lines = append(o.lines, l)
+	}
+}
+
+// Total returns the order total, or ErrEmpty.
+func (o *Order) Total() (money.Cents, error) {
+	if len(o.lines) == 0 {
+		return 0, ErrEmpty
+	}
+	return sum(o.lines), nil
+}
+
+// sum is unexported: an implementation detail of this package.
+func sum(lines []Line) money.Cents {
+	var t money.Cents
+	for _, l := range lines {
+		t += l.Price * money.Cents(l.Qty)
+	}
+	return t
+}
+</code></pre></figure>
+
+  <h3><code>cmd/api</code>: the program that connects the pieces</h3>
+  <figure class="code" data-src="17-packages-modules/layout/cmd/api/main.go"><pre><code class="language-go">// Command api is the service entry point: cmd/&lt;name&gt;/main.go is the conventional
+// place for each binary. It wires packages together and holds no business logic.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;reflect&#34;
+
+	&#34;goguide/17-packages-modules/layout/internal/order&#34;
+)
+
+func main() {
+	o := order.New(1001)
+	o.Add(order.Line{SKU: &#34;MUG-1&#34;, Price: 49900, Qty: 2})
+	o.Add(order.Line{SKU: &#34;TEE-9&#34;, Price: 79900, Qty: 1})
+
+	total, err := o.Total()
+	fmt.Println(&#34;order&#34;, o.ID, &#34;total&#34;, total, err) // money.Cents prints via String()
+
+	_, err = order.New(1002).Total()
+	fmt.Println(&#34;empty order is ErrEmpty?&#34;, errors.Is(err, order.ErrEmpty))
+
+	// import path = module path (goguide) + directory
+	fmt.Println(&#34;package path:&#34;, reflect.TypeOf(order.Order{}).PkgPath())
+
+	// o.lines   // compile error: o.lines undefined (cannot refer to unexported field)
+	// order.sum // compile error: name sum not exported by package order
+}
+</code></pre><pre class="output" data-run="17-packages-modules/layout/cmd/api">order 1001 total ₹1797.00 &lt;nil&gt;
+empty order is ErrEmpty? true
+package path: goguide/17-packages-modules/layout/internal/order</pre></figure>
+
+  <h3>Module information inside every program</h3>
+  <figure class="code" data-src="17-packages-modules/buildinfo/main.go"><pre><code class="language-go">// Every package has an import path = module path + directory.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;reflect&#34;
+	&#34;runtime/debug&#34;
+	&#34;strings&#34;
+)
+
+type Probe struct{}
+
+func main() {
+	info, ok := debug.ReadBuildInfo() // module info embedded in every binary
+	if ok {
+		fmt.Println(&#34;module path:&#34;, info.Main.Path)
+		fmt.Println(&#34;dependencies:&#34;, len(info.Deps))
+	}
+	fmt.Println(&#34;this package:&#34;, reflect.TypeOf(Probe{}).PkgPath())
+	fmt.Println(&#34;stdlib package:&#34;, reflect.TypeOf(strings.Builder{}).PkgPath())
+}
+</code></pre><pre class="output" data-run="17-packages-modules/buildinfo">module path: goguide
+dependencies: 0
+this package: main
+stdlib package: strings</pre></figure>
+
+  <h3>What the compiler says</h3>
+  <p>Here is real output from building a small module <code>example.com/shop</code>, where <code>reports</code> imports <code>service/internal/pricing</code>, and where packages <code>a</code> and <code>b</code> import each other:</p>
+  <figure class="code"><pre><code class="language-sh">$ go build ./reports
+package example.com/shop/reports
+	reports/main.go:6:2: use of internal package example.com/shop/service/internal/pricing not allowed
+
+$ go build ./a
+package example.com/shop/a
+	imports example.com/shop/b from a.go
+	imports example.com/shop/a from b.go: import cycle not allowed</code></pre></figure>
+
+  <h3>A workspace for working on several modules locally</h3>
+  <figure class="code"><pre><code class="language-go">// go.work (usually not committed): use local copies instead of published versions
+go 1.27
+
+use (
+	./api
+	./shared-auth
+)</code></pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Committing <code>replace</code> lines</strong><p><code>replace example.com/auth =&gt; ../auth</code> works on your machine and breaks everyone else's build. Use <code>go.work</code> for local work, and keep <code>replace</code> out of released modules.</p></div>
+  <div class="gotcha"><strong>Import cycles from layer packages</strong><p>A <code>models</code> package that everything imports, which then needs a helper from <code>services</code>, creates a loop (a <em>cycle</em>). Packages per business area, with interfaces written where they're used, avoid this.</p></div>
+  <div class="gotcha"><strong>Names that repeat themselves</strong><p><code>order.OrderService</code> says "order" twice. Prefer <code>order.Service</code>. Package names are short, lowercase, singular, with no underscores.</p></div>
+  <div class="gotcha"><strong>Forgetting <code>go mod tidy</code></strong><p>Unused dependencies hang around, and missing ones fail in CI. Many teams make CI fail if <code>go mod tidy</code> would change anything.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>This is the big move. Everything from Parts 1 and 1B moves out of <code>cmd/dukaan</code> into packages named after what they do. <code>cmd/dukaan</code> keeps only the program itself. Afterwards the project looks like this:</p>
+  <ol class="build-files">
+    <li>The layout you're building:
+      <figure class="code"><pre><code class="language-text">dukaan/
+├── go.mod
+├── cmd/dukaan/          the program: main.go, catalog.csv, version, welcome
+├── cart/                what a customer wants to buy
+├── catalog/             products: load (CSV), search, sort, categories, iterators
+├── checkout/            interfaces (ports.go) and coupons
+├── internal/sku/        SKU clean-up, only for this module
+├── memstore/            in-memory Store
+├── money/               Paise
+├── order/               orders, lines, timestamps, IST time
+├── page/                Page[T]
+├── payment/             fake payments
+└── receipt/             orders as text</code></pre></figure></li>
+    <li>Create <code>internal/sku/sku.go</code> (the old <code>normalizeSKU</code>, now exported as <code>Normalize</code>) and its test:
+      <figure class="code" data-src="shop/part-02/internal/sku/sku.go"><pre><code class="language-go">// Package sku cleans up product codes. It lives under internal/, so only
+// code inside this module can import it.
+package sku
+
+import (
+	&#34;errors&#34;
+	&#34;strings&#34;
+)
+
+// Normalize cleans up a product code typed by a person: &#34; tea-01 &#34; →
+// &#34;TEA-01&#34;. Only A–Z, 0–9 and &#39;-&#39; are allowed, 3 to 32 characters long.
+func Normalize(s string) (string, error) {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	if len(s) &lt; 3 || len(s) &gt; 32 {
+		return &#34;&#34;, errors.New(&#34;sku must be 3 to 32 characters&#34;)
+	}
+	for _, r := range s {
+		if !(r &gt;= &#39;A&#39; &amp;&amp; r &lt;= &#39;Z&#39; || r &gt;= &#39;0&#39; &amp;&amp; r &lt;= &#39;9&#39; || r == &#39;-&#39;) {
+			return &#34;&#34;, errors.New(&#34;sku may only use A-Z, 0-9 and -&#34;)
+		}
+	}
+	return s, nil
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-02/internal/sku/sku_test.go"><pre><code class="language-go">package sku
+
+import (
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+func TestNormalize(t *testing.T) {
+	got, err := Normalize(&#34; tea-01 &#34;)
+	if err != nil || got != &#34;TEA-01&#34; {
+		t.Fatalf(`Normalize(&#34; tea-01 &#34;) = %q, %v; want &#34;TEA-01&#34;, nil`, got, err)
+	}
+	for _, bad := range []string{&#34;té-1&#34;, &#34;ab&#34;, strings.Repeat(&#34;A&#34;, 33), &#34;A B&#34;, &#34;&#34;} {
+		if got, err := Normalize(bad); err == nil {
+			t.Errorf(&#34;Normalize(%q) = %q, want an error&#34;, bad, got)
+		}
+	}
+}
+</code></pre></figure></li>
+    <li>Create <code>cart/cart.go</code>. It replaces <code>lines.go</code> and <code>line.go</code>. Prices stay at zero in a cart: checkout fills them in from the store, so a customer can never set their own price:
+      <figure class="code" data-src="shop/part-02/cart/cart.go"><pre><code class="language-go">// Package cart holds what a customer wants to buy before checkout.
+package cart
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;maps&#34;
+	&#34;slices&#34;
+
+	&#34;github.com/you/dukaan/internal/sku&#34;
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// MaxQty stops typos like 1000 instead of 10 from becoming real orders.
+const MaxQty = 999
+
+// Cart maps SKUs to quantities. Use New: the zero Cart has a nil map.
+type Cart struct {
+	qty map[string]int
+}
+
+// New returns an empty cart.
+func New() *Cart {
+	return &amp;Cart{qty: map[string]int{}}
+}
+
+// Add puts qty of a product in the cart. The same SKU twice adds up.
+func (c *Cart) Add(code string, qty int) error {
+	s, err := sku.Normalize(code)
+	if err != nil {
+		return err
+	}
+	if qty &lt; 1 {
+		return errors.New(&#34;qty must be at least 1&#34;)
+	}
+	if c.qty[s]+qty &gt; MaxQty {
+		return fmt.Errorf(&#34;qty over %d&#34;, MaxQty)
+	}
+	c.qty[s] += qty
+	return nil
+}
+
+// Remove takes a product out of the cart.
+func (c *Cart) Remove(code string) {
+	if s, err := sku.Normalize(code); err == nil {
+		delete(c.qty, s)
+	}
+}
+
+// Lines lists the cart sorted by SKU. Prices are left at zero: checkout
+// fills them in from the store, so a cart can never set its own price.
+func (c *Cart) Lines() []order.Line {
+	var out []order.Line
+	for _, s := range slices.Sorted(maps.Keys(c.qty)) {
+		out = append(out, order.Line{SKU: s, Qty: c.qty[s]})
+	}
+	return out
+}
+</code></pre></figure></li>
+    <li>Add <code>cart/cart_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-02/cart/cart_test.go"><pre><code class="language-go">package cart
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+func TestAddMergesAndSorts(t *testing.T) {
+	c := New()
+	for _, add := range []struct {
+		sku string
+		qty int
+	}{{&#34;tea-01&#34;, 2}, {&#34;MUG-02&#34;, 1}, {&#34;TEA-01&#34;, 1}} {
+		if err := c.Add(add.sku, add.qty); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []order.Line{{SKU: &#34;MUG-02&#34;, Qty: 1}, {SKU: &#34;TEA-01&#34;, Qty: 3}}
+	if got := c.Lines(); !slices.Equal(got, want) {
+		t.Errorf(&#34;Lines = %v, want %v&#34;, got, want)
+	}
+}
+
+func TestAddRejects(t *testing.T) {
+	c := New()
+	for _, bad := range []struct {
+		sku string
+		qty int
+	}{{&#34;A B&#34;, 1}, {&#34;TEA-01&#34;, 0}, {&#34;TEA-01&#34;, 1000}} {
+		if err := c.Add(bad.sku, bad.qty); err == nil {
+			t.Errorf(&#34;Add(%q, %d): want an error&#34;, bad.sku, bad.qty)
+		}
+	}
+	c.Add(&#34;TEA-01&#34;, 999)
+	if err := c.Add(&#34;TEA-01&#34;, 1); err == nil {
+		t.Error(&#34;999 + 1 of one SKU: want an error&#34;)
+	}
+}
+
+func TestRemove(t *testing.T) {
+	c := New()
+	c.Add(&#34;TEA-01&#34;, 1)
+	c.Add(&#34;MUG-02&#34;, 1)
+	c.Remove(&#34;tea-01&#34;)
+	if got := c.Lines(); len(got) != 1 || got[0].SKU != &#34;MUG-02&#34; {
+		t.Errorf(&#34;after Remove: %v&#34;, got)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-02/cart" data-test-run="TestAddMergesAndSorts|TestAddRejects|TestRemove">=== RUN   TestAddMergesAndSorts
+--- PASS: TestAddMergesAndSorts
+=== RUN   TestAddRejects
+--- PASS: TestAddRejects
+=== RUN   TestRemove
+--- PASS: TestRemove
+PASS
+ok  	github.com/you/dukaan/cart</pre></figure></li>
+    <li>Create <code>receipt/receipt.go</code>. Prices now come from the order's lines, and <code>%9s</code> uses <code>Paise</code>'s <code>String</code> method:
+      <figure class="code" data-src="shop/part-02/receipt/receipt.go"><pre><code class="language-go">// Package receipt turns an order into text a customer can read.
+package receipt
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+
+	&#34;github.com/you/dukaan/money&#34;
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// Render prints an order as a receipt with the amounts in one column.
+func Render(o order.Order) string {
+	var b strings.Builder
+	fmt.Fprintf(&amp;b, &#34;Order %s\n&#34;, o.ID)
+	for _, l := range o.Lines {
+		line := l.Price * money.Paise(l.Qty)
+		fmt.Fprintf(&amp;b, &#34;%-8s %3d x %9s = %10s\n&#34;, l.SKU, l.Qty, l.Price, line)
+	}
+	total := o.Sum()
+	b.WriteString(strings.Repeat(&#34;-&#34;, 37) + &#34;\n&#34;)
+	fmt.Fprintf(&amp;b, &#34;%-27s%10s\n&#34;, &#34;Total&#34;, total)
+	fmt.Fprintf(&amp;b, &#34;%-27s%10s\n&#34;, fmt.Sprintf(&#34;  includes GST (%d%%)&#34;, money.GSTPercent), total.GSTPart(money.GSTPercent))
+	return b.String()
+}
+</code></pre></figure></li>
+    <li>Add <code>receipt/receipt_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-02/receipt/receipt_test.go"><pre><code class="language-go">package receipt
+
+import (
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+func TestRender(t *testing.T) {
+	o := order.Order{ID: &#34;ord_1&#34;, Lines: []order.Line{
+		{SKU: &#34;TEA-01&#34;, Qty: 2, Price: 25000},
+		{SKU: &#34;MUG-02&#34;, Qty: 1, Price: 19900},
+	}}
+	want := &#34;&#34; +
+		&#34;Order ord_1\n&#34; +
+		&#34;TEA-01     2 x   ₹250.00 =    ₹500.00\n&#34; +
+		&#34;MUG-02     1 x   ₹199.00 =    ₹199.00\n&#34; +
+		&#34;-------------------------------------\n&#34; +
+		&#34;Total                         ₹699.00\n&#34; +
+		&#34;  includes GST (18%)          ₹106.63\n&#34;
+	if got := Render(o); got != want {
+		t.Errorf(&#34;receipt:\n%s\nwant:\n%s&#34;, got, want)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-02/receipt" data-test-run="TestRender">=== RUN   TestRender
+--- PASS: TestRender
+PASS
+ok  	github.com/you/dukaan/receipt</pre></figure></li>
+    <li>Move the catalog code into <code>catalog/csv.go</code>, <code>catalog/search.go</code> and <code>catalog/category.go</code>, with their tests:
+      <figure class="code" data-src="shop/part-02/catalog/csv.go"><pre><code class="language-go">package catalog
+
+import (
+	&#34;encoding/csv&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;slices&#34;
+	&#34;strconv&#34;
+
+	&#34;github.com/you/dukaan/internal/sku&#34;
+	&#34;github.com/you/dukaan/money&#34;
+)
+
+var csvHeader = []string{&#34;sku&#34;, &#34;name&#34;, &#34;category&#34;, &#34;price&#34;, &#34;stock&#34;}
+
+// ParseCSV reads a catalog file. Errors name the line with the mistake.
+func ParseCSV(r io.Reader) ([]Product, error) {
+	cr := csv.NewReader(r)
+	cr.FieldsPerRecord = len(csvHeader)
+	header, err := cr.Read()
+	if err != nil {
+		return nil, fmt.Errorf(&#34;line 1: %w&#34;, err)
+	}
+	if !slices.Equal(header, csvHeader) {
+		return nil, errors.New(&#34;line 1: header must be sku,name,category,price,stock&#34;)
+	}
+	var out []Product
+	for line := 2; ; line++ {
+		rec, err := cr.Read()
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf(&#34;line %d: %w&#34;, line, err)
+		}
+		code, err := sku.Normalize(rec[0])
+		if err != nil {
+			return nil, fmt.Errorf(&#34;line %d: %w&#34;, line, err)
+		}
+		price, err := money.Parse(rec[3])
+		if err != nil {
+			return nil, fmt.Errorf(&#34;line %d: %w&#34;, line, err)
+		}
+		stock, err := strconv.Atoi(rec[4])
+		if err != nil || stock &lt; 0 {
+			return nil, fmt.Errorf(&#34;line %d: bad stock %q&#34;, line, rec[4])
+		}
+		out = append(out, Product{SKU: code, Name: rec[1], Category: rec[2], Price: price, Stock: stock})
+	}
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-02/catalog/csv_test.go"><pre><code class="language-go">package catalog
+
+import (
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+const sampleCSV = `sku,name,category,price,stock
+tea-01,Assam tea 250g,Tea,250.00,40
+MUG-02,Steel mug,Kitchen,199,12
+`
+
+func TestParseCSV(t *testing.T) {
+	got, err := ParseCSV(strings.NewReader(sampleCSV))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Product{SKU: &#34;TEA-01&#34;, Name: &#34;Assam tea 250g&#34;, Category: &#34;Tea&#34;, Price: 25000, Stock: 40}
+	if len(got) != 2 || got[0] != want || got[1].Price != 19900 {
+		t.Fatalf(&#34;got %+v&#34;, got)
+	}
+	_, err = ParseCSV(strings.NewReader(&#34;sku,name,category,price,stock\nTEA-01,Tea,Tea,12,1\nT 2,Tea,Tea,12,1\n&#34;))
+	if err == nil || !strings.Contains(err.Error(), &#34;line 3&#34;) {
+		t.Errorf(&#34;bad sku error = %v, want it to name line 3&#34;, err)
+	}
+	for name, in := range map[string]string{
+		&#34;bad price&#34;:  &#34;sku,name,category,price,stock\nTEA-01,Tea,Tea,12.505,1\n&#34;,
+		&#34;bad stock&#34;:  &#34;sku,name,category,price,stock\nTEA-01,Tea,Tea,12,-1\n&#34;,
+		&#34;bad header&#34;: &#34;code,name,category,price,stock\n&#34;,
+	} {
+		if _, err := ParseCSV(strings.NewReader(in)); err == nil {
+			t.Errorf(&#34;%s: want an error&#34;, name)
+		}
+	}
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-02/catalog/search.go"><pre><code class="language-go">package catalog
+
+import (
+	&#34;cmp&#34;
+	&#34;fmt&#34;
+	&#34;slices&#34;
+	&#34;strings&#34;
+)
+
+// Search finds products where every word of q appears in the SKU, name
+// or category, ignoring upper and lower case.
+func Search(items []Product, q string) []Product {
+	words := strings.Fields(strings.ToLower(q))
+	var out []Product
+	for _, p := range items {
+		text := strings.ToLower(p.SKU + &#34; &#34; + p.Name + &#34; &#34; + p.Category)
+		all := true
+		for _, w := range words {
+			if !strings.Contains(text, w) {
+				all = false
+				break
+			}
+		}
+		if all {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// SortBy sorts in place by &#34;price&#34; (cheapest first, then name) or &#34;name&#34;.
+func SortBy(items []Product, by string) error {
+	switch by {
+	case &#34;price&#34;:
+		slices.SortFunc(items, func(a, b Product) int {
+			return cmp.Or(cmp.Compare(a.Price, b.Price), cmp.Compare(a.Name, b.Name))
+		})
+	case &#34;name&#34;:
+		slices.SortFunc(items, func(a, b Product) int {
+			return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.SKU, b.SKU))
+		})
+	default:
+		return fmt.Errorf(&#34;can&#39;t sort by %q: use price or name&#34;, by)
+	}
+	return nil
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-02/catalog/search_test.go"><pre><code class="language-go">package catalog
+
+import (
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+func TestSearch(t *testing.T) {
+	items, err := ParseCSV(strings.NewReader(sampleCSV))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := Search(items, &#34;ASSAM tea&#34;); len(got) != 1 || got[0].SKU != &#34;TEA-01&#34; {
+		t.Errorf(`Search &#34;ASSAM tea&#34; = %v`, got)
+	}
+	if got := Search(items, &#34;tea mug&#34;); len(got) != 0 {
+		t.Errorf(`Search &#34;tea mug&#34; = %v, want none`, got)
+	}
+}
+
+func TestSortBy(t *testing.T) {
+	items := []Product{{SKU: &#34;C-3&#34;, Name: &#34;Chai&#34;, Price: 500}, {SKU: &#34;A-1&#34;, Name: &#34;Atta&#34;, Price: 900}, {SKU: &#34;B-2&#34;, Name: &#34;Bread&#34;, Price: 500}}
+	order := func() string {
+		s := &#34;&#34;
+		for _, p := range items {
+			s += p.SKU + &#34; &#34;
+		}
+		return s
+	}
+	if err := SortBy(items, &#34;price&#34;); err != nil || order() != &#34;B-2 C-3 A-1 &#34; {
+		t.Errorf(&#34;by price: %s, %v&#34;, order(), err)
+	}
+	if err := SortBy(items, &#34;name&#34;); err != nil || order() != &#34;A-1 B-2 C-3 &#34; {
+		t.Errorf(&#34;by name: %s, %v&#34;, order(), err)
+	}
+	if err := SortBy(items, &#34;colour&#34;); err == nil {
+		t.Error(&#34;by colour: want an error&#34;)
+	}
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-02/catalog/category.go"><pre><code class="language-go">package catalog
+
+// Category is one shelf of the shop; shelves can hold smaller shelves.
+type Category struct {
+	Name     string
+	Children []Category
+}
+
+// Paths lists this shelf and every shelf inside it: &#34;Food&#34;, &#34;Food/Tea&#34;, ...
+func (c Category) Paths() []string {
+	return c.paths(&#34;&#34;)
+}
+
+func (c Category) paths(prefix string) []string {
+	path := c.Name
+	if prefix != &#34;&#34; {
+		path = prefix + &#34;/&#34; + c.Name
+	}
+	out := []string{path}
+	for _, child := range c.Children {
+		out = append(out, child.paths(path)...)
+	}
+	return out
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-02/catalog/category_test.go"><pre><code class="language-go">package catalog
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func TestPaths(t *testing.T) {
+	food := Category{Name: &#34;Food&#34;, Children: []Category{
+		{Name: &#34;Tea&#34;, Children: []Category{{Name: &#34;Green&#34;, Children: []Category{{Name: &#34;Matcha&#34;}}}, {Name: &#34;Black&#34;}}},
+		{Name: &#34;Snacks&#34;},
+	}}
+	want := []string{&#34;Food&#34;, &#34;Food/Tea&#34;, &#34;Food/Tea/Green&#34;, &#34;Food/Tea/Green/Matcha&#34;, &#34;Food/Tea/Black&#34;, &#34;Food/Snacks&#34;}
+	if got := food.Paths(); !slices.Equal(got, want) {
+		t.Fatalf(&#34;got %q\nwant %q&#34;, got, want)
+	}
+}
+</code></pre></figure></li>
+    <li>Move the time code into <code>order/time.go</code>, with its test:
+      <figure class="code" data-src="shop/part-02/order/time.go"><pre><code class="language-go">package order
+
+import &#34;time&#34;
+
+// IST is India Standard Time: UTC + 5:30, all year.
+var IST = time.FixedZone(&#34;IST&#34;, 5*60*60+30*60)
+
+// Stamp shows when an order was placed, in the shop&#39;s time zone.
+func Stamp(t time.Time) string {
+	return t.In(IST).Format(&#34;2006-01-02 15:04 MST&#34;)
+}
+
+// DeliveryBy is the arrival date after `days` working days (no Sundays).
+func DeliveryBy(from time.Time, days int) time.Time {
+	d := from.In(IST)
+	for days &gt; 0 {
+		d = d.AddDate(0, 0, 1)
+		if d.Weekday() != time.Sunday {
+			days--
+		}
+	}
+	return d
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-02/order/time_test.go"><pre><code class="language-go">package order
+
+import (
+	&#34;testing&#34;
+	&#34;time&#34;
+)
+
+func TestStamp(t *testing.T) {
+	at := time.Date(2026, 3, 7, 10, 0, 0, 0, time.UTC)
+	if got, want := Stamp(at), &#34;2026-03-07 15:30 IST&#34;; got != want {
+		t.Errorf(&#34;Stamp = %q, want %q&#34;, got, want)
+	}
+}
+
+func TestDeliveryBy(t *testing.T) {
+	sat := time.Date(2026, 3, 7, 12, 0, 0, 0, IST)
+	if got := DeliveryBy(sat, 1).Format(time.DateOnly); got != &#34;2026-03-09&#34; {
+		t.Errorf(&#34;Saturday + 1 working day = %s, want 2026-03-09&#34;, got)
+	}
+	if got := DeliveryBy(sat.AddDate(0, 0, -1), 2).Format(time.DateOnly); got != &#34;2026-03-09&#34; {
+		t.Errorf(&#34;Friday + 2 = %s, want 2026-03-09&#34;, got)
+	}
+}
+</code></pre></figure></li>
+    <li>Move coupons into <code>checkout/coupon.go</code>, with its test:
+      <figure class="code" data-src="shop/part-02/checkout/coupon.go"><pre><code class="language-go">package checkout
+
+import (
+	&#34;strings&#34;
+
+	&#34;github.com/you/dukaan/money&#34;
+)
+
+// CouponDiscount returns how much a coupon takes off, and whether it applies.
+func CouponDiscount(code string, subtotal money.Paise) (money.Paise, bool) {
+	switch strings.ToUpper(strings.TrimSpace(code)) {
+	case &#34;WELCOME10&#34;: // 10% off any order
+		return subtotal - subtotal.PercentOff(10), true
+	case &#34;FLAT50&#34;: // ₹50 off orders of ₹500 or more
+		if subtotal &gt;= 50000 {
+			return 5000, true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-02/checkout/coupon_test.go"><pre><code class="language-go">package checkout
+
+import (
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/money&#34;
+)
+
+func TestCouponDiscount(t *testing.T) {
+	cases := []struct {
+		code     string
+		subtotal money.Paise
+		off      money.Paise
+		ok       bool
+	}{
+		{&#34;WELCOME10&#34;, 50000, 5000, true},
+		{&#34;welcome10&#34;, 50000, 5000, true}, // codes are typed by people
+		{&#34;FLAT50&#34;, 49999, 0, false},
+		{&#34;FLAT50&#34;, 50000, 5000, true},
+		{&#34;BOGUS&#34;, 50000, 0, false},
+	}
+	for _, c := range cases {
+		off, ok := CouponDiscount(c.code, c.subtotal)
+		if off != c.off || ok != c.ok {
+			t.Errorf(&#34;CouponDiscount(%q, %d) = %d, %v; want %d, %v&#34;, c.code, c.subtotal, off, ok, c.off, c.ok)
+		}
+	}
+}
+</code></pre></figure></li>
+    <li>Delete the old files from <code>cmd/dukaan</code>: <code>price</code>, <code>tax</code>, <code>coupon</code>, <code>line</code>, <code>lines</code>, <code>stock</code>, <code>sku</code>, <code>take</code>, <code>receipt</code>, <code>ordertime</code>, <code>category</code>, <code>catalogcsv</code> and <code>sortprod</code>, each <code>.go</code> and <code>_test.go</code>. Their code and tests now live in the packages above. (The stock check from <code>stock.go</code> now happens inside <code>memstore.PlaceOrder</code>.)</li>
+    <li>Replace <code>main.go</code> so it uses the <code>catalog</code> package, then run it:
+      <figure class="code" data-src="shop/part-02/cmd/dukaan/main.go"><pre><code class="language-go">// Command dukaan is the online shop backend you build through the guide.
+package main
+
+import (
+	_ &#34;embed&#34;
+	&#34;fmt&#34;
+	&#34;log&#34;
+	&#34;strings&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+)
+
+// The catalog file is built into the program (Topic 51 explains embed).
+//
+//go:embed catalog.csv
+var catalogCSV string
+
+func main() {
+	fmt.Println(welcome())
+
+	items, err := catalog.ParseCSV(strings.NewReader(catalogCSV))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := catalog.SortBy(items, &#34;price&#34;); err != nil {
+		log.Fatal(err)
+	}
+	for _, p := range items {
+		fmt.Printf(&#34;%-8s %-18s %10s  (%d in stock)\n&#34;, p.SKU, p.Name, p.Price, p.Stock)
+	}
+}
+</code></pre>
+<pre class="output" data-run="shop/part-02/cmd/dukaan">dukaan 0.1.0 is open for orders
+RICE-04  Basmati rice 1kg      ₹145.50  (60 in stock)
+JAR-03   Mango pickle 500g     ₹180.00  (25 in stock)
+MUG-02   Steel mug             ₹199.00  (12 in stock)
+TEA-01   Assam tea 250g        ₹250.00  (40 in stock)
+KETL-05  Electric kettle      ₹1299.00  (8 in stock)</pre></figure></li>
+    <li>Run every test in the module. Each package should say <code>ok</code>:
+      <figure class="code"><pre><code class="language-sh">$ go test ./...</code></pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-02</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What's the difference between a package and a module?</summary><div class="answer">
+    <p><b>Short answer:</b> a package is one folder of code; a module is a group of packages released together with one version, defined by <code>go.mod</code>.</p>
+    <p>A package is a single directory of Go files compiled together. It's the unit of import and visibility. A module is a collection of packages with a <code>go.mod</code> at the root, versioned and released as a unit. You import packages, but you depend on (require) modules. One module usually contains many packages.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What are <code>go.mod</code> and <code>go.sum</code> for?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>go.mod</code> lists your module path and dependency versions; <code>go.sum</code> holds checksums so tampered downloads are caught.</p>
+    <p><code>go.mod</code> declares the module path, the Go version, and the minimum required versions of dependencies, and with MVS that fully determines the build. <code>go.sum</code> holds hashes of each dependency's content, so the go command can verify downloads haven't been tampered with (it's also checked against the public checksum database). Both are committed. <code>go.sum</code> is for integrity, not for choosing versions.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How does visibility work across packages?</summary><div class="answer">
+    <p><b>Short answer:</b> names that start with a capital letter are exported (visible to other packages); lowercase names are private.</p>
+    <p>Identifiers starting with an uppercase letter (types, functions, fields, methods, constants) are exported and usable from other packages. Lowercase ones are package-private. There's no <code>public</code>/<code>private</code>/<code>protected</code> keyword and no per-file privacy: everything in the same package can see everything else. <code>internal/</code> adds a module-level privacy boundary on top.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does the <code>internal</code> directory do?</summary><div class="answer">
+    <p><b>Short answer:</b> it hides packages: code inside <code>internal/</code> can only be imported from inside its parent folder.</p>
+    <p>Packages under <code>a/b/internal/...</code> can only be imported by code inside <code>a/b/</code>. The go command refuses other importers with "use of internal package not allowed". Library authors use it to share code between their own packages without making it public API (so they can change it freely), and services use it to prevent accidental coupling. It works across modules too: no external module can import your internal packages.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Explain Minimal Version Selection.</summary><div class="answer">
+    <p><b>Short answer:</b> Go picks, for each dependency, the highest of the minimum versions anyone asked for, never automatically the latest.</p>
+    <p>Every module states the <em>minimum</em> versions it needs. To build, Go takes the whole requirement graph and, for each module, selects the maximum of those minimums. It never picks a newer version just because one exists. The result is deterministic and reproducible from <code>go.mod</code> files alone, without a SAT solver or lock file, and upgrades are always explicit (<code>go get -u</code>, then commit). A downside: you won't automatically get security fixes, so you need tools like <code>govulncheck</code> and Dependabot.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why are import cycles forbidden, and how do you break one?</summary><div class="answer">
+    <p><b>Short answer:</b> Go compiles packages in order, so two packages can't depend on each other; move the shared part into a third package, or use an interface.</p>
+    <p>Forbidding cycles keeps compilation fast and incremental, makes initialization order well-defined, and forces a clear layering. To break a cycle: move the shared types into a third, lower-level package; define an interface in the package that needs the behavior and let the other package implement it (dependency inversion); or merge the two packages if they're really one concept. Cycles often reveal that package boundaries follow technical layers instead of domains.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you release a v2 of a Go module?</summary><div class="answer">
+    <p><b>Short answer:</b> change the module path to end in <code>/v2</code>, update the imports inside, and tag the release <code>v2.0.0</code>.</p>
+    <p>Semantic import versioning: for major versions 2 and above, the module path must end in <code>/v2</code> (<code>module example.com/lib/v2</code> in <code>go.mod</code>), and importers change their import paths to <code>example.com/lib/v2/...</code>. You can do this on a branch or in a <code>v2/</code> subdirectory, then tag <code>v2.0.0</code>. Because the paths differ, v1 and v2 can coexist in one program, which allows gradual migrations.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>When would you use <code>replace</code>, <code>go.work</code> or vendoring?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>go.work</code> for working on local modules together; <code>replace</code> for temporary forks; vendoring when builds can't reach the internet.</p>
+    <p><code>go.work</code> is for developing several local modules at once (an API plus a shared library) without editing <code>go.mod</code>. It's usually not committed. <code>replace</code> in <code>go.mod</code> points a dependency at a fork or local path. It's acceptable in an application to apply a patched fork, but it's ignored when your module is used as a dependency. <code>go mod vendor</code> copies dependencies into the repo for hermetic or air-gapped builds and code review of third-party changes, at the cost of repo size.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you structure a growing Go monolith so it can later split into services?</summary><div class="answer">
+    <p><b>Short answer:</b> split it by business area into <code>internal/</code> packages with clear APIs between them, so each one can later become its own service.</p>
+    <p>Organize <code>internal/</code> by bounded context (<code>order</code>, <code>billing</code>, <code>catalog</code>), each owning its types, storage and business logic, and exposing a small Go API (a service struct with methods). Contexts communicate only through those APIs or events, never through each other's tables. Keep cross-cutting infrastructure in <code>internal/platform</code>, and keep <code>cmd/*</code> thin. You can enforce boundaries with <code>internal/</code> nesting, linters (depguard, go-arch-lint) and review. Extracting a service later means replacing an in-process call with an RPC client that implements the same interface. Avoid premature microservices; Go monoliths scale very far.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you keep dependencies secure and up to date?</summary><div class="answer">
+    <p><b>Short answer:</b> pin versions in <code>go.mod</code>, check them in CI with <code>go mod verify</code> and <code>govulncheck</code>, and upgrade on purpose in reviewed changes.</p>
+    <p>Run <code>govulncheck ./...</code> in CI: it reports known vulnerabilities only in code paths you actually call, which cuts noise. Use Dependabot or Renovate for upgrade PRs, run <code>go mod tidy</code> and <code>go mod verify</code>, and rely on the module proxy and checksum database (GOPROXY, GOSUMDB) for integrity. Set GOPRIVATE for internal modules so they aren't fetched from the public proxy. Minimize dependencies, since the standard library covers most backend needs (HTTP, JSON, SQL, crypto, slog). Review the transitive graph with <code>go mod graph</code> before adding a large framework.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Package = a directory and the unit of visibility. Module = a tree of packages with <code>go.mod</code>, the unit of versioning.</li>
+    <li><code>go.sum</code> holds checksums, not locks. MVS picks the highest minimum version, deterministically.</li>
+    <li><code>internal/</code> is compiler-enforced privacy. Import cycles aren't allowed.</li>
+    <li>v2+ modules change the import path (<code>/v2</code>).</li>
+    <li>Layout: thin <code>cmd/*</code>, domain packages in <code>internal/</code>, no <code>utils</code>, start simple.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

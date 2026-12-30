@@ -1,0 +1,1789 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capstone: Build a REST API · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/capstone-request.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="45-capstone">
+<main class="topic">
+<header>
+  <p class="kicker">Part 7, topic 45</p>
+  <h1>Capstone: Build a REST API</h1>
+  <p class="lede">Everything from Parts 6 and 7, together in one small service built the way production code is: a <strong>link shortener API</strong>. It has packages in layers, a storage interface with in-memory and Postgres versions, middleware, problem-details errors, config from the environment, structured logs, graceful shutdown, and tests at every layer. It's small enough to read in one sitting, and to explain in an interview. Topic 53 (system design) scales it up later.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>What it does</h3>
+  <table>
+    <tr><th>Endpoint</th><th>Does</th><th>Responses</th></tr>
+    <tr><td><code>POST /api/links</code></td><td>Makes a short link from <code>{"url": …, "alias": …}</code> (the alias is optional)</td><td>201 + <code>Location</code>, 400, 409, 429</td></tr>
+    <tr><td><code>GET /{code}</code></td><td>Redirects to the long URL, and counts the visit</td><td>302, 404</td></tr>
+    <tr><td><code>GET /api/links/{code}</code></td><td>Stats: URL, visits, when it was created</td><td>200, 404</td></tr>
+    <tr><td><code>DELETE /api/links/{code}</code></td><td>Deletes it (needs <code>Authorization: Bearer &lt;API_KEY&gt;</code>)</td><td>204, 401, 404</td></tr>
+    <tr><td><code>GET /healthz</code>, <code>GET /readyz</code></td><td>Liveness and readiness (Topic 43)</td><td>200, 503</td></tr>
+  </table>
+
+  <h3>Architecture</h3>
+  <figure class="code"><pre><code class="language-sh">45-capstone/
+├── cmd/shortener/main.go      wiring: config from env, slog, http.Server, graceful shutdown
+├── link/                      domain: Link, Service (rules), Store (interface), errors
+│   └── link_test.go           table-driven tests with a fake store
+├── internal/
+│   ├── httpapi/               HTTP adapter: routes, JSON, error mapping, middleware
+│   │   └── api_test.go        httptest: full flows, error codes, auth, rate limit, panics
+│   └── memstore/              in-memory Store (sync.RWMutex)
+└── demo/main.go               scripted session over real HTTP (httptest.Server)
+
+ext/45-capstone/pgstore/        Postgres Store with pgx: same interface, separate module</code></pre></figure>
+  <p>Imports point inward: <code>httpapi</code> → <code>link</code> ← <code>memstore</code> / <code>pgstore</code>. The core package (<code>link</code>, the "domain" with the business rules) imports nothing about HTTP or SQL. So it's tested in microseconds with a fake store, and you can swap the storage without touching the rules. <code>link</code> sits outside <code>internal/</code> only because the Postgres store lives in another module (<code>code/ext</code>, for the pgx dependency), and must implement its interface.</p>
+  <aside class="hook"><p>Good architecture is a restaurant: the recipes (checkout, order, money) don't know whether the food goes out by waiter or delivery app (HTTP, CLI), or comes from the fridge or the market (memory, Postgres). <code>main</code> is the manager who hires everyone and introduces them.</p><p><b>Remember:</b> Core logic in the middle, adapters at the edge, wiring in main.</p></aside>
+
+  <h3>Production checklist: every earlier lesson, applied</h3>
+  <table>
+    <tr><th>Practice</th><th>Where in the capstone</th><th>Learned in</th></tr>
+    <tr><td>Context passed down every call</td><td>Handlers pass <code>r.Context()</code> → service → store → pgx queries</td><td><a href="25-context.html">Topic 25</a></td></tr>
+    <tr><td>Server timeouts</td><td><code>ReadHeaderTimeout</code>, <code>ReadTimeout</code>, <code>WriteTimeout</code>, <code>IdleTimeout</code> in <code>main.go</code></td><td><a href="34-http-server.html">Topic 34</a></td></tr>
+    <tr><td>Wrapped errors and sentinels</td><td><code>fmt.Errorf("resolve %q: %w", …)</code>, <code>errors.Is(err, link.ErrNotFound)</code>, <code>errors.As</code> for <code>*ValidationError</code></td><td><a href="19-errors.html">Topic 19</a></td></tr>
+    <tr><td>Problem-details JSON errors, strict decoding</td><td><code>writeProblem</code>, <code>DisallowUnknownFields</code>, <code>MaxBytesReader</code></td><td><a href="35-json-rest.html">Topic 35</a></td></tr>
+    <tr><td>Middleware order</td><td><code>chain(mux, requestID, logRequests, recoverPanics)</code>: outermost first</td><td><a href="36-middleware.html">Topic 36</a></td></tr>
+    <tr><td>No SQL built from strings</td><td>Every pgstore query uses <code>$1</code> placeholders. Duplicate-key errors become a domain error.</td><td><a href="37-databases.html">Topic 37</a>, <a href="44-web-security.html">Topic 44</a></td></tr>
+    <tr><td>Constant-time API-key check</td><td><code>subtle.ConstantTimeCompare</code> in <code>requireAPIKey</code></td><td><a href="38-auth.html">Topic 38</a>, <a href="44-web-security.html">Topic 44</a></td></tr>
+    <tr><td><code>slog</code>, config from env, graceful shutdown</td><td>JSON logs with request IDs, <code>loadConfig</code> fails at startup, <code>signal.NotifyContext</code> + <code>srv.Shutdown</code></td><td><a href="39-config-logging.html">Topic 39</a></td></tr>
+    <tr><td>Tests at each layer</td><td>Table-driven domain tests, <code>httptest</code> handler tests, a test with many goroutines at once</td><td><a href="31-testing.html">Topic 31</a></td></tr>
+    <tr><td>Package layout</td><td><code>cmd/</code>, <code>internal/</code>, a small domain package</td><td><a href="17-packages-modules.html">Topic 17</a></td></tr>
+  </table>
+
+  <aside class="js-note"><b>In JS →</b> This is the Go version of an Express or Fastify app with routes → controllers → services → repositories. The differences: the standard library does the routing, JSON and server, so there are no framework dependencies. Interfaces are satisfied without saying so, so <code>memstore</code> and <code>pgstore</code> never mention <code>link.Store</code> except in a compile-time check. And the whole thing compiles to one self-contained program.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: one request through the whole stack</h2>
+  <div class="anim" data-anim="capstone-request" aria-label="Animation of a POST /api/links request flowing through request ID, logging and recovery middleware, the handler, the service and the store, back to the client, followed by a redirect"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>A link shortener for a marketing team</h3>
+    <p>Marketing prints short links on posters and in SMS campaigns, and needs click counts for each campaign. They want: custom aliases for campaigns (<code>/diwali-sale</code>), generated codes otherwise, accurate counts, deleting for admins only, and redirects that stay fast and up during a campaign rush.</p>
+    <ul>
+      <li>Redirects are 302 (temporary), not 301 (permanent). Browsers don't cache them, so every click reaches the counter.</li>
+      <li>URLs must be full http(s) addresses, which stops <code>javascript:</code> links being turned into phishing shortcuts.</li>
+      <li>Creating links is rate limited per IP, to stop spammers making them in bulk. Deleting needs an API key.</li>
+      <li>It starts on the in-memory store for a trial. Switching to Postgres is a one-line change in <code>main.go</code>.</li>
+      <li>To scale: cache popular codes in Redis (Topic 40), count visits in the background through a queue (Topic 42), and run several copies (which keep no state of their own) behind a load balancer. See "How to extend it" below.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>1. The domain: <code>link/link.go</code></h3>
+  <figure class="code" data-src="45-capstone/link/link.go"><pre><code class="language-go">// Package link is the domain core of the URL shortener: the Link type, the
+// business rules (Service) and the storage port (Store). It imports no HTTP
+// and no database code, so it is easy to test and the storage can be swapped.
+//
+// It lives outside internal/ so a store in another module (the Postgres store
+// in code/ext/45-capstone/pgstore) can implement Store.
+package link
+
+import (
+	&#34;context&#34;
+	&#34;crypto/rand&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;net/url&#34;
+	&#34;regexp&#34;
+	&#34;time&#34;
+)
+
+// Link is one short code pointing at a long URL.
+type Link struct {
+	Code      string
+	URL       string
+	Hits      int64
+	CreatedAt time.Time
+}
+
+// Sentinel errors: callers check them with errors.Is (Topic 19).
+var (
+	ErrNotFound  = errors.New(&#34;link not found&#34;)
+	ErrCodeTaken = errors.New(&#34;code already in use&#34;)
+	ErrInvalid   = errors.New(&#34;invalid input&#34;)
+)
+
+// ValidationError says which field was wrong. errors.Is(err, ErrInvalid) is true.
+type ValidationError struct {
+	Field, Msg string
+}
+
+func (e *ValidationError) Error() string        { return e.Field + &#34;: &#34; + e.Msg }
+func (e *ValidationError) Is(target error) bool { return target == ErrInvalid }
+
+// Store is the port the service needs. Implementations: internal/memstore
+// (tests, demo) and ext/45-capstone/pgstore (Postgres).
+type Store interface {
+	Create(ctx context.Context, l Link) error // ErrCodeTaken if the code exists
+	Get(ctx context.Context, code string) (Link, error)
+	IncrementHits(ctx context.Context, code string) error
+	Delete(ctx context.Context, code string) error // ErrNotFound if missing
+	Ping(ctx context.Context) error
+}
+
+// Service holds the business rules.
+type Service struct {
+	store   Store
+	now     func() time.Time
+	newCode func() string
+}
+
+// NewService wires a Service. now and newCode may be nil to use the real
+// clock and random codes; tests and the demo pass fixed ones.
+func NewService(store Store, now func() time.Time, newCode func() string) *Service {
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	if newCode == nil {
+		newCode = RandomCode
+	}
+	return &amp;Service{store: store, now: now, newCode: newCode}
+}
+
+var aliasRE = regexp.MustCompile(`^[A-Za-z0-9_-]{3,32}$`)
+
+// reserved codes would shadow the API&#39;s own routes.
+var reserved = map[string]bool{&#34;api&#34;: true, &#34;healthz&#34;: true, &#34;readyz&#34;: true}
+
+func validateURL(raw string) error {
+	if raw == &#34;&#34; {
+		return &amp;ValidationError{&#34;url&#34;, &#34;is required&#34;}
+	}
+	if len(raw) &gt; 2048 {
+		return &amp;ValidationError{&#34;url&#34;, &#34;is longer than 2048 characters&#34;}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != &#34;http&#34; &amp;&amp; u.Scheme != &#34;https&#34;) || u.Host == &#34;&#34; {
+		return &amp;ValidationError{&#34;url&#34;, &#34;must be an absolute http or https URL&#34;}
+	}
+	return nil
+}
+
+// Create stores a new link with the given alias, or a generated code.
+func (s *Service) Create(ctx context.Context, rawURL, alias string) (Link, error) {
+	if err := validateURL(rawURL); err != nil {
+		return Link{}, err
+	}
+	if alias != &#34;&#34; {
+		if !aliasRE.MatchString(alias) || reserved[alias] {
+			return Link{}, &amp;ValidationError{&#34;alias&#34;, &#34;must be 3-32 letters, digits, &#39;-&#39; or &#39;_&#39; and not reserved&#34;}
+		}
+		l := Link{Code: alias, URL: rawURL, CreatedAt: s.now()}
+		if err := s.store.Create(ctx, l); err != nil {
+			return Link{}, fmt.Errorf(&#34;create %q: %w&#34;, alias, err)
+		}
+		return l, nil
+	}
+	// Generated codes can collide (rarely): retry a few times.
+	for range 3 {
+		l := Link{Code: s.newCode(), URL: rawURL, CreatedAt: s.now()}
+		err := s.store.Create(ctx, l)
+		if err == nil {
+			return l, nil
+		}
+		if !errors.Is(err, ErrCodeTaken) {
+			return Link{}, fmt.Errorf(&#34;create link: %w&#34;, err)
+		}
+	}
+	return Link{}, fmt.Errorf(&#34;create link: no free code after 3 attempts: %w&#34;, ErrCodeTaken)
+}
+
+// Resolve returns the target URL and counts the visit.
+func (s *Service) Resolve(ctx context.Context, code string) (string, error) {
+	l, err := s.store.Get(ctx, code)
+	if err != nil {
+		return &#34;&#34;, fmt.Errorf(&#34;resolve %q: %w&#34;, code, err)
+	}
+	if err := s.store.IncrementHits(ctx, code); err != nil {
+		return &#34;&#34;, fmt.Errorf(&#34;count hit %q: %w&#34;, code, err)
+	}
+	return l.URL, nil
+}
+
+// Stats returns a link with its hit count.
+func (s *Service) Stats(ctx context.Context, code string) (Link, error) {
+	l, err := s.store.Get(ctx, code)
+	if err != nil {
+		return Link{}, fmt.Errorf(&#34;stats %q: %w&#34;, code, err)
+	}
+	return l, nil
+}
+
+// Delete removes a link.
+func (s *Service) Delete(ctx context.Context, code string) error {
+	if err := s.store.Delete(ctx, code); err != nil {
+		return fmt.Errorf(&#34;delete %q: %w&#34;, code, err)
+	}
+	return nil
+}
+
+// Ready reports whether the store is reachable (used by /readyz).
+func (s *Service) Ready(ctx context.Context) error { return s.store.Ping(ctx) }
+
+const alphabet = &#34;abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789&#34; // no 0/O, 1/l/I
+
+// RandomCode returns a 7-character code from crypto/rand (56^7 ≈ 1.7 trillion).
+func RandomCode() string {
+	b := make([]byte, 7)
+	rand.Read(b)
+	for i := range b {
+		b[i] = alphabet[int(b[i])%len(alphabet)]
+	}
+	return string(b)
+}
+</code></pre></figure>
+
+  <h3>2. The in-memory store: <code>internal/memstore</code></h3>
+  <figure class="code" data-src="45-capstone/internal/memstore/memstore.go"><pre><code class="language-go">// Package memstore is a thread-safe in-memory link.Store, for tests, the
+// demo, and running the service without a database.
+package memstore
+
+import (
+	&#34;context&#34;
+	&#34;sync&#34;
+
+	&#34;goguide/45-capstone/link&#34;
+)
+
+type Store struct {
+	mu    sync.RWMutex
+	links map[string]link.Link
+}
+
+func New() *Store { return &amp;Store{links: map[string]link.Link{}} }
+
+func (s *Store) Create(_ context.Context, l link.Link) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.links[l.Code]; ok {
+		return link.ErrCodeTaken
+	}
+	s.links[l.Code] = l
+	return nil
+}
+
+func (s *Store) Get(_ context.Context, code string) (link.Link, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	l, ok := s.links[code]
+	if !ok {
+		return link.Link{}, link.ErrNotFound
+	}
+	return l, nil
+}
+
+func (s *Store) IncrementHits(_ context.Context, code string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, ok := s.links[code]
+	if !ok {
+		return link.ErrNotFound
+	}
+	l.Hits++
+	s.links[code] = l
+	return nil
+}
+
+func (s *Store) Delete(_ context.Context, code string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.links[code]; !ok {
+		return link.ErrNotFound
+	}
+	delete(s.links, code)
+	return nil
+}
+
+func (s *Store) Ping(context.Context) error { return nil }
+
+var _ link.Store = (*Store)(nil) // compile-time check that Store implements link.Store
+</code></pre></figure>
+
+  <h3>3. The HTTP layer: <code>internal/httpapi/api.go</code></h3>
+  <figure class="code" data-src="45-capstone/internal/httpapi/api.go"><pre><code class="language-go">// Package httpapi is the HTTP adapter: routes, JSON in and out, mapping
+// domain errors to status codes, and the middleware stack.
+package httpapi
+
+import (
+	&#34;encoding/json&#34;
+	&#34;errors&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+	&#34;time&#34;
+
+	&#34;goguide/45-capstone/link&#34;
+)
+
+type Config struct {
+	BaseURL   string // public prefix for short links, e.g. https://sho.rt
+	APIKey    string // required for DELETE
+	RateLimit int    // requests per client per minute on POST /api/links
+}
+
+type API struct {
+	svc *link.Service
+	log *slog.Logger
+	cfg Config
+}
+
+// New returns the fully wrapped handler.
+func New(svc *link.Service, logger *slog.Logger, cfg Config) http.Handler {
+	a := &amp;API{svc: svc, log: logger, cfg: cfg}
+	limiter := newLimiter(cfg.RateLimit, time.Minute, time.Now)
+
+	mux := http.NewServeMux()
+	mux.Handle(&#34;POST /api/links&#34;, limiter.middleware(http.HandlerFunc(a.create)))
+	mux.HandleFunc(&#34;GET /api/links/{code}&#34;, a.stats)
+	mux.Handle(&#34;DELETE /api/links/{code}&#34;, a.requireAPIKey(http.HandlerFunc(a.delete)))
+	mux.HandleFunc(&#34;GET /{code}&#34;, a.redirect)
+	mux.HandleFunc(&#34;GET /healthz&#34;, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(&#34;ok&#34;)) })
+	mux.HandleFunc(&#34;GET /readyz&#34;, a.ready)
+
+	// Outermost first: every request gets an ID, is logged, and can&#39;t crash the server.
+	return chain(mux, requestID, a.logRequests, a.recoverPanics)
+}
+
+type createReq struct {
+	URL   string `json:&#34;url&#34;`
+	Alias string `json:&#34;alias,omitempty&#34;`
+}
+
+type linkResp struct {
+	Code      string    `json:&#34;code&#34;`
+	ShortURL  string    `json:&#34;short_url&#34;`
+	URL       string    `json:&#34;url&#34;`
+	Hits      int64     `json:&#34;hits&#34;`
+	CreatedAt time.Time `json:&#34;created_at&#34;`
+}
+
+func (a *API) toResp(l link.Link) linkResp {
+	return linkResp{Code: l.Code, ShortURL: a.cfg.BaseURL + &#34;/&#34; + l.Code, URL: l.URL, Hits: l.Hits, CreatedAt: l.CreatedAt}
+}
+
+func (a *API) create(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4&lt;&lt;10)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	var req createReq
+	if err := dec.Decode(&amp;req); err != nil {
+		writeProblem(w, http.StatusBadRequest, &#34;malformed JSON body&#34;)
+		return
+	}
+	l, err := a.svc.Create(r.Context(), req.URL, req.Alias)
+	if err != nil {
+		a.writeError(w, r, err)
+		return
+	}
+	w.Header().Set(&#34;Location&#34;, &#34;/api/links/&#34;+l.Code)
+	writeJSON(w, http.StatusCreated, a.toResp(l))
+}
+
+func (a *API) redirect(w http.ResponseWriter, r *http.Request) {
+	target, err := a.svc.Resolve(r.Context(), r.PathValue(&#34;code&#34;))
+	if err != nil {
+		a.writeError(w, r, err)
+		return
+	}
+	http.Redirect(w, r, target, http.StatusFound) // 302: every visit reaches us and is counted
+}
+
+func (a *API) stats(w http.ResponseWriter, r *http.Request) {
+	l, err := a.svc.Stats(r.Context(), r.PathValue(&#34;code&#34;))
+	if err != nil {
+		a.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, a.toResp(l))
+}
+
+func (a *API) delete(w http.ResponseWriter, r *http.Request) {
+	if err := a.svc.Delete(r.Context(), r.PathValue(&#34;code&#34;)); err != nil {
+		a.writeError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *API) ready(w http.ResponseWriter, r *http.Request) {
+	if err := a.svc.Ready(r.Context()); err != nil {
+		a.log.WarnContext(r.Context(), &#34;not ready&#34;, &#34;err&#34;, err)
+		writeProblem(w, http.StatusServiceUnavailable, &#34;store unavailable&#34;)
+		return
+	}
+	w.Write([]byte(&#34;ready&#34;))
+}
+
+// writeError maps domain errors to HTTP. Unknown errors are logged in full
+// and hidden from the client.
+func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
+	var ve *link.ValidationError
+	switch {
+	case errors.As(err, &amp;ve):
+		writeProblem(w, http.StatusBadRequest, ve.Error())
+	case errors.Is(err, link.ErrNotFound):
+		writeProblem(w, http.StatusNotFound, &#34;no link with that code&#34;)
+	case errors.Is(err, link.ErrCodeTaken):
+		writeProblem(w, http.StatusConflict, &#34;that alias is already taken&#34;)
+	default:
+		a.log.ErrorContext(r.Context(), &#34;request failed&#34;, &#34;err&#34;, err, &#34;request_id&#34;, RequestIDFrom(r.Context()))
+		writeProblem(w, http.StatusInternalServerError, &#34;internal error&#34;)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set(&#34;Content-Type&#34;, &#34;application/json&#34;)
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+// writeProblem sends an RFC 9457 problem details body (Topic 35).
+func writeProblem(w http.ResponseWriter, status int, detail string) {
+	w.Header().Set(&#34;Content-Type&#34;, &#34;application/problem+json&#34;)
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]any{
+		&#34;title&#34;:  http.StatusText(status),
+		&#34;status&#34;: status,
+		&#34;detail&#34;: detail,
+	})
+}
+</code></pre></figure>
+
+  <h3>4. Middleware: <code>internal/httpapi/middleware.go</code></h3>
+  <figure class="code" data-src="45-capstone/internal/httpapi/middleware.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;context&#34;
+	&#34;crypto/rand&#34;
+	&#34;crypto/subtle&#34;
+	&#34;net&#34;
+	&#34;net/http&#34;
+	&#34;strings&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+type middleware func(http.Handler) http.Handler
+
+// chain applies middleware so the first one listed is the outermost (Topic 36).
+func chain(h http.Handler, mws ...middleware) http.Handler {
+	for i := len(mws) - 1; i &gt;= 0; i-- {
+		h = mws[i](h)
+	}
+	return h
+}
+
+type ctxKey struct{}
+
+// requestID reuses an incoming X-Request-ID or creates one, and puts it in
+// the context and the response.
+func requestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get(&#34;X-Request-ID&#34;)
+		if id == &#34;&#34; || len(id) &gt; 64 {
+			id = rand.Text()
+		}
+		w.Header().Set(&#34;X-Request-ID&#34;, id)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, id)))
+	})
+}
+
+func RequestIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(ctxKey{}).(string)
+	return id
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) { s.status = code; s.ResponseWriter.WriteHeader(code) }
+
+func (a *API) logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &amp;statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		a.log.InfoContext(r.Context(), &#34;request&#34;,
+			&#34;method&#34;, r.Method, &#34;path&#34;, r.URL.Path, &#34;status&#34;, rec.status,
+			&#34;duration&#34;, time.Since(start), &#34;request_id&#34;, RequestIDFrom(r.Context()))
+	})
+}
+
+func (a *API) recoverPanics(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if v := recover(); v != nil {
+				if v == http.ErrAbortHandler {
+					panic(v) // the server handles this one deliberately
+				}
+				a.log.ErrorContext(r.Context(), &#34;panic&#34;, &#34;value&#34;, v, &#34;request_id&#34;, RequestIDFrom(r.Context()))
+				writeProblem(w, http.StatusInternalServerError, &#34;internal error&#34;)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// requireAPIKey checks &#34;Authorization: Bearer &lt;key&gt;&#34; in constant time (Topic 44).
+func (a *API) requireAPIKey(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, ok := strings.CutPrefix(r.Header.Get(&#34;Authorization&#34;), &#34;Bearer &#34;)
+		if !ok || a.cfg.APIKey == &#34;&#34; || subtle.ConstantTimeCompare([]byte(got), []byte(a.cfg.APIKey)) != 1 {
+			w.Header().Set(&#34;WWW-Authenticate&#34;, &#34;Bearer&#34;)
+			writeProblem(w, http.StatusUnauthorized, &#34;a valid API key is required&#34;)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// limiter is a fixed-window counter per client IP. Good enough for one
+// instance; several instances need a shared store such as Redis (Topic 40).
+type limiter struct {
+	mu     sync.Mutex
+	limit  int
+	window time.Duration
+	now    func() time.Time
+	start  time.Time
+	counts map[string]int
+}
+
+func newLimiter(limit int, window time.Duration, now func() time.Time) *limiter {
+	return &amp;limiter{limit: limit, window: window, now: now, start: now(), counts: map[string]int{}}
+}
+
+func (l *limiter) allow(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now := l.now(); now.Sub(l.start) &gt;= l.window {
+		l.start, l.counts = now, map[string]int{}
+	}
+	l.counts[key]++
+	return l.counts[key] &lt;= l.limit
+}
+
+func (l *limiter) middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if l.limit &lt;= 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ip, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			ip = r.RemoteAddr
+		}
+		if !l.allow(ip) {
+			w.Header().Set(&#34;Retry-After&#34;, &#34;60&#34;)
+			writeProblem(w, http.StatusTooManyRequests, &#34;rate limit exceeded&#34;)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+</code></pre></figure>
+
+  <h3>5. Wiring it up and running it: <code>cmd/shortener/main.go</code></h3>
+  <figure class="code" data-src="45-capstone/cmd/shortener/main.go"><pre><code class="language-go">// Command shortener runs the link-shortener API.
+//
+//	API_KEY=change-me go run ./45-capstone/cmd/shortener
+//
+// Configuration comes from the environment (Topic 39). It uses the in-memory
+// store; swap in ext/45-capstone/pgstore for Postgres.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+	&#34;os&#34;
+	&#34;os/signal&#34;
+	&#34;runtime&#34;
+	&#34;strconv&#34;
+	&#34;syscall&#34;
+	&#34;time&#34;
+
+	&#34;goguide/45-capstone/internal/httpapi&#34;
+	&#34;goguide/45-capstone/internal/memstore&#34;
+	&#34;goguide/45-capstone/link&#34;
+)
+
+// version is stamped at build time: go build -ldflags &#34;-X main.version=v1.4.0&#34;.
+var version = &#34;dev&#34;
+
+type config struct {
+	Addr      string
+	BaseURL   string
+	APIKey    string
+	RateLimit int
+}
+
+func loadConfig() (config, error) {
+	c := config{
+		Addr:      getenv(&#34;ADDR&#34;, &#34;127.0.0.1:8080&#34;),
+		BaseURL:   getenv(&#34;BASE_URL&#34;, &#34;http://localhost:8080&#34;),
+		APIKey:    os.Getenv(&#34;API_KEY&#34;),
+		RateLimit: 60,
+	}
+	if v := os.Getenv(&#34;RATE_LIMIT&#34;); v != &#34;&#34; {
+		n, err := strconv.Atoi(v)
+		if err != nil || n &lt; 0 {
+			return c, fmt.Errorf(&#34;RATE_LIMIT: want a non-negative integer, got %q&#34;, v)
+		}
+		c.RateLimit = n
+	}
+	if c.APIKey == &#34;&#34; {
+		return c, errors.New(&#34;API_KEY is required&#34;)
+	}
+	return c, nil
+}
+
+func getenv(key, def string) string {
+	if v := os.Getenv(key); v != &#34;&#34; {
+		return v
+	}
+	return def
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if err := run(logger); err != nil {
+		logger.Error(&#34;exiting&#34;, &#34;err&#34;, err)
+		os.Exit(1)
+	}
+}
+
+func run(logger *slog.Logger) error {
+	cfg, err := loadConfig()
+	if err != nil {
+		return err // fail fast on bad config, before serving anything
+	}
+
+	svc := link.NewService(memstore.New(), nil, nil)
+	srv := &amp;http.Server{
+		Addr:              cfg.Addr,
+		Handler:           httpapi.New(svc, logger, httpapi.Config{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, RateLimit: cfg.RateLimit}),
+		ReadHeaderTimeout: 5 * time.Second, // Topic 34: never run without timeouts
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		// Logging the runtime setup makes container limits visible (Topic 46).
+		logger.Info(&#34;listening&#34;, &#34;addr&#34;, cfg.Addr, &#34;version&#34;, version, &#34;gomaxprocs&#34;, runtime.GOMAXPROCS(0))
+		errCh &lt;- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := &lt;-errCh:
+		return err // e.g. the port is in use
+	case &lt;-ctx.Done():
+	}
+
+	// Graceful shutdown (Topic 39): stop accepting, let in-flight requests finish.
+	logger.Info(&#34;shutting down&#34;)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf(&#34;shutdown: %w&#34;, err)
+	}
+	logger.Info(&#34;stopped cleanly&#34;)
+	return nil
+}
+</code></pre></figure>
+  <p>Running it for real (port and timestamps removed):</p>
+  <figure class="code"><pre><code class="language-sh">$ API_KEY=k BASE_URL=https://sho.rt go run ./45-capstone/cmd/shortener
+{"level":"INFO","msg":"listening","addr":"127.0.0.1:…","version":"dev","gomaxprocs":10}
+{"level":"INFO","msg":"request","method":"POST","path":"/api/links","status":201,"request_id":"AKLBXE6LL7FKR5XHQ6LAS5SY2H"}
+{"level":"INFO","msg":"request","method":"GET","path":"/healthz","status":200,"request_id":"OELAR6XZW6YJMYVZW5LDLHDKQH"}
+$ kill -TERM &lt;pid&gt;      # what Kubernetes sends on rollout
+{"level":"INFO","msg":"shutting down"}
+{"level":"INFO","msg":"stopped cleanly"}</code></pre></figure>
+
+  <h3>6. A scripted session: <code>demo/main.go</code></h3>
+  <figure class="code" data-src="45-capstone/demo/main.go"><pre><code class="language-go">// A scripted session against the real handler stack, over real HTTP via
+// httptest.Server. The clock and code generator are fixed so the output is
+// the same on every run.
+package main
+
+import (
+	&#34;bytes&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+	&#34;time&#34;
+
+	&#34;goguide/45-capstone/internal/httpapi&#34;
+	&#34;goguide/45-capstone/internal/memstore&#34;
+	&#34;goguide/45-capstone/link&#34;
+)
+
+func main() {
+	codes := []string{&#34;Kp7wQ2m&#34;, &#34;Rt3vX9a&#34;}
+	svc := link.NewService(memstore.New(),
+		func() time.Time { return time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC) },
+		func() string { c := codes[0]; codes = codes[1:]; return c })
+	h := httpapi.New(svc, slog.New(slog.DiscardHandler), httpapi.Config{
+		BaseURL: &#34;https://sho.rt&#34;, APIKey: &#34;demo-key&#34;, RateLimit: 100,
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	client := &amp;http.Client{
+		Timeout: 5 * time.Second,
+		// Show redirects instead of following them.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	call := func(method, path, body string, hdr ...string) {
+		req, _ := http.NewRequest(method, srv.URL+path, bytes.NewBufferString(body))
+		if body != &#34;&#34; {
+			req.Header.Set(&#34;Content-Type&#34;, &#34;application/json&#34;)
+		}
+		for i := 0; i+1 &lt; len(hdr); i += 2 {
+			req.Header.Set(hdr[i], hdr[i+1])
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			fmt.Println(&#34;error:&#34;, err)
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		fmt.Printf(&#34;%s %s&#34;, method, path)
+		if body != &#34;&#34; {
+			fmt.Printf(&#34; %s&#34;, body)
+		}
+		fmt.Printf(&#34;\n  → %d&#34;, resp.StatusCode)
+		if loc := resp.Header.Get(&#34;Location&#34;); loc != &#34;&#34; {
+			fmt.Printf(&#34;  Location: %s&#34;, loc)
+		}
+		if s := strings.TrimSpace(string(b)); s != &#34;&#34; &amp;&amp; resp.StatusCode != http.StatusFound {
+			fmt.Printf(&#34;\n    %s&#34;, s)
+		}
+		fmt.Println()
+	}
+
+	call(&#34;POST&#34;, &#34;/api/links&#34;, `{&#34;url&#34;:&#34;https://go.dev/doc/effective_go&#34;}`)
+	call(&#34;POST&#34;, &#34;/api/links&#34;, `{&#34;url&#34;:&#34;https://pkg.go.dev/net/http&#34;,&#34;alias&#34;:&#34;nethttp&#34;}`)
+	call(&#34;POST&#34;, &#34;/api/links&#34;, `{&#34;url&#34;:&#34;https://example.com&#34;,&#34;alias&#34;:&#34;nethttp&#34;}`)
+	call(&#34;POST&#34;, &#34;/api/links&#34;, `{&#34;url&#34;:&#34;javascript:alert(1)&#34;}`)
+	call(&#34;GET&#34;, &#34;/Kp7wQ2m&#34;, &#34;&#34;)
+	call(&#34;GET&#34;, &#34;/Kp7wQ2m&#34;, &#34;&#34;)
+	call(&#34;GET&#34;, &#34;/api/links/Kp7wQ2m&#34;, &#34;&#34;)
+	call(&#34;DELETE&#34;, &#34;/api/links/nethttp&#34;, &#34;&#34;)
+	call(&#34;DELETE&#34;, &#34;/api/links/nethttp&#34;, &#34;&#34;, &#34;Authorization&#34;, &#34;Bearer demo-key&#34;)
+	call(&#34;GET&#34;, &#34;/nethttp&#34;, &#34;&#34;)
+	call(&#34;GET&#34;, &#34;/readyz&#34;, &#34;&#34;)
+}
+</code></pre><pre class="output" data-run="45-capstone/demo">POST /api/links {&#34;url&#34;:&#34;https://go.dev/doc/effective_go&#34;}
+  → 201  Location: /api/links/Kp7wQ2m
+    {&#34;code&#34;:&#34;Kp7wQ2m&#34;,&#34;short_url&#34;:&#34;https://sho.rt/Kp7wQ2m&#34;,&#34;url&#34;:&#34;https://go.dev/doc/effective_go&#34;,&#34;hits&#34;:0,&#34;created_at&#34;:&#34;2026-12-29T10:00:00Z&#34;}
+POST /api/links {&#34;url&#34;:&#34;https://pkg.go.dev/net/http&#34;,&#34;alias&#34;:&#34;nethttp&#34;}
+  → 201  Location: /api/links/nethttp
+    {&#34;code&#34;:&#34;nethttp&#34;,&#34;short_url&#34;:&#34;https://sho.rt/nethttp&#34;,&#34;url&#34;:&#34;https://pkg.go.dev/net/http&#34;,&#34;hits&#34;:0,&#34;created_at&#34;:&#34;2026-12-29T10:00:00Z&#34;}
+POST /api/links {&#34;url&#34;:&#34;https://example.com&#34;,&#34;alias&#34;:&#34;nethttp&#34;}
+  → 409
+    {&#34;detail&#34;:&#34;that alias is already taken&#34;,&#34;status&#34;:409,&#34;title&#34;:&#34;Conflict&#34;}
+POST /api/links {&#34;url&#34;:&#34;javascript:alert(1)&#34;}
+  → 400
+    {&#34;detail&#34;:&#34;url: must be an absolute http or https URL&#34;,&#34;status&#34;:400,&#34;title&#34;:&#34;Bad Request&#34;}
+GET /Kp7wQ2m
+  → 302  Location: https://go.dev/doc/effective_go
+GET /Kp7wQ2m
+  → 302  Location: https://go.dev/doc/effective_go
+GET /api/links/Kp7wQ2m
+  → 200
+    {&#34;code&#34;:&#34;Kp7wQ2m&#34;,&#34;short_url&#34;:&#34;https://sho.rt/Kp7wQ2m&#34;,&#34;url&#34;:&#34;https://go.dev/doc/effective_go&#34;,&#34;hits&#34;:2,&#34;created_at&#34;:&#34;2026-12-29T10:00:00Z&#34;}
+DELETE /api/links/nethttp
+  → 401
+    {&#34;detail&#34;:&#34;a valid API key is required&#34;,&#34;status&#34;:401,&#34;title&#34;:&#34;Unauthorized&#34;}
+DELETE /api/links/nethttp
+  → 204
+GET /nethttp
+  → 404
+    {&#34;detail&#34;:&#34;no link with that code&#34;,&#34;status&#34;:404,&#34;title&#34;:&#34;Not Found&#34;}
+GET /readyz
+  → 200
+    ready</pre></figure>
+
+  <h3>7. Tests</h3>
+  <p>Domain tests use a fake store written by hand: no HTTP, no database.</p>
+  <figure class="code" data-src="45-capstone/link/link_test.go"><pre><code class="language-go">package link
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+)
+
+// fakeStore records calls and can be told to fail.
+type fakeStore struct {
+	links      map[string]Link
+	takenFirst int // report ErrCodeTaken for this many Create calls
+}
+
+func newFake() *fakeStore { return &amp;fakeStore{links: map[string]Link{}} }
+
+func (f *fakeStore) Create(_ context.Context, l Link) error {
+	if f.takenFirst &gt; 0 {
+		f.takenFirst--
+		return ErrCodeTaken
+	}
+	if _, ok := f.links[l.Code]; ok {
+		return ErrCodeTaken
+	}
+	f.links[l.Code] = l
+	return nil
+}
+func (f *fakeStore) Get(_ context.Context, code string) (Link, error) {
+	l, ok := f.links[code]
+	if !ok {
+		return Link{}, ErrNotFound
+	}
+	return l, nil
+}
+func (f *fakeStore) IncrementHits(_ context.Context, code string) error {
+	l := f.links[code]
+	l.Hits++
+	f.links[code] = l
+	return nil
+}
+func (f *fakeStore) Delete(_ context.Context, code string) error {
+	if _, ok := f.links[code]; !ok {
+		return ErrNotFound
+	}
+	delete(f.links, code)
+	return nil
+}
+func (f *fakeStore) Ping(context.Context) error { return nil }
+
+func fixed() time.Time { return time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC) }
+
+func TestCreateValidation(t *testing.T) {
+	tests := []struct {
+		name, url, alias string
+		wantField        string // &#34;&#34; means success
+	}{
+		{&#34;generated code&#34;, &#34;https://example.com/a&#34;, &#34;&#34;, &#34;&#34;},
+		{&#34;custom alias&#34;, &#34;https://example.com/a&#34;, &#34;launch-2027&#34;, &#34;&#34;},
+		{&#34;empty url&#34;, &#34;&#34;, &#34;&#34;, &#34;url&#34;},
+		{&#34;relative url&#34;, &#34;/just/a/path&#34;, &#34;&#34;, &#34;url&#34;},
+		{&#34;ftp scheme&#34;, &#34;ftp://example.com/file&#34;, &#34;&#34;, &#34;url&#34;},
+		{&#34;javascript url&#34;, &#34;javascript:alert(1)&#34;, &#34;&#34;, &#34;url&#34;},
+		{&#34;alias too short&#34;, &#34;https://example.com&#34;, &#34;ab&#34;, &#34;alias&#34;},
+		{&#34;alias with space&#34;, &#34;https://example.com&#34;, &#34;my link&#34;, &#34;alias&#34;},
+		{&#34;reserved alias&#34;, &#34;https://example.com&#34;, &#34;api&#34;, &#34;alias&#34;},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := NewService(newFake(), fixed, func() string { return &#34;abc1234&#34; })
+			_, err := svc.Create(t.Context(), tt.url, tt.alias)
+			if tt.wantField == &#34;&#34; {
+				if err != nil {
+					t.Fatalf(&#34;unexpected error: %v&#34;, err)
+				}
+				return
+			}
+			var ve *ValidationError
+			if !errors.As(err, &amp;ve) || ve.Field != tt.wantField || !errors.Is(err, ErrInvalid) {
+				t.Fatalf(&#34;got %v, want a ValidationError on %q&#34;, err, tt.wantField)
+			}
+		})
+	}
+}
+
+func TestCreateRetriesGeneratedCodeCollision(t *testing.T) {
+	store := newFake()
+	store.takenFirst = 2
+	codes := []string{&#34;aaaaaaa&#34;, &#34;bbbbbbb&#34;, &#34;ccccccc&#34;}
+	svc := NewService(store, fixed, func() string { c := codes[0]; codes = codes[1:]; return c })
+	l, err := svc.Create(t.Context(), &#34;https://example.com&#34;, &#34;&#34;)
+	if err != nil || l.Code != &#34;ccccccc&#34; {
+		t.Fatalf(&#34;got %+v, %v; want code ccccccc after two collisions&#34;, l, err)
+	}
+}
+
+func TestCreateAliasTaken(t *testing.T) {
+	svc := NewService(newFake(), fixed, nil)
+	svc.Create(t.Context(), &#34;https://example.com/1&#34;, &#34;promo&#34;)
+	_, err := svc.Create(t.Context(), &#34;https://example.com/2&#34;, &#34;promo&#34;)
+	if !errors.Is(err, ErrCodeTaken) {
+		t.Fatalf(&#34;got %v, want ErrCodeTaken&#34;, err)
+	}
+}
+
+func TestResolveCountsHits(t *testing.T) {
+	svc := NewService(newFake(), fixed, nil)
+	svc.Create(t.Context(), &#34;https://example.com/docs&#34;, &#34;docs&#34;)
+	for range 3 {
+		if _, err := svc.Resolve(t.Context(), &#34;docs&#34;); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l, _ := svc.Stats(t.Context(), &#34;docs&#34;)
+	if l.Hits != 3 {
+		t.Fatalf(&#34;hits = %d, want 3&#34;, l.Hits)
+	}
+	if _, err := svc.Resolve(t.Context(), &#34;nope&#34;); !errors.Is(err, ErrNotFound) {
+		t.Fatalf(&#34;got %v, want ErrNotFound&#34;, err)
+	}
+}
+
+func TestRandomCode(t *testing.T) {
+	seen := map[string]bool{}
+	for range 1000 {
+		c := RandomCode()
+		if !aliasRE.MatchString(c) || len(c) != 7 || seen[c] {
+			t.Fatalf(&#34;bad or duplicate code %q&#34;, c)
+		}
+		seen[c] = true
+	}
+}
+</code></pre><pre class="output" data-test="45-capstone/link">=== RUN   TestCreateValidation
+=== RUN   TestCreateValidation/generated_code
+=== RUN   TestCreateValidation/custom_alias
+=== RUN   TestCreateValidation/empty_url
+=== RUN   TestCreateValidation/relative_url
+=== RUN   TestCreateValidation/ftp_scheme
+=== RUN   TestCreateValidation/javascript_url
+=== RUN   TestCreateValidation/alias_too_short
+=== RUN   TestCreateValidation/alias_with_space
+=== RUN   TestCreateValidation/reserved_alias
+--- PASS: TestCreateValidation
+    --- PASS: TestCreateValidation/generated_code
+    --- PASS: TestCreateValidation/custom_alias
+    --- PASS: TestCreateValidation/empty_url
+    --- PASS: TestCreateValidation/relative_url
+    --- PASS: TestCreateValidation/ftp_scheme
+    --- PASS: TestCreateValidation/javascript_url
+    --- PASS: TestCreateValidation/alias_too_short
+    --- PASS: TestCreateValidation/alias_with_space
+    --- PASS: TestCreateValidation/reserved_alias
+=== RUN   TestCreateRetriesGeneratedCodeCollision
+--- PASS: TestCreateRetriesGeneratedCodeCollision
+=== RUN   TestCreateAliasTaken
+--- PASS: TestCreateAliasTaken
+=== RUN   TestResolveCountsHits
+--- PASS: TestResolveCountsHits
+=== RUN   TestRandomCode
+--- PASS: TestRandomCode
+PASS
+ok  	goguide/45-capstone/link</pre></figure>
+  <p>Handler tests run the whole middleware and handler stack with <code>httptest</code>:</p>
+  <figure class="code" data-src="45-capstone/internal/httpapi/api_test.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;context&#34;
+	&#34;encoding/json&#34;
+	&#34;errors&#34;
+	&#34;io&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+
+	&#34;goguide/45-capstone/internal/memstore&#34;
+	&#34;goguide/45-capstone/link&#34;
+)
+
+func newTestAPI(t *testing.T, cfg Config) http.Handler {
+	t.Helper()
+	if cfg.BaseURL == &#34;&#34; {
+		cfg.BaseURL = &#34;https://sho.rt&#34;
+	}
+	codes := []string{&#34;Abc2345&#34;, &#34;Xyz6789&#34;}
+	svc := link.NewService(memstore.New(),
+		func() time.Time { return time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC) },
+		func() string { c := codes[0]; codes = codes[1:]; return c })
+	return New(svc, slog.New(slog.DiscardHandler), cfg)
+}
+
+func do(h http.Handler, method, path, body string, hdr ...string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	for i := 0; i+1 &lt; len(hdr); i += 2 {
+		req.Header.Set(hdr[i], hdr[i+1])
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestCreateRedirectStats(t *testing.T) {
+	h := newTestAPI(t, Config{})
+	rec := do(h, &#34;POST&#34;, &#34;/api/links&#34;, `{&#34;url&#34;:&#34;https://go.dev/doc&#34;}`)
+	if rec.Code != http.StatusCreated || rec.Header().Get(&#34;Location&#34;) != &#34;/api/links/Abc2345&#34; {
+		t.Fatalf(&#34;create: %d %s&#34;, rec.Code, rec.Body)
+	}
+	var got linkResp
+	json.Unmarshal(rec.Body.Bytes(), &amp;got)
+	if got.ShortURL != &#34;https://sho.rt/Abc2345&#34; {
+		t.Fatalf(&#34;short_url = %q&#34;, got.ShortURL)
+	}
+	for range 2 {
+		rec = do(h, &#34;GET&#34;, &#34;/Abc2345&#34;, &#34;&#34;)
+		if rec.Code != http.StatusFound || rec.Header().Get(&#34;Location&#34;) != &#34;https://go.dev/doc&#34; {
+			t.Fatalf(&#34;redirect: %d %q&#34;, rec.Code, rec.Header().Get(&#34;Location&#34;))
+		}
+	}
+	rec = do(h, &#34;GET&#34;, &#34;/api/links/Abc2345&#34;, &#34;&#34;)
+	json.Unmarshal(rec.Body.Bytes(), &amp;got)
+	if got.Hits != 2 {
+		t.Fatalf(&#34;hits = %d, want 2&#34;, got.Hits)
+	}
+}
+
+func TestErrorMapping(t *testing.T) {
+	h := newTestAPI(t, Config{})
+	do(h, &#34;POST&#34;, &#34;/api/links&#34;, `{&#34;url&#34;:&#34;https://go.dev&#34;,&#34;alias&#34;:&#34;go&#34;}`) // too short: 400
+	do(h, &#34;POST&#34;, &#34;/api/links&#34;, `{&#34;url&#34;:&#34;https://go.dev&#34;,&#34;alias&#34;:&#34;golang&#34;}`)
+	tests := []struct {
+		name, method, path, body string
+		want                     int
+	}{
+		{&#34;malformed json&#34;, &#34;POST&#34;, &#34;/api/links&#34;, `{&#34;url&#34;:`, 400},
+		{&#34;unknown field&#34;, &#34;POST&#34;, &#34;/api/links&#34;, `{&#34;url&#34;:&#34;https://go.dev&#34;,&#34;admin&#34;:true}`, 400},
+		{&#34;invalid url&#34;, &#34;POST&#34;, &#34;/api/links&#34;, `{&#34;url&#34;:&#34;not a url&#34;}`, 400},
+		{&#34;alias taken&#34;, &#34;POST&#34;, &#34;/api/links&#34;, `{&#34;url&#34;:&#34;https://go.dev&#34;,&#34;alias&#34;:&#34;golang&#34;}`, 409},
+		{&#34;unknown code&#34;, &#34;GET&#34;, &#34;/nope123&#34;, &#34;&#34;, 404},
+		{&#34;unknown stats&#34;, &#34;GET&#34;, &#34;/api/links/nope123&#34;, &#34;&#34;, 404},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := do(h, tt.method, tt.path, tt.body)
+			if rec.Code != tt.want {
+				t.Fatalf(&#34;got %d, want %d: %s&#34;, rec.Code, tt.want, rec.Body)
+			}
+			if ct := rec.Header().Get(&#34;Content-Type&#34;); ct != &#34;application/problem+json&#34; {
+				t.Fatalf(&#34;Content-Type = %q&#34;, ct)
+			}
+		})
+	}
+}
+
+func TestDeleteRequiresAPIKey(t *testing.T) {
+	h := newTestAPI(t, Config{APIKey: &#34;s3cret&#34;})
+	do(h, &#34;POST&#34;, &#34;/api/links&#34;, `{&#34;url&#34;:&#34;https://go.dev&#34;,&#34;alias&#34;:&#34;golang&#34;}`)
+	if rec := do(h, &#34;DELETE&#34;, &#34;/api/links/golang&#34;, &#34;&#34;); rec.Code != 401 {
+		t.Fatalf(&#34;no key: %d&#34;, rec.Code)
+	}
+	if rec := do(h, &#34;DELETE&#34;, &#34;/api/links/golang&#34;, &#34;&#34;, &#34;Authorization&#34;, &#34;Bearer wrong&#34;); rec.Code != 401 {
+		t.Fatalf(&#34;wrong key: %d&#34;, rec.Code)
+	}
+	if rec := do(h, &#34;DELETE&#34;, &#34;/api/links/golang&#34;, &#34;&#34;, &#34;Authorization&#34;, &#34;Bearer s3cret&#34;); rec.Code != 204 {
+		t.Fatalf(&#34;right key: %d&#34;, rec.Code)
+	}
+	if rec := do(h, &#34;GET&#34;, &#34;/golang&#34;, &#34;&#34;); rec.Code != 404 {
+		t.Fatalf(&#34;after delete: %d&#34;, rec.Code)
+	}
+}
+
+func TestRateLimit(t *testing.T) {
+	h := newTestAPI(t, Config{RateLimit: 2})
+	var codes []int
+	for range 3 {
+		codes = append(codes, do(h, &#34;POST&#34;, &#34;/api/links&#34;, `{&#34;url&#34;:&#34;https://go.dev&#34;}`).Code)
+	}
+	if codes[0] != 201 || codes[1] != 201 || codes[2] != 429 {
+		t.Fatalf(&#34;codes = %v, want [201 201 429]&#34;, codes)
+	}
+}
+
+func TestRequestIDAndRecovery(t *testing.T) {
+	api := &amp;API{log: slog.New(slog.DiscardHandler)}
+	boom := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(&#34;nil map write&#34;) })
+	h := chain(boom, requestID, api.recoverPanics)
+	rec := do(h, &#34;GET&#34;, &#34;/&#34;, &#34;&#34;, &#34;X-Request-ID&#34;, &#34;req-42&#34;)
+	if rec.Code != 500 || rec.Header().Get(&#34;X-Request-ID&#34;) != &#34;req-42&#34; {
+		t.Fatalf(&#34;got %d, id %q&#34;, rec.Code, rec.Header().Get(&#34;X-Request-ID&#34;))
+	}
+	body, _ := io.ReadAll(rec.Body)
+	if strings.Contains(string(body), &#34;nil map&#34;) {
+		t.Fatal(&#34;panic details leaked to the client&#34;)
+	}
+}
+
+type downStore struct{ link.Store }
+
+func (downStore) Ping(context.Context) error { return errors.New(&#34;connection refused&#34;) }
+
+func TestReadiness(t *testing.T) {
+	h := New(link.NewService(downStore{}, nil, nil), slog.New(slog.DiscardHandler), Config{})
+	if rec := do(h, &#34;GET&#34;, &#34;/readyz&#34;, &#34;&#34;); rec.Code != 503 {
+		t.Fatalf(&#34;readyz with store down: %d&#34;, rec.Code)
+	}
+	if rec := do(h, &#34;GET&#34;, &#34;/healthz&#34;, &#34;&#34;); rec.Code != 200 {
+		t.Fatalf(&#34;healthz: %d&#34;, rec.Code)
+	}
+}
+</code></pre><pre class="output" data-test="45-capstone/internal/httpapi">=== RUN   TestCreateRedirectStats
+--- PASS: TestCreateRedirectStats
+=== RUN   TestErrorMapping
+=== RUN   TestErrorMapping/malformed_json
+=== RUN   TestErrorMapping/unknown_field
+=== RUN   TestErrorMapping/invalid_url
+=== RUN   TestErrorMapping/alias_taken
+=== RUN   TestErrorMapping/unknown_code
+=== RUN   TestErrorMapping/unknown_stats
+--- PASS: TestErrorMapping
+    --- PASS: TestErrorMapping/malformed_json
+    --- PASS: TestErrorMapping/unknown_field
+    --- PASS: TestErrorMapping/invalid_url
+    --- PASS: TestErrorMapping/alias_taken
+    --- PASS: TestErrorMapping/unknown_code
+    --- PASS: TestErrorMapping/unknown_stats
+=== RUN   TestDeleteRequiresAPIKey
+--- PASS: TestDeleteRequiresAPIKey
+=== RUN   TestRateLimit
+--- PASS: TestRateLimit
+=== RUN   TestRequestIDAndRecovery
+--- PASS: TestRequestIDAndRecovery
+=== RUN   TestReadiness
+--- PASS: TestReadiness
+PASS
+ok  	goguide/45-capstone/internal/httpapi</pre></figure>
+
+  <h3>8. The Postgres store (same interface)</h3>
+  <figure class="code" data-src="ext/45-capstone/pgstore/pgstore.go"><pre><code class="language-go">// Package pgstore is a PostgreSQL implementation of link.Store using pgx.
+// The service, handlers and tests don&#39;t change: only main wires a different
+// store. That&#39;s the payoff of the Store interface.
+package pgstore
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+
+	&#34;github.com/jackc/pgx/v5&#34;
+	&#34;github.com/jackc/pgx/v5/pgconn&#34;
+	&#34;github.com/jackc/pgx/v5/pgxpool&#34;
+
+	&#34;goguide/45-capstone/link&#34;
+)
+
+// Schema is applied by a migration tool in production (Topic 37).
+const Schema = `
+CREATE TABLE IF NOT EXISTS links (
+    code       text PRIMARY KEY,
+    url        text NOT NULL,
+    hits       bigint NOT NULL DEFAULT 0,
+    created_at timestamptz NOT NULL
+)`
+
+type Store struct{ pool *pgxpool.Pool }
+
+func New(pool *pgxpool.Pool) *Store { return &amp;Store{pool: pool} }
+
+var _ link.Store = (*Store)(nil)
+
+func (s *Store) Create(ctx context.Context, l link.Link) error {
+	_, err := s.pool.Exec(ctx,
+		`INSERT INTO links (code, url, created_at) VALUES ($1, $2, $3)`,
+		l.Code, l.URL, l.CreatedAt)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &amp;pgErr) &amp;&amp; pgErr.Code == &#34;23505&#34; { // unique_violation
+		return link.ErrCodeTaken
+	}
+	if err != nil {
+		return fmt.Errorf(&#34;insert link: %w&#34;, err)
+	}
+	return nil
+}
+
+func (s *Store) Get(ctx context.Context, code string) (link.Link, error) {
+	var l link.Link
+	err := s.pool.QueryRow(ctx,
+		`SELECT code, url, hits, created_at FROM links WHERE code = $1`, code).
+		Scan(&amp;l.Code, &amp;l.URL, &amp;l.Hits, &amp;l.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return link.Link{}, link.ErrNotFound
+	}
+	if err != nil {
+		return link.Link{}, fmt.Errorf(&#34;get link: %w&#34;, err)
+	}
+	return l, nil
+}
+
+// IncrementHits is a single atomic UPDATE: no read-modify-write race.
+func (s *Store) IncrementHits(ctx context.Context, code string) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE links SET hits = hits + 1 WHERE code = $1`, code)
+	if err != nil {
+		return fmt.Errorf(&#34;increment hits: %w&#34;, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return link.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) Delete(ctx context.Context, code string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM links WHERE code = $1`, code)
+	if err != nil {
+		return fmt.Errorf(&#34;delete link: %w&#34;, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return link.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
+</code></pre></figure>
+  <figure class="code" data-src="ext/45-capstone/pgdemo/main.go"><pre><code class="language-go">// Runs the capstone&#39;s link.Service against PostgreSQL through pgstore,
+// including 50 concurrent redirects to show the atomic hit counter.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;log&#34;
+	&#34;os&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+
+	&#34;github.com/jackc/pgx/v5/pgxpool&#34;
+
+	&#34;goguide/45-capstone/link&#34;
+	&#34;goguide/ext/45-capstone/pgstore&#34;
+)
+
+func main() {
+	ctx := context.Background()
+	dsn := os.Getenv(&#34;DATABASE_URL&#34;)
+	if dsn == &#34;&#34; {
+		dsn = &#34;postgres://postgres:guide@127.0.0.1:55432/postgres?sslmode=disable&#34;
+	}
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer pool.Close()
+	pool.Exec(ctx, `DROP TABLE IF EXISTS links`) // demo only: start empty
+	if _, err := pool.Exec(ctx, pgstore.Schema); err != nil {
+		log.Fatal(err)
+	}
+
+	svc := link.NewService(pgstore.New(pool),
+		func() time.Time { return time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC) }, nil)
+	fmt.Println(&#34;ready:&#34;, svc.Ready(ctx) == nil)
+
+	l, err := svc.Create(ctx, &#34;https://go.dev/doc/effective_go&#34;, &#34;effective&#34;)
+	fmt.Println(&#34;create:&#34;, l.Code, err)
+	_, err = svc.Create(ctx, &#34;https://example.com&#34;, &#34;effective&#34;)
+	fmt.Println(&#34;create again: ErrCodeTaken?&#34;, errors.Is(err, link.ErrCodeTaken))
+
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Go(func() {
+			if _, err := svc.Resolve(ctx, &#34;effective&#34;); err != nil {
+				log.Print(err)
+			}
+		})
+	}
+	wg.Wait()
+	l, _ = svc.Stats(ctx, &#34;effective&#34;)
+	fmt.Println(&#34;hits after 50 concurrent redirects:&#34;, l.Hits)
+	fmt.Println(&#34;created_at:&#34;, l.CreatedAt.UTC().Format(time.RFC3339))
+
+	fmt.Println(&#34;delete:&#34;, svc.Delete(ctx, &#34;effective&#34;))
+	_, err = svc.Resolve(ctx, &#34;effective&#34;)
+	fmt.Println(&#34;resolve after delete: ErrNotFound?&#34;, errors.Is(err, link.ErrNotFound), &#34;→&#34;, err)
+}
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ go run ./45-capstone/pgdemo        # output from a real run against postgres:17-alpine in Docker
+ready: true
+create: effective &lt;nil&gt;
+create again: ErrCodeTaken? true
+hits after 50 concurrent redirects: 50
+created_at: 2026-12-29T10:00:00Z
+delete: &lt;nil&gt;
+resolve after delete: ErrNotFound? true → resolve "effective": link not found</code></pre></figure>
+  <p>Fifty redirects at once produced exactly 50 visits, because <code>UPDATE … SET hits = hits + 1</code> happens as one step inside the database. Reading the count in Go and then writing it back would lose updates.</p>
+
+  <h3>9. Shipping it (Phase 5 covers Docker properly)</h3>
+  <figure class="code"><pre><code class="language-sh"># Dockerfile: multi-stage build, tiny non-root runtime image
+FROM golang:1.27 AS build
+WORKDIR /src
+COPY go.mod ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /shortener ./45-capstone/cmd/shortener
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /shortener /shortener
+ENV ADDR=0.0.0.0:8080
+EXPOSE 8080
+ENTRYPOINT ["/shortener"]</code></pre></figure>
+  <p>The Dockerfile is shown for reference, and wasn't built for this guide: building it needs base images downloaded from a registry.</p>
+
+  <h3>How to extend it (practice ideas)</h3>
+  <ol>
+    <li>Use <code>pgstore</code> in <code>main.go</code> when <code>DATABASE_URL</code> is set, with migrations (Topic 37).</li>
+    <li>Cache <code>code → url</code> in Redis with cache-aside and singleflight (Topic 40), and delete the key on delete.</li>
+    <li>Count visits in the background: publish a click event and add them up in a consumer (Topic 42), so a redirect is just one cache read.</li>
+    <li>Add expiry (<code>expires_at</code>, 410 Gone), links owned by users with JWT auth (Topic 38), and IDOR-safe queries (Topic 44).</li>
+    <li>Replace the fixed-window limiter with <code>x/time/rate</code>, or a limiter in Redis that works across several copies.</li>
+    <li>Add metrics and tracing (Phase 5), and a CI pipeline with <code>go test -race</code> and <code>govulncheck</code>.</li>
+  </ol>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Business rules in handlers</strong><p>Checks or code generation inside <code>http.HandlerFunc</code>s can't be reused (from a CLI or a queue consumer), or tested without HTTP. Keep handlers thin: decode, call the service, encode.</p></div>
+  <aside class="hook"><p>A handler is a waiter: take the order, bring the plate, explain a problem politely. If the waiter starts cooking, you can't test the food without hiring a waiter too.</p><p><b>Remember:</b> Handlers translate HTTP; services decide.</p></aside>
+  <div class="gotcha"><strong>Leaking storage errors</strong><p>Passing <code>pgx.ErrNoRows</code> or SQL errors up to handlers ties your HTTP code to Postgres. Stores turn them into domain errors (<code>link.ErrNotFound</code>), and unknown errors become a logged 500 with a plain message.</p></div>
+  <div class="gotcha"><strong>301 for links you count</strong><p>Browsers cache permanent redirects, so repeat clicks never reach you and the counts are wrong. Use 302 (or 307) when every visit matters.</p></div>
+  <div class="gotcha"><strong>Read, change, write counters</strong><p><code>Get</code>, <code>Hits++</code>, <code>Save</code> loses updates when requests run at the same time. Use a one-step SQL update, a mutex in memory, or <code>INCR</code> in Redis.</p></div>
+  <div class="gotcha"><strong>An in-memory rate limiter with several copies running</strong><p>Each copy counts on its own, so the real limit is N × limit. A shared limit needs a shared store.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>The link shortener above taught the shape; here the same shape runs the shop. Every piece of Part 7 exists and is tested. The last step is <code>main</code>: wire it all together in the right order, start the receipt worker, and shut everything down in reverse.</p>
+  <ol class="build-files">
+    <li>Replace <code>cmd/dukaan/main.go</code> one last time. <code>build</code> does the wiring (store → cache → checkout → API, plus the outbox worker) and returns it, so the end-to-end test can build exactly what <code>main</code> runs. Payments go through <code>Retry</code> around <code>Breaker</code>: an open breaker fails at once and isn't retried:
+      <figure class="code" data-src="shop/part-07/cmd/dukaan/main.go"><pre><code class="language-go">// Command dukaan is the online shop backend you build through the guide.
+package main
+
+import (
+	&#34;context&#34;
+	_ &#34;embed&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+	&#34;os&#34;
+	&#34;os/signal&#34;
+	&#34;strings&#34;
+	&#34;syscall&#34;
+	&#34;time&#34;
+
+	&#34;github.com/jackc/pgx/v5/pgxpool&#34;
+
+	&#34;github.com/you/dukaan/cache&#34;
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/config&#34;
+	&#34;github.com/you/dukaan/httpapi&#34;
+	&#34;github.com/you/dukaan/internal/memlimit&#34;
+	&#34;github.com/you/dukaan/internal/runtimeinfo&#34;
+	&#34;github.com/you/dukaan/memstore&#34;
+	&#34;github.com/you/dukaan/payment&#34;
+	&#34;github.com/you/dukaan/pgstore&#34;
+	&#34;github.com/you/dukaan/receipt&#34;
+)
+
+// The catalog file is built into the program (Topic 51 explains embed).
+// It fills the memory store when there&#39;s no database.
+//
+//go:embed catalog.csv
+var catalogCSV string
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, &#34;dukaan:&#34;, err)
+		os.Exit(1)
+	}
+}
+
+// run is main with errors: every failure returns, so deferred clean-up
+// always runs. os.Exit would skip it.
+func run() error {
+	cfg, err := config.Load(os.Getenv)
+	if err != nil {
+		return err
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stderr, &amp;slog.HandlerOptions{
+		Level:       cfg.LogLevel,
+		ReplaceAttr: httpapi.RedactSecrets, // a safety net: secrets never reach the log
+	}))
+	if err := memlimit.Apply(cfg.MemoryLimit); err != nil {
+		return err
+	}
+	log.Info(welcome(), &#34;runtime&#34;, runtimeinfo.Describe())
+
+	// ctx is cancelled on Ctrl+C or SIGTERM (what Docker and Kubernetes send).
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// No email provider yet: receipts go to the log. A real one would
+	// implement receipt.Mailer the same way.
+	app, err := build(ctx, cfg, log, receipt.LogMailer{Log: log})
+	if err != nil {
+		return err
+	}
+	defer app.close()
+
+	srv := &amp;http.Server{
+		Addr:              cfg.Addr,
+		Handler:           app.handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	workerCtx, stopWorker := context.WithCancel(context.Background())
+	defer stopWorker() // on every return path, even an early one
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		app.worker.Run(workerCtx)
+	}()
+	serveErr := make(chan error, 1)
+	go func() { serveErr &lt;- srv.ListenAndServe() }()
+	log.Info(&#34;listening&#34;, &#34;addr&#34;, cfg.Addr)
+
+	select {
+	case err := &lt;-serveErr:
+		stopWorker()
+		&lt;-workerDone
+		return err // the port was taken, for example
+	case &lt;-ctx.Done():
+	}
+
+	// Shut down in the reverse order of starting: stop being &#34;ready&#34;,
+	// finish the requests in flight, stop the receipt worker, and only
+	// then (app.close, deferred) close the cache and the database.
+	log.Info(&#34;shutting down&#34;, &#34;timeout&#34;, cfg.ShutdownTimeout)
+	app.health.Drain()
+	sctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(sctx); err != nil {
+		return fmt.Errorf(&#34;shutdown: %w&#34;, err)
+	}
+	if err := &lt;-serveErr; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	stopWorker()
+	&lt;-workerDone
+	log.Info(&#34;stopped cleanly&#34;)
+	return nil
+}
+
+// shopStore is everything the shop needs from its store. Both memstore
+// and pgstore have all of it.
+type shopStore interface {
+	httpapi.Store
+	checkout.Keys
+	receipt.Outbox
+}
+
+// app is the whole shop, built and ready to serve.
+type app struct {
+	handler http.Handler
+	health  *httpapi.Health
+	worker  *receipt.Worker
+	store   shopStore // the plain store (tests use it to make an admin)
+	closers []func()
+}
+
+// close releases everything build opened, newest first.
+func (a *app) close() {
+	for i := len(a.closers) - 1; i &gt;= 0; i-- {
+		a.closers[i]()
+	}
+}
+
+// build wires the shop together: store → cache → checkout → API, plus
+// the outbox worker. The end-to-end test calls it too, so the test runs
+// exactly what main runs.
+func build(ctx context.Context, cfg config.Config, log *slog.Logger, mailer receipt.Mailer) (*app, error) {
+	a := &amp;app{}
+	store, ping, closeStore, err := openStore(ctx, cfg, log)
+	if err != nil {
+		return nil, err
+	}
+	a.closers = append(a.closers, closeStore)
+	a.store = store
+
+	// The API reads products through the cache; checkout never does.
+	var apiStore httpapi.Store = store
+	if cfg.RedisURL != &#34;&#34; {
+		r, err := cache.NewRedis(cfg.RedisURL, &#34;dukaan:&#34;)
+		if err != nil {
+			a.close()
+			return nil, fmt.Errorf(&#34;redis: %w&#34;, err)
+		}
+		a.closers = append(a.closers, func() { r.Close() })
+		apiStore = withCache(store, r)
+		log.Info(&#34;product cache on&#34;, &#34;backend&#34;, &#34;redis&#34;)
+	}
+
+	svc := &amp;checkout.Service{
+		Store: store,
+		Keys:  store,
+		// Retry wraps Breaker: an open breaker fails at once and isn&#39;t retried.
+		// payment.Fake approves every charge: there&#39;s no real payment provider.
+		Payments: &amp;payment.Retry{Next: &amp;payment.Breaker{Next: &amp;payment.Fake{}}},
+	}
+	a.health = &amp;httpapi.Health{Ping: ping}
+	mux := http.NewServeMux()
+	mux.Handle(&#34;GET /readyz&#34;, a.health)
+	mux.Handle(&#34;/&#34;, httpapi.New(svc, apiStore, log))
+	a.handler = mux
+	a.worker = &amp;receipt.Worker{Outbox: store, Orders: store, Mailer: mailer, Log: log}
+	return a, nil
+}
+
+// openStore connects to Postgres when DUKAAN_DATABASE_URL is set, and
+// otherwise fills a memory store from the built-in catalog.
+func openStore(ctx context.Context, cfg config.Config, log *slog.Logger) (shopStore, func(context.Context) error, func(), error) {
+	if cfg.DatabaseURL == &#34;&#34; {
+		items, err := catalog.ParseCSV(strings.NewReader(catalogCSV))
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		log.Warn(&#34;no DUKAAN_DATABASE_URL: using the memory store; everything is lost on restart&#34;)
+		return memstore.New(items...), nil, func() {}, nil
+	}
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf(&#34;database: %w&#34;, err)
+	}
+	if err := pgstore.Migrate(ctx, pool); err != nil {
+		pool.Close()
+		return nil, nil, nil, err
+	}
+	log.Info(&#34;connected to Postgres&#34;, &#34;max_conns&#34;, pool.Config().MaxConns)
+	return pgstore.New(pool), pool.Ping, pool.Close, nil
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/e2e_test.go</code>. It runs the real handler over real HTTPS and walks through a first order: the owner logs in and adds a product, a customer signs up, orders, gets a receipt email, and sees the order in their list:
+      <figure class="code" data-src="shop/part-07/cmd/dukaan/e2e_test.go"><pre><code class="language-go">package main
+
+import (
+	&#34;context&#34;
+	&#34;io&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+	&#34;net/http/cookiejar&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/auth&#34;
+	&#34;github.com/you/dukaan/config&#34;
+	&#34;github.com/you/dukaan/receipt/fakemail&#34;
+)
+
+// TestEndToEnd runs the shop exactly as main builds it (memory store),
+// over real HTTPS, and walks through a customer&#39;s first order.
+func TestEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	defer func(c int) { auth.Cost = c }(auth.Cost)
+	auth.Cost = 4 // fast hashing for the test; main keeps 12
+	cfg, err := config.Load(func(string) string { return &#34;&#34; })
+	if err != nil {
+		t.Fatal(err)
+	}
+	mail := &amp;fakemail.Mailer{}
+	app, err := build(ctx, cfg, slog.New(slog.DiscardHandler), mail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.close()
+	srv := httptest.NewTLSServer(app.handler) // HTTPS, so Secure cookies work as in production
+	defer srv.Close()
+
+	client := func() *http.Client { // a browser with its own cookies
+		c := srv.Client()
+		c.Jar, _ = cookiejar.New(nil)
+		return c
+	}
+	call := func(c *http.Client, method, path, body string, hdr ...string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+		req.Header.Set(&#34;Content-Type&#34;, &#34;application/json&#34;)
+		for i := 0; i+1 &lt; len(hdr); i += 2 {
+			req.Header.Set(hdr[i], hdr[i+1])
+		}
+		res, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+	step := func(name string, got, want int, body string) {
+		t.Helper()
+		if got != want {
+			t.Fatalf(&#34;%s: %d, want %d: %s&#34;, name, got, want, body)
+		}
+		t.Logf(&#34;%-28s %d&#34;, name, got)
+	}
+
+	admin, shopper := client(), client()
+
+	// The first admin is made directly in the store (Part 9&#39;s dukaanctl does this for real).
+	h, _ := auth.HashPassword(&#34;owner password 1&#34;)
+	app.store.CreateUser(ctx, auth.User{ID: &#34;usr_owner&#34;, Email: &#34;owner@example.com&#34;, PasswordHash: h, Admin: true})
+	code, body := call(admin, &#34;POST&#34;, &#34;/v1/login&#34;, `{&#34;email&#34;:&#34;owner@example.com&#34;,&#34;password&#34;:&#34;owner password 1&#34;}`)
+	step(&#34;admin logs in&#34;, code, 204, body)
+	code, body = call(admin, &#34;POST&#34;, &#34;/v1/admin/products&#34;, `{&#34;sku&#34;:&#34;DAL-06&#34;,&#34;name&#34;:&#34;Toor dal 1kg&#34;,&#34;category&#34;:&#34;Groceries&#34;,&#34;price&#34;:16500,&#34;stock&#34;:20}`)
+	step(&#34;admin adds a product&#34;, code, 201, body)
+
+	code, body = call(shopper, &#34;POST&#34;, &#34;/v1/signup&#34;, `{&#34;email&#34;:&#34;asha@example.com&#34;,&#34;password&#34;:&#34;asha password 1&#34;}`)
+	step(&#34;customer signs up&#34;, code, 201, body)
+	code, body = call(shopper, &#34;POST&#34;, &#34;/v1/login&#34;, `{&#34;email&#34;:&#34;asha@example.com&#34;,&#34;password&#34;:&#34;asha password 1&#34;}`)
+	step(&#34;customer logs in&#34;, code, 204, body)
+	code, body = call(shopper, &#34;GET&#34;, &#34;/v1/products/DAL-06&#34;, &#34;&#34;)
+	step(&#34;customer sees the product&#34;, code, 200, body)
+	code, body = call(shopper, &#34;POST&#34;, &#34;/v1/orders&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;DAL-06&#34;,&#34;qty&#34;:2}]}`, &#34;Idempotency-Key&#34;, &#34;first-order&#34;)
+	step(&#34;customer orders&#34;, code, 201, body)
+	if !strings.Contains(body, `&#34;total_display&#34;:&#34;₹330.00&#34;`) {
+		t.Errorf(&#34;order = %s, want a total of ₹330.00&#34;, body)
+	}
+
+	if n, err := app.worker.Once(ctx); n != 1 || err != nil {
+		t.Fatalf(&#34;outbox worker sent %d, err %v&#34;, n, err)
+	}
+	if sent := mail.Sent(); len(sent) != 1 || sent[0].To != &#34;asha@example.com&#34; || !strings.Contains(sent[0].Body, &#34;DAL-06&#34;) {
+		t.Fatalf(&#34;emails = %+v&#34;, sent)
+	}
+	t.Logf(&#34;%-28s %s&#34;, &#34;receipt emailed to&#34;, mail.Sent()[0].To)
+
+	code, body = call(shopper, &#34;GET&#34;, &#34;/v1/orders&#34;, &#34;&#34;)
+	step(&#34;customer lists orders&#34;, code, 200, body)
+	if strings.Count(body, `&#34;status&#34;:&#34;paid&#34;`) != 1 {
+		t.Errorf(&#34;orders = %s, want one paid order&#34;, body)
+	}
+	code, body = call(shopper, &#34;GET&#34;, &#34;/readyz&#34;, &#34;&#34;)
+	step(&#34;shop is ready&#34;, code, 200, body)
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/cmd/dukaan" data-test-run="TestEndToEnd">=== RUN   TestEndToEnd
+    e2e_test.go:71: admin logs in                204
+    e2e_test.go:73: admin adds a product         201
+    e2e_test.go:76: customer signs up            201
+    e2e_test.go:78: customer logs in             204
+    e2e_test.go:80: customer sees the product    200
+    e2e_test.go:82: customer orders              201
+    e2e_test.go:93: receipt emailed to           asha@example.com
+    e2e_test.go:96: customer lists orders        200
+    e2e_test.go:101: shop is ready                200
+--- PASS: TestEndToEnd
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+    <li>Now run the whole thing, with Postgres and Redis in Docker. Make the first account an admin directly in the database (Part 9's <code>dukaanctl</code> does this properly):
+      <figure class="code"><pre><code class="language-sh">$ docker run -d --rm --name shop-pg -e POSTGRES_PASSWORD=dev -p 127.0.0.1:5432:5432 postgres:17-alpine
+$ docker run -d --rm --name shop-redis -p 127.0.0.1:6379:6379 redis:7-alpine
+$ export DUKAAN_DATABASE_URL=&#x27;postgres://postgres:dev@127.0.0.1:5432/postgres?sslmode=disable&#x27;
+$ export DUKAAN_REDIS_URL=&#x27;redis://127.0.0.1:6379/0&#x27; DUKAAN_ADDR=localhost:8080
+$ go run ./cmd/dukaan
+
+$ curl -s -H &#x27;Content-Type: application/json&#x27; -d &#x27;{&quot;email&quot;:&quot;owner@example.com&quot;,&quot;password&quot;:&quot;owner password 1&quot;}&#x27; localhost:8080/v1/signup
+$ docker exec shop-pg psql -U postgres -c &quot;UPDATE users SET admin = true WHERE email = &#x27;owner@example.com&#x27;&quot;
+$ curl -s -c owner.txt -H &#x27;Content-Type: application/json&#x27; -d &#x27;{&quot;email&quot;:&quot;owner@example.com&quot;,&quot;password&quot;:&quot;owner password 1&quot;}&#x27; localhost:8080/v1/login
+$ curl -s -b owner.txt -H &#x27;Content-Type: application/json&#x27; -d &#x27;{&quot;sku&quot;:&quot;DAL-06&quot;,&quot;name&quot;:&quot;Toor dal 1kg&quot;,&quot;category&quot;:&quot;Groceries&quot;,&quot;price&quot;:16500,&quot;stock&quot;:20}&#x27; localhost:8080/v1/admin/products</code></pre></figure></li>
+    <li>Shop as a customer. Send the same order twice with one key: you get the same order back, not a second one. A different order with that key gets 422:
+      <figure class="code"><pre><code class="language-sh">$ curl -s -H &#x27;Content-Type: application/json&#x27; -d &#x27;{&quot;email&quot;:&quot;asha@example.com&quot;,&quot;password&quot;:&quot;asha password 1&quot;}&#x27; localhost:8080/v1/signup
+$ curl -s -c asha.txt -H &#x27;Content-Type: application/json&#x27; -d &#x27;{&quot;email&quot;:&quot;asha@example.com&quot;,&quot;password&quot;:&quot;asha password 1&quot;}&#x27; localhost:8080/v1/login
+$ curl -s -b asha.txt -H &#x27;Content-Type: application/json&#x27; -H &#x27;Idempotency-Key: k-42&#x27; -d &#x27;{&quot;lines&quot;:[{&quot;sku&quot;:&quot;DAL-06&quot;,&quot;qty&quot;:2}]}&#x27; localhost:8080/v1/orders
+{&quot;id&quot;:&quot;ord_…&quot;,&quot;status&quot;:&quot;paid&quot;,&quot;total&quot;:33000,&quot;total_display&quot;:&quot;₹330.00&quot;,…}
+$ curl -s -b asha.txt -H &#x27;Content-Type: application/json&#x27; -H &#x27;Idempotency-Key: k-42&#x27; -d &#x27;{&quot;lines&quot;:[{&quot;sku&quot;:&quot;DAL-06&quot;,&quot;qty&quot;:2}]}&#x27; localhost:8080/v1/orders
+{&quot;id&quot;:&quot;ord_…&quot; (the same ID),…}
+$ curl -s -o /dev/null -w &#x27;%{http_code}\n&#x27; -b asha.txt -H &#x27;Content-Type: application/json&#x27; -H &#x27;Idempotency-Key: k-42&#x27; -d &#x27;{&quot;lines&quot;:[{&quot;sku&quot;:&quot;DAL-06&quot;,&quot;qty&quot;:3}]}&#x27; localhost:8080/v1/orders
+422</code></pre></figure></li>
+    <li>Within a second the shop's log shows the receipt (the log mailer's "email" line). Press Ctrl+C: the log ends with <code>stopped cleanly</code>. Start it again and the order is still there, because it lives in Postgres. Then stop the containers:
+      <figure class="code"><pre><code class="language-sh">$ docker stop shop-pg shop-redis</code></pre></figure></li>
+  </ol>
+  <p>That's Part 7, and the shop is a real backend: Postgres, accounts and sessions, a Redis cache, receipts through an outbox, idempotent orders, retries with a circuit breaker, security headers and rate limits, all behind one tested <code>main</code>. Part 8 packages it: a Docker image, metrics, and CI.</p>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-07</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions: defending your project</h2>
+  <details class="qa" data-level="fresher"><summary>Walk me through what happens when someone calls <code>POST /api/links</code>.</summary><div class="answer">
+    <p><b>Short answer:</b> middleware adds a request ID, logging and panic recovery; the handler decodes the JSON strictly; the service checks the URL and alias; the store saves it; the handler replies 201.</p>
+    <p>The request goes through middleware: request ID, then logging, then panic recovery. The router matches <code>POST /api/links</code>, and the rate limiter checks the client IP. The handler limits the body to 4 KiB, decodes JSON strictly, and calls <code>svc.Create(r.Context(), url, alias)</code>. The service validates the URL (absolute http/https, ≤ 2048 chars) and alias, then generates a code and calls <code>store.Create</code>, retrying on collision. On success the handler returns 201 with a <code>Location</code> header and the link as JSON. On error it maps <code>ValidationError</code> → 400, <code>ErrCodeTaken</code> → 409, and anything else → logged 500.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why did you define a <code>Store</code> interface?</summary><div class="answer">
+    <p><b>Short answer:</b> so the business rules don't depend on a database: tests use an in-memory store, and production swaps in Postgres without changing the rules.</p>
+    <p>So the business logic depends on behavior, not on Postgres. It lets me test the service with a tiny fake (fast, no Docker), run the app in memory for demos, and swap storage (Postgres, Redis, DynamoDB) by changing one line in <code>main.go</code>. Go interfaces are implicit, so the stores don't import anything special. The interface is small and defined by the consumer, the <code>link</code> package, which is idiomatic Go.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How did you test it?</summary><div class="answer">
+    <p><b>Short answer:</b> at each layer: table-driven domain tests with a fake store, <code>httptest</code> tests through the full handler stack, and Postgres tests for the real store.</p>
+    <p>Three layers. Domain tests are table-driven validation cases plus collision retry and hit counting, all with a fake store. HTTP tests use <code>httptest.NewRecorder</code> through the full middleware stack: the create → redirect → stats flow, every error mapping and its content type, API-key auth, rate limiting, panic recovery and readiness. The store has a concurrency test under <code>-race</code>. The Postgres store was exercised against a real Postgres container. I also checked the tests fail when I break the code on purpose, for example by changing 302 to 301.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why 302 and not 301 for the redirect?</summary><div class="answer">
+    <p><b>Short answer:</b> browsers cache a 301 and stop asking, so repeat clicks would never be counted; a 302 sends every click through the service.</p>
+    <p>301 means "moved permanently", and browsers and proxies cache it, so repeat visits skip the server: faster, but hit counts break and deleted or changed links keep redirecting. 302 (or 307) is temporary and not cached by default, so every visit is counted and changes take effect. If analytics didn't matter and links were immutable, 301 would reduce load.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you generate short codes, and what about collisions?</summary><div class="answer">
+    <p><b>Short answer:</b> random codes from <code>crypto/rand</code>; on a collision, the unique check fails and we try again with a new code.</p>
+    <p>Seven characters from a 56-symbol alphabet (no lookalikes such as 0/O and 1/l/I) using <code>crypto/rand</code>, so about 1.7 trillion combinations and unpredictable codes. The store enforces uniqueness (a map check, or the Postgres primary key with error 23505 mapped to <code>ErrCodeTaken</code>), and the service retries up to 3 times. Alternatives: base62 encoding of a database sequence (no collisions, but guessable and leaks volume), or Snowflake-style IDs. Random plus a unique constraint is simple and safe. Note that <code>byte % 56</code> has a slight bias, which doesn't matter for short codes.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How does graceful shutdown work in your service?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>signal.NotifyContext</code> catches SIGTERM, readiness starts failing, <code>srv.Shutdown</code> lets running requests finish, then the store closes and the program exits.</p>
+    <p><code>signal.NotifyContext</code> cancels a context on SIGINT or SIGTERM. The server runs in a goroutine, and <code>main</code> waits for either a server error or the signal. Then <code>srv.Shutdown</code>, with a 10s timeout, stops accepting new connections and waits for in-flight requests to finish. In Kubernetes, readiness should fail first so traffic drains before shutdown, and the timeout must fit within the termination grace period.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why does your middleware order matter?</summary><div class="answer">
+    <p><b>Short answer:</b> the request ID must come first so every log line has it, and recovery must sit inside the logger so panics still get logged.</p>
+    <p>Request ID is outermost, so every log line, including panic logs, carries the ID. Logging wraps recovery, so a recovered panic is still logged as a 500 with its duration. Recovery sits closest to the handlers so it catches their panics. The rate limiter and API-key check wrap only the routes that need them, which keeps reads and health checks cheap. If recovery were outside logging, a panic would skip the access log.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you scale redirects to 50,000 requests per second?</summary><div class="answer">
+    <p><b>Short answer:</b> cache codes in Redis or in memory, count visits in the background through a queue, run many identical copies, and use database read replicas.</p>
+    <p>Redirects are read-heavy and cacheable. The service is stateless, so run many instances behind a load balancer. Put a cache in front of the store: an in-process LRU for the hottest codes plus Redis cache-aside, with singleflight to prevent stampedes (Topic 40). Move hit counting off the hot path: increment in Redis or publish click events to a queue and aggregate in batches (Topic 42), so a redirect is one cache read. Use read replicas for Postgres and partition by code if needed, and consider a CDN or edge redirects for immutable links. Measure p99 with load tests and profile before optimizing.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What would you change to run several instances?</summary><div class="answer">
+    <p><b>Short answer:</b> move shared state out of each process: a shared database, Redis for the cache and rate limits, and no per-copy counters.</p>
+    <p>The in-memory store and the in-process rate limiter are per instance, so they move to shared infrastructure: Postgres for links and Redis for rate limits and caches. Logs already go to stdout as JSON for aggregation, and request IDs propagate via <code>X-Request-ID</code>. Configuration and secrets come from the environment and a secret manager. Readiness checks the database. Migrations run as a separate job, not at every instance's startup, and deploys are rolling with graceful shutdown so no requests drop.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What security issues did you consider?</summary><div class="answer">
+    <p><b>Short answer:</b> URL checks to block <code>javascript:</code> links, limits on body size, rate limits on creating links, a constant-time API-key check, and placeholders in SQL.</p>
+    <p>Open-redirect and phishing abuse: only absolute http(s) URLs, no <code>javascript:</code> or <code>data:</code>, and in production a check against malware and phishing lists. Abuse: per-IP rate limits on creation and a body size limit. Authorization: deletion needs an API key compared in constant time, and with users I'd scope links by owner to avoid IDOR. Injection: placeholders only. Errors never leak internals. Reserved aliases (<code>api</code>, <code>healthz</code>) can't shadow routes. With an SSRF-prone feature like link previews, I'd use a dialer that blocks private IPs (Topic 44).</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What are the weaknesses of your design, and what would you do next?</summary><div class="answer">
+    <p><b>Short answer:</b> counts are written on every redirect, the rate limiter is per copy, and there are no users or expiry; next I'd add a cache, background counting and auth.</p>
+    <p>The fixed-window limiter allows bursts at window edges and isn't shared. Hit counting does a write on every redirect, which won't scale (batch or queue it). There's no link expiry or ownership. The API key is a single shared secret, not per-user auth. There are no metrics or tracing yet. And the service layer synchronously calls the store, so a slow database slows redirects (add timeouts per query and a cache). Next steps: wire Postgres with migrations, add Redis caching and async counting, add per-user JWT auth, add OpenTelemetry, and run load tests to set SLOs.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Layers: <code>cmd</code> wires it up, <code>httpapi</code> speaks HTTP, <code>link</code> holds the rules, and stores implement a small interface.</li>
+    <li>Domain errors (<code>ErrNotFound</code>, <code>ErrCodeTaken</code>, <code>ValidationError</code>) turn into 404, 409 and 400 problem details, in one place.</li>
+    <li>The middleware order is request ID → logging → recovery. Auth and rate limits apply per route.</li>
+    <li>Production basics: server timeouts, env config, <code>slog</code>, graceful shutdown, placeholders, constant-time key checks.</li>
+    <li>Tests at each layer, and fakes over mocks. Scale it with caching, background counting and shared state.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

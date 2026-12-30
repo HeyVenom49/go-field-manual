@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Generics · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/generic-instantiate.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="16-generics">
+<main class="topic">
+<header>
+  <p class="kicker">Part 2, topic 16</p>
+  <h1>Generics</h1>
+  <p class="lede">Type parameters (Go 1.18+) let you write a function or type once and use it with many types, still fully checked by the compiler. Just as important: knowing when an interface, or plain code, is the better choice.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p>Before generics, a function that worked for "any slice" either took <code>[]any</code> or <code>interface{}</code> (losing type checking and needing assertions), or was copy-pasted once per type. With <strong>type parameters</strong>, the type itself becomes a parameter:</p>
+  <pre><code class="language-go">func Filter[T any](items []T, keep func(T) bool) []T</code></pre>
+  <ul>
+    <li><strong>Type parameters</strong> go in square brackets: <code>[T any]</code>, <code>[K comparable, V any]</code>.</li>
+    <li><strong>Constraints</strong> are interfaces that limit which types are allowed, and so what the function body may do with them.</li>
+    <li><strong>Inference:</strong> callers usually leave the types out (<code>Filter(users, isActive)</code>), and the compiler works them out. You can still write them: <code>Filter[User](…)</code>.</li>
+    <li><strong>Generic types:</strong> <code>type Cache[K comparable, V any] struct{…}</code>, used as <code>Cache[string, Session]</code>.</li>
+  </ul>
+  <aside class="hook"><p>A generic function is a cookie cutter: one shape, and you choose the dough each time (<code>int</code>, <code>string</code>, <code>Product</code>). The compiler checks the dough is allowed (the constraint).</p><p><b>Remember:</b> <code>[T any]</code> means one function for many types, still checked when you build.</p></aside>
+
+  <h3>Constraints you'll use</h3>
+  <table>
+    <tr><th>Constraint</th><th>Allows</th><th>What you can do</th></tr>
+    <tr><td><code>any</code></td><td>every type</td><td>assign it and pass it around; no operators</td></tr>
+    <tr><td><code>comparable</code></td><td>types that support <code>==</code></td><td><code>==</code>, <code>!=</code>, use as a map key</td></tr>
+    <tr><td><code>cmp.Ordered</code></td><td>whole numbers, floats, strings</td><td><code>&lt;</code>, <code>&gt;</code>, <code>min</code>/<code>max</code></td></tr>
+    <tr><td><code>~int | ~float64</code></td><td>a list of types (a <em>union</em>). <code>~</code> also lets in your own named types built on them</td><td>operators every type in the list has (<code>+</code>, <code>*</code>, …)</td></tr>
+    <tr><td><code>interface{ String() string }</code></td><td>types with that method</td><td>call the method</td></tr>
+  </table>
+
+  <aside class="js-note"><b>In JS →</b> Plain JS has no static types, so compare with TypeScript: <code>function filter&lt;T&gt;(items: T[], keep: (t: T) =&gt; boolean): T[]</code> is almost the same idea. One difference: Go checks the code and compiles real code for the types, whereas TypeScript's generics disappear after checking. Go also has no conditional or mapped types, which keeps it far simpler.</aside>
+
+  <h3>Limits (on purpose)</h3>
+  <ul>
+    <li>A method can't have its own type parameters; it can only use its type's. Write a normal function instead.</li>
+    <li>No special versions per type, and no overloading. To switch on a type parameter's type, write <code>any(x).(type)</code>.</li>
+    <li>Constraints that list types (<code>~int | ~string</code>) can only be used as constraints, not as the type of a normal variable.</li>
+  </ul>
+
+  <h3>When NOT to use generics</h3>
+  <ul>
+    <li>When each type should <em>behave</em> differently: that's a job for an interface (Topic 14).</li>
+    <li>When you only have one type today. Write it for that type, and make it generic when a second type shows up.</li>
+    <li>When it makes the calling code harder to read than a simple loop.</li>
+  </ul>
+  <aside class="hook"><p>Don't buy a cookie cutter to make one cookie. Write the code for the one type you have, and make it generic when a second type shows up.</p><p><b>Remember:</b> Generics for containers and helpers; interfaces when behaviour differs.</p></aside>
+  <p>Good fits: containers (caches, sets, queues), helpers for slices and maps (the standard <code>slices</code> and <code>maps</code> packages), typed API response wrappers, and number utilities.</p>
+</section>
+
+<section id="animation">
+  <h2>Animation: one definition, many instantiations</h2>
+  <div class="anim" data-anim="generic-instantiate" aria-label="Animation of a generic function being instantiated and a constraint rejecting a type"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Typed caches and paginated responses</h3>
+    <p>A backend had three nearly identical caches: sessions (<code>map[string]Session</code>), rate limits (<code>map[string]int</code>) and feature flags, each with its own mutex code. One had a bug the others didn't. They were replaced by one <code>Cache[K comparable, V any]</code>, written and tested once. Values come back with their real type, so there's no <code>.(Session)</code> assertion that could panic.</p>
+    <p>List endpoints return a <code>Page[T]</code> wrapper (<code>items</code>, <code>page</code>, <code>total</code>, <code>has_next</code>). <code>Paginate(products, page, perPage)</code> works for products, orders and users, and the JSON shape is guaranteed to be the same on every endpoint. Frontend developers appreciate that.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Generic functions: <code>Map</code> and <code>Filter</code></h3>
+  <figure class="code" data-src="16-generics/funcs/main.go"><pre><code class="language-go">// One generic function replaces many copies that differ only in types.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+)
+
+// Map applies f to every element. T and U are type parameters.
+func Map[T, U any](items []T, f func(T) U) []U {
+	out := make([]U, 0, len(items))
+	for _, it := range items {
+		out = append(out, f(it))
+	}
+	return out
+}
+
+func Filter[T any](items []T, keep func(T) bool) []T {
+	var out []T
+	for _, it := range items {
+		if keep(it) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+type User struct {
+	ID     int
+	Email  string
+	Active bool
+}
+
+func main() {
+	users := []User{{1, &#34;asha@x.io&#34;, true}, {2, &#34;ravi@x.io&#34;, false}, {3, &#34;meera@x.io&#34;, true}}
+
+	active := Filter(users, func(u User) bool { return u.Active }) // T inferred as User
+	ids := Map(active, func(u User) int { return u.ID })           // T=User, U=int
+	emails := Map(active, func(u User) string { return strings.ToUpper(u.Email) })
+
+	fmt.Println(ids, emails)
+	fmt.Println(Map[int, string]([]int{1, 2}, func(n int) string { return fmt.Sprint(n * 10) })) // explicit
+}
+</code></pre><pre class="output" data-run="16-generics/funcs">[1 3] [ASHA@X.IO MEERA@X.IO]
+[10 20]</pre></figure>
+
+  <h3>Constraints: unions, <code>~</code>, <code>cmp.Ordered</code>, <code>comparable</code></h3>
+  <figure class="code" data-src="16-generics/constraints/main.go"><pre><code class="language-go">// Constraints say which types a type parameter accepts and which operations are allowed.
+package main
+
+import (
+	&#34;cmp&#34;
+	&#34;fmt&#34;
+)
+
+// Number allows any type whose underlying type is one of these (the ~ means &#34;underlying&#34;).
+type Number interface {
+	~int | ~int64 | ~float64
+}
+
+func Sum[T Number](xs []T) T {
+	var total T // zero value of T
+	for _, x := range xs {
+		total += x // + is allowed because every type in Number supports it
+	}
+	return total
+}
+
+// cmp.Ordered = all types supporting &lt; &lt;= &gt; &gt;= (ints, floats, strings)
+func MaxOf[T cmp.Ordered](xs ...T) T {
+	m := xs[0]
+	for _, x := range xs[1:] {
+		m = max(m, x)
+	}
+	return m
+}
+
+// comparable = types usable with == and as map keys
+func Dedupe[T comparable](xs []T) []T {
+	seen := make(map[T]struct{}, len(xs))
+	var out []T
+	for _, x := range xs {
+		if _, ok := seen[x]; !ok {
+			seen[x] = struct{}{}
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+type Cents int64 // a named type: works with Number thanks to ~int64
+
+func main() {
+	fmt.Println(Sum([]int{1, 2, 3}), Sum([]float64{0.5, 0.25}))
+	fmt.Println(Sum([]Cents{49900, 1250}))
+	fmt.Println(MaxOf(3, 9, 4), MaxOf(&#34;pear&#34;, &#34;apple&#34;, &#34;zucchini&#34;))
+	fmt.Println(Dedupe([]string{&#34;go&#34;, &#34;js&#34;, &#34;go&#34;, &#34;sql&#34;, &#34;js&#34;}))
+	// Sum([]string{&#34;a&#34;}) // compile error: string does not satisfy Number
+}
+</code></pre><pre class="output" data-run="16-generics/constraints">6 0.75
+51150
+9 zucchini
+[go js sql]</pre></figure>
+
+  <h3>A generic type: <code>Cache[K, V]</code></h3>
+  <figure class="code" data-src="16-generics/cache/main.go"><pre><code class="language-go">// A generic type: a typed, concurrency-safe in-memory cache.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+)
+
+type Cache[K comparable, V any] struct {
+	mu   sync.RWMutex
+	data map[K]V
+}
+
+func NewCache[K comparable, V any]() *Cache[K, V] {
+	return &amp;Cache[K, V]{data: make(map[K]V)}
+}
+
+// Methods use the type&#39;s parameters; they can&#39;t declare new ones of their own.
+func (c *Cache[K, V]) Set(key K, val V) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.data[key] = val
+}
+
+func (c *Cache[K, V]) Get(key K) (V, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	v, ok := c.data[key]
+	return v, ok
+}
+
+type Session struct {
+	UserID int
+	Role   string
+}
+
+func main() {
+	sessions := NewCache[string, Session]()
+	sessions.Set(&#34;tok_abc&#34;, Session{UserID: 7, Role: &#34;admin&#34;})
+
+	if s, ok := sessions.Get(&#34;tok_abc&#34;); ok {
+		fmt.Println(&#34;user&#34;, s.UserID, &#34;role&#34;, s.Role) // s is a Session: no type assertion
+	}
+	_, ok := sessions.Get(&#34;tok_zzz&#34;)
+	fmt.Println(&#34;missing token found?&#34;, ok)
+
+	rates := NewCache[int, float64]() // same code, different types
+	rates.Set(429, 0.5)
+	r, _ := rates.Get(429)
+	fmt.Println(&#34;rate:&#34;, r)
+}
+</code></pre><pre class="output" data-run="16-generics/cache">user 7 role admin
+missing token found? false
+rate: 0.5</pre></figure>
+
+  <h3>Typed API wrappers and generic aliases</h3>
+  <figure class="code" data-src="16-generics/paginate/main.go"><pre><code class="language-go">// Generic response envelopes keep API handlers type-safe.
+package main
+
+import (
+	&#34;encoding/json&#34;
+	&#34;fmt&#34;
+)
+
+type Page[T any] struct {
+	Items   []T  `json:&#34;items&#34;`
+	Page    int  `json:&#34;page&#34;`
+	PerPage int  `json:&#34;per_page&#34;`
+	Total   int  `json:&#34;total&#34;`
+	HasNext bool `json:&#34;has_next&#34;`
+}
+
+func Paginate[T any](all []T, page, perPage int) Page[T] {
+	start := min((page-1)*perPage, len(all))
+	end := min(start+perPage, len(all))
+	return Page[T]{
+		Items:   all[start:end],
+		Page:    page,
+		PerPage: perPage,
+		Total:   len(all),
+		HasNext: end &lt; len(all),
+	}
+}
+
+type Product struct {
+	SKU   string `json:&#34;sku&#34;`
+	Price int    `json:&#34;price&#34;`
+}
+
+// An alias for an instantiated generic type
+type ProductPage = Page[Product]
+
+// A parameterized (generic) alias, Go 1.24+
+type Set[T comparable] = map[T]struct{}
+
+func main() {
+	products := []Product{{&#34;MUG&#34;, 499}, {&#34;TEE&#34;, 799}, {&#34;CAP&#34;, 299}, {&#34;PEN&#34;, 15}, {&#34;BAG&#34;, 1299}}
+
+	var p ProductPage = Paginate(products, 2, 2)
+	out, _ := json.Marshal(p)
+	fmt.Println(string(out))
+
+	last := Paginate([]string{&#34;a&#34;, &#34;b&#34;, &#34;c&#34;}, 2, 2)
+	fmt.Printf(&#34;%v has_next=%v\n&#34;, last.Items, last.HasNext)
+
+	tags := Set[string]{&#34;go&#34;: {}, &#34;api&#34;: {}}
+	fmt.Println(&#34;tags:&#34;, len(tags))
+}
+</code></pre><pre class="output" data-run="16-generics/paginate">{&#34;items&#34;:[{&#34;sku&#34;:&#34;CAP&#34;,&#34;price&#34;:299},{&#34;sku&#34;:&#34;PEN&#34;,&#34;price&#34;:15}],&#34;page&#34;:2,&#34;per_page&#34;:2,&#34;total&#34;:5,&#34;has_next&#34;:true}
+[c] has_next=false
+tags: 2</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Forgetting <code>~</code></strong><p><code>interface{ int64 }</code> rejects <code>type Cents int64</code>. Use <code>~int64</code> so your own named types are allowed too.</p></div>
+  <div class="gotcha"><strong>The zero value of <code>T</code></strong><p>You can't write <code>return nil</code> for any <code>T</code>. Declare <code>var zero T</code> and return that (or return <code>*new(T)</code>).</p></div>
+  <div class="gotcha"><strong>Making everything generic</strong><p>A generic "repository" layer with five type parameters is harder to follow than three small, plain repositories. Use generics to remove duplication you actually have, not duplication you imagine.</p></div>
+  <div class="gotcha"><strong><code>comparable</code> with interface types</strong><p>Interfaces count as <code>comparable</code>, but comparing two that hold slices panics while running (Topic 14).</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Product lists, and later order lists, come back one page at a time. The paging rules are the same whatever the items are, so write them once as a generic <code>Page[T]</code>.</p>
+  <ol class="build-files">
+    <li>Create <code>page/page.go</code>. <code>min</code> and <code>max</code> are built into Go:
+      <figure class="code" data-src="shop/part-02/page/page.go"><pre><code class="language-go">// Package page cuts long lists into pages, for any type of item.
+package page
+
+// Page is one page of items. T is a type parameter: Page[Product] holds
+// products, Page[Order] holds orders, with the same code.
+type Page[T any] struct {
+	Items  []T
+	Offset int // how many items came before this page
+	Limit  int // the most items a page holds
+	Total  int // how many items there are in all
+}
+
+const (
+	defaultLimit = 20
+	maxLimit     = 100
+)
+
+// Of returns the page of all that starts at offset. A limit of 0 or less
+// means 20, and no page holds more than 100.
+func Of[T any](all []T, offset, limit int) Page[T] {
+	if limit &lt;= 0 {
+		limit = defaultLimit
+	}
+	limit = min(limit, maxLimit)
+	offset = max(offset, 0)
+	start := min(offset, len(all))
+	end := min(start+limit, len(all))
+	return Page[T]{Items: all[start:end], Offset: offset, Limit: limit, Total: len(all)}
+}
+
+// Filter returns the items for which keep returns true.
+func Filter[T any](xs []T, keep func(T) bool) []T {
+	var out []T
+	for _, x := range xs {
+		if keep(x) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+</code></pre></figure></li>
+    <li>Add <code>page/page_test.go</code> and run it. The last case uses strings, with the same code:
+      <figure class="code" data-src="shop/part-02/page/page_test.go"><pre><code class="language-go">package page
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func nums(n int) []int {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = i
+	}
+	return out
+}
+
+func TestOf(t *testing.T) {
+	p := Of(nums(45), 40, 20)
+	if len(p.Items) != 5 || p.Total != 45 || p.Offset != 40 || p.Limit != 20 {
+		t.Errorf(&#34;Of(45, 40, 20) = %+v&#34;, p)
+	}
+	if p := Of(nums(45), 0, 0); p.Limit != 20 || len(p.Items) != 20 {
+		t.Errorf(&#34;limit 0: Limit=%d items=%d, want 20 20&#34;, p.Limit, len(p.Items))
+	}
+	if p := Of(nums(500), 0, 500); p.Limit != 100 || len(p.Items) != 100 {
+		t.Errorf(&#34;limit 500: Limit=%d, want 100&#34;, p.Limit)
+	}
+	if p := Of(nums(45), 99, 20); len(p.Items) != 0 || p.Total != 45 {
+		t.Errorf(&#34;offset past the end: %+v, want no items and Total 45&#34;, p)
+	}
+	if p := Of(nums(5), -3, 2); p.Offset != 0 || !slices.Equal(p.Items, []int{0, 1}) {
+		t.Errorf(&#34;negative offset: %+v, want offset 0&#34;, p)
+	}
+	if p := Of([]string{&#34;a&#34;, &#34;b&#34;}, 0, 10); !slices.Equal(p.Items, []string{&#34;a&#34;, &#34;b&#34;}) {
+		t.Errorf(&#34;strings: %+v&#34;, p) // the same code works for any type
+	}
+}
+
+func TestFilter(t *testing.T) {
+	even := Filter(nums(7), func(n int) bool { return n%2 == 0 })
+	if !slices.Equal(even, []int{0, 2, 4, 6}) {
+		t.Errorf(&#34;Filter even = %v&#34;, even)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-02/page" data-test-run="TestOf|TestFilter">=== RUN   TestOf
+--- PASS: TestOf
+=== RUN   TestFilter
+--- PASS: TestFilter
+PASS
+ok  	github.com/you/dukaan/page</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-02</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What are generics in Go, and when were they added?</summary><div class="answer">
+    <p><b>Short answer:</b> type parameters that let one function or type work with many types, checked by the compiler; added in Go 1.18.</p>
+    <p>Generics (type parameters) were added in Go 1.18 (2022). They let functions and types be written once and used with many types: <code>func Max[T cmp.Ordered](a, b T) T</code>. The compiler checks each use against the constraint, so you get type safety without <code>interface{}</code> and assertions, and without copying code per type.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's a constraint?</summary><div class="answer">
+    <p><b>Short answer:</b> an interface that says which types a type parameter may be, and so what the code can do with it.</p>
+    <p>An interface that limits what types a type parameter can be. It can list methods (<code>interface{ String() string }</code>), a set of types (<code>~int | ~float64</code>), or both. Inside the function you may only use operations that every allowed type supports. Common ones: <code>any</code>, <code>comparable</code> (supports <code>==</code>, usable as map keys) and <code>cmp.Ordered</code> (supports <code>&lt;</code>).</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between <code>any</code> and <code>comparable</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>any</code> allows every type; <code>comparable</code> allows only types that work with <code>==</code>, so they can be map keys.</p>
+    <p><code>any</code> accepts every type but allows no operators: you can store, pass and return values only. <code>comparable</code> accepts only types supporting <code>==</code> and <code>!=</code> (not slices, maps or functions), which is required for map keys and for deduplication or lookup logic. That's why a generic cache is <code>Cache[K comparable, V any]</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does the tilde <code>~</code> mean in a constraint?</summary><div class="answer">
+    <p><b>Short answer:</b> "this type, or any named type built on it": <code>~int64</code> also accepts <code>type Cents int64</code>.</p>
+    <p><code>~T</code> means "any type whose underlying type is T". Without it, <code>int64</code> in a constraint matches only <code>int64</code> itself. With <code>~int64</code>, named types like <code>type Cents int64</code> or <code>time.Duration</code> (underlying <code>int64</code>) also match. Library constraints almost always use <code>~</code> so callers' domain types work.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Can methods have type parameters?</summary><div class="answer">
+    <p><b>Short answer:</b> no; a method can only use its type's parameters, so write a normal function instead.</p>
+    <p>No. A method can use the type parameters of its receiver's generic type (<code>func (c *Cache[K, V]) Get(k K) V</code>) but can't introduce new ones. The reason is that interfaces couldn't describe such methods and method values would need run-time instantiation. The workaround is a top-level function: <code>func MapPage[T, U any](p Page[T], f func(T) U) Page[U]</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>When would you choose an interface instead of generics?</summary><div class="answer">
+    <p><b>Short answer:</b> when different types need different behavior; generics are for the same behavior on many types.</p>
+    <p>When different types need <em>different behavior</em> behind the same methods, such as a payment gateway, a storage backend or an HTTP handler. Interfaces also allow choosing the implementation at run time and storing mixed types in one slice. Generics fit when the <em>same algorithm or data structure</em> applies to many types. If your generic function only calls methods of a constraint, a plain interface parameter is often simpler.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you return a "zero" or "not found" value from a generic function?</summary><div class="answer">
+    <p><b>Short answer:</b> declare <code>var zero T</code> and return it, usually with a <code>bool</code> or an error saying it wasn't found.</p>
+    <p>Declare <code>var zero T</code> and return it, usually with a boolean or error: <code>func (c *Cache[K, V]) Get(k K) (V, bool)</code>. You can't return <code>nil</code> because <code>T</code> might be an int or a struct. The comma-ok pair mirrors map lookups and avoids confusing a stored zero value with a missing key.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Which standard library packages use generics?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>slices</code>, <code>maps</code>, <code>cmp</code>, <code>sync/atomic</code> (<code>atomic.Pointer[T]</code>) and <code>iter</code>, among others.</p>
+    <p><code>slices</code> (Sort, SortFunc, Contains, Index, BinarySearch, Compact, Max, Collect), <code>maps</code> (Keys, Values, Clone, Copy), <code>cmp</code> (Ordered, Compare, Or), <code>sync/atomic</code>'s <code>atomic.Pointer[T]</code>, <code>iter.Seq[V]</code> (Topic 18), <code>unique.Handle[T]</code> and <code>sync.OnceValue</code>. Knowing these saves writing your own helpers.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How does Go implement generics, and what does that mean for performance?</summary><div class="answer">
+    <p><b>Short answer:</b> Go compiles one shared copy per group of similar types ("GC shape stenciling"); it's usually fast, but sometimes slower than hand-written code.</p>
+    <p>Go uses <strong>GC shape stenciling with dictionaries</strong>. The compiler generates one copy of the code per GC shape (types with the same underlying memory layout, e.g. all pointer types share one shape) and passes a hidden dictionary with type-specific information such as method pointers and type descriptors. This keeps binaries smaller than full monomorphization (C++, Rust), but calls on type parameters, especially methods through constraints on pointer types, can be indirect and not inlined. So a generic function can be slower than a hand-written concrete version in hot paths. Benchmark before assuming generics are zero-cost.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What are type sets, and why can't you use a union constraint as a regular type?</summary><div class="answer">
+    <p><b>Short answer:</b> a type set is the list of types a constraint allows; a union like <code>int | string</code> isn't a real type, so it can only be used as a constraint.</p>
+    <p>Since Go 1.18 an interface defines a <em>type set</em>: method interfaces define the set of types with those methods, and unions like <code>~int | ~string</code> enumerate types explicitly. Interfaces containing unions or <code>comparable</code> are allowed only as constraints, because a variable of such a type would need a representation and semantics (what would <code>+</code> mean on a value that might be an int or a string?) that Go doesn't define. This keeps the run-time interface model unchanged and generics purely compile-time.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Type parameters: <code>func F[T C](…)</code> and <code>type X[K comparable, V any]</code>. Types are usually inferred.</li>
+    <li>Constraints are interfaces: <code>any</code>, <code>comparable</code>, <code>cmp.Ordered</code>, unions with <code>~</code>.</li>
+    <li>Methods can't add their own type parameters. Use a top-level function.</li>
+    <li>Use generics for the same algorithm across types; use interfaces for different behavior.</li>
+    <li>Implementation: GC shape stenciling plus dictionaries, so generics aren't always zero-cost.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex30">Generic filter</a>, <a href="../practice.html#ex31">Generic set</a></p>
+</section>
+</main>
+</body>
+</html>

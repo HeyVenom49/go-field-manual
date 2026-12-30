@@ -1,0 +1,60 @@
+# Deployment and Service for the shortener (Topic 45), with the settings a
+# Go service needs to run well on Kubernetes. Shown for reference: the guide
+# doesn't apply it to a cluster.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shortener
+  labels: { app: shortener }
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app: shortener }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }   # the reconcile demo's rules
+  template:
+    metadata:
+      labels: { app: shortener }
+    spec:
+      terminationGracePeriodSeconds: 30     # > the app's shutdown timeout (10s)
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534                     # matches USER in Dockerfile.scratch (Topic 46)
+      containers:
+        - name: shortener
+          image: ghcr.io/example/shortener:v1.4.0   # an immutable tag, never :latest
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: ADDR, value: "0.0.0.0:8080" }
+            - { name: BASE_URL, value: "https://sho.rt" }
+            - name: API_KEY
+              valueFrom: { secretKeyRef: { name: shortener, key: api-key } }
+            - name: GOMEMLIMIT                # soft limit ≈ 90% of the memory limit (Topic 49)
+              value: "230MiB"
+          resources:
+            requests: { cpu: 250m, memory: 128Mi }
+            limits: { memory: 256Mi }         # Go 1.25+ also reads a CPU limit for GOMAXPROCS
+          readinessProbe:                     # "send me traffic?" → /readyz checks the store
+            httpGet: { path: /readyz, port: 8080 }
+            periodSeconds: 5
+          livenessProbe:                      # "restart me?" → /healthz checks only the process
+            httpGet: { path: /healthz, port: 8080 }
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:                          # let load balancers stop sending traffic first;
+              # the sleep action needs a recent Kubernetes (scratch images have no sleep binary)
+              sleep: { seconds: 5 }
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shortener
+spec:
+  selector: { app: shortener }
+  ports: [{ port: 80, targetPort: 8080 }]

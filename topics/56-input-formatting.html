@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Printing, Formatting &amp; Reading Input · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/fmt-verbs.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="56-input-formatting">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1B, topic 56</p>
+  <h1>Printing, Formatting &amp; Reading Input</h1>
+  <p class="lede">Every Go program you've seen so far used <code>fmt.Println</code> and <code>Printf</code>. This topic explains them properly: what each verb prints, how to line up columns, when to use <code>Sprintf</code> or <code>Fprintf</code>, and how to make your own types print nicely. Then it covers the other direction: reading numbers, words and lines from the keyboard or a file, and reading command-line arguments.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Three families of print functions</h3>
+  <table>
+    <tr><th>Family</th><th>Writes to</th><th>Use it for</th></tr>
+    <tr><td><code>Print</code>, <code>Println</code>, <code>Printf</code></td><td>standard output</td><td>Programs and quick debugging</td></tr>
+    <tr><td><code>Sprint</code>, <code>Sprintln</code>, <code>Sprintf</code></td><td>a returned <code>string</code></td><td>Building messages, keys, file names</td></tr>
+    <tr><td><code>Fprint</code>, <code>Fprintln</code>, <code>Fprintf</code></td><td>any <code>io.Writer</code></td><td>Files, HTTP responses, <code>os.Stderr</code> for errors</td></tr>
+  </table>
+  <p><code>Println</code> puts a space between every argument and adds a newline. <code>Print</code> adds a space only between two arguments when neither is a string, and no newline. <code>Printf</code> adds nothing at all: you control everything with the <b>format string</b>. <code>fmt.Errorf</code> is <code>Sprintf</code> that returns an error, and its <code>%w</code> verb wraps another error (Topic 19).</p>
+  <aside class="hook"><p><code>Println</code> is a typewriter that adds the spaces and presses Enter for you. <code>Printf</code> is a form with blanks (<code>%d</code>, <code>%s</code>): you fill in each blank in order, and nothing else is added, not even the newline.</p><p><b>Remember:</b> <code>Printf</code> adds nothing you didn't write, so end with <code>\n</code>.</p></aside>
+
+  <h3>The verbs worth knowing</h3>
+  <table>
+    <tr><th>Verb</th><th>Prints</th><th>Example output</th></tr>
+    <tr><td><code>%v</code></td><td>Any value in its default format</td><td><code>{42 coffee 3.5 true}</code></td></tr>
+    <tr><td><code>%+v</code></td><td>Structs with field names: the one to use in logs</td><td><code>{ID:42 Item:coffee …}</code></td></tr>
+    <tr><td><code>%#v</code></td><td>Go code you could paste into a program</td><td><code>main.Order{ID:42, …}</code></td></tr>
+    <tr><td><code>%T</code></td><td>The type</td><td><code>main.Order</code></td></tr>
+    <tr><td><code>%d</code> <code>%b</code> <code>%o</code> <code>%x</code></td><td>Integer in decimal, binary, octal, hex</td><td><code>255 11111111 377 ff</code></td></tr>
+    <tr><td><code>%c</code> <code>%U</code></td><td>A rune as a character, as a code point</td><td><code>G U+0047</code></td></tr>
+    <tr><td><code>%f</code> <code>%.2f</code> <code>%e</code> <code>%g</code></td><td>Float: decimal, 2 decimals, scientific, shortest</td><td><code>1234.57</code></td></tr>
+    <tr><td><code>%s</code> <code>%q</code></td><td>String as is, or quoted and escaped</td><td><code>"say \"hi\"\n"</code></td></tr>
+    <tr><td><code>%t</code></td><td>Boolean</td><td><code>true</code></td></tr>
+    <tr><td><code>%p</code></td><td>A pointer's address (differs on every run)</td><td><code>0xc000012345</code></td></tr>
+    <tr><td><code>%%</code></td><td>A literal percent sign</td><td><code>%</code></td></tr>
+  </table>
+  <p>Between the <code>%</code> and the verb go optional <b>flags</b>, a <b>width</b> and a <b>precision</b>: <code>%-8s</code> pads a string to 8 characters on the right, <code>%5.2f</code> rounds to two decimals and pads to five characters, and <code>%03d</code> pads an integer with zeros. The animation walks through one format string piece by piece.</p>
+  <aside class="hook"><p>A width like <code>%-8s</code> is a column on ruled paper: short values are padded with spaces, so the next column always starts in the same place. The minus sign pushes the text to the left side of its column.</p><p><b>Remember:</b> <code>%8s</code> pads on the left, <code>%-8s</code> on the right.</p></aside>
+
+  <h3>Reading input</h3>
+  <ul>
+    <li><b><code>fmt.Scan(&amp;a, &amp;b)</code></b> reads values separated by spaces <em>or newlines</em> into pointers. <code>Scanln</code> stops at the end of the line. <code>Sscanf</code> parses a string using a format. They're fine for small exercises, but they read word by word, so "New York" becomes two values.</li>
+    <li><b><code>bufio.Scanner</code></b> reads line by line (or word by word with <code>Split(bufio.ScanWords)</code>), strips <code>\n</code> and <code>\r\n</code>, and is what real programs use. Always check <code>sc.Err()</code> after the loop.</li>
+    <li><b><code>bufio.Reader.ReadString('\n')</code></b> keeps the line ending and has no line-length limit. Use it when you need either.</li>
+    <li><b><code>os.Args</code></b> holds the program path in <code>os.Args[0]</code> and the arguments after it. For real flags, use the <code>flag</code> package (Topic 50).</li>
+  </ul>
+
+  <aside class="js-note"><b>In JS →</b> <code>console.log(obj)</code> pretty-prints anything; Go's equivalent is <code>fmt.Printf("%+v\n", obj)</code>. Template literals like <code>`${a} and ${b}`</code> become <code>fmt.Sprintf("%v and %v", a, b)</code>. A <code>String()</code> method is Go's <code>toString()</code>. Reading input is closer to Node's <code>readline</code> than to <code>prompt()</code>: you wrap <code>os.Stdin</code> in a <code>bufio.Scanner</code> and loop over lines.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: how Printf fills a format string</h2>
+  <div class="anim" data-anim="fmt-verbs" aria-label="Animation of Printf reading a format string left to right, matching each verb to the next argument"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Logs, reports and a CSV importer</h3>
+    <ul>
+      <li><strong>Debug logs that say something:</strong> <code>log.Printf("payment failed: %v", p)</code> printed <code>{1042 0 USD}</code>, and nobody knew which field was zero. Switching to <code>%+v</code> printed <code>{OrderID:1042 Amount:0 Currency:USD}</code> and the missing amount was obvious. Structured logging (Topic 39) goes further, but <code>%+v</code> is the quick win.</li>
+      <li><strong>An end-of-day report:</strong> an admin CLI prints sales per product with <code>%-20s %6d %10.2f</code> so the columns line up in a terminal and in the email it sends. The same format string goes to <code>os.Stdout</code> and to a <code>bytes.Buffer</code> via <code>Fprintf</code>.</li>
+      <li><strong>Importing a customer file:</strong> a nightly job reads a 2 GB export line by line with <code>bufio.Scanner</code>, so memory stays flat. The first version crashed on one customer whose address field was 80 KB long, past the scanner's 64 KiB default. The fix was <code>sc.Buffer(…, 1&lt;&lt;20)</code>, plus checking <code>sc.Err()</code>, which the first version had silently skipped.</li>
+      <li><strong>Money that prints correctly everywhere:</strong> a <code>Money</code> type stored in cents got a <code>String()</code> method, so every log line, error and template shows <code>₹1299.50</code> instead of <code>129950</code>.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Every common verb, with its real output</h3>
+  <figure class="code" data-src="56-input-formatting/verbs/main.go"><pre><code class="language-go">// The fmt verbs you&#39;ll use every day, each printed with its real output.
+package main
+
+import &#34;fmt&#34;
+
+type Order struct {
+	ID    int
+	Item  string
+	Price float64
+	Paid  bool
+}
+
+func main() {
+	o := Order{ID: 42, Item: &#34;coffee&#34;, Price: 3.5, Paid: true}
+
+	fmt.Println(&#34;-- general&#34;)
+	fmt.Printf(&#34;%%v   %v\n&#34;, o)  // default format
+	fmt.Printf(&#34;%%+v  %+v\n&#34;, o) // with field names: best for logs and debugging
+	fmt.Printf(&#34;%%#v  %#v\n&#34;, o) // Go syntax: paste it back into code
+	fmt.Printf(&#34;%%T   %T\n&#34;, o)  // the type
+	fmt.Printf(&#34;%%%%   %%\n&#34;)    // a literal percent sign
+
+	fmt.Println(&#34;-- integers&#34;)
+	n := 255
+	fmt.Printf(&#34;%%d %d   %%b %b   %%o %o   %%x %x   %%X %X\n&#34;, n, n, n, n, n)
+	fmt.Printf(&#34;%%c %c   %%q %q   %%U %U\n&#34;, &#39;G&#39;, &#39;G&#39;, &#39;G&#39;) // a rune as a character, quoted, Unicode
+
+	fmt.Println(&#34;-- floats&#34;)
+	f := 1234.5678
+	fmt.Printf(&#34;%%f %f   %%.2f %.2f   %%e %e   %%g %g\n&#34;, f, f, f, f)
+
+	fmt.Println(&#34;-- strings and bools&#34;)
+	s := &#34;say \&#34;hi\&#34;\n&#34;
+	fmt.Printf(&#34;%%s %s&#34;, s)      // as is (the \n is printed)
+	fmt.Printf(&#34;%%q %q\n&#34;, s)    // quoted and escaped: shows hidden characters
+	fmt.Printf(&#34;%%x %x\n&#34;, &#34;Go&#34;) // hex bytes
+	fmt.Printf(&#34;%%t %t\n&#34;, o.Paid)
+
+	fmt.Println(&#34;-- slices, maps, pointers to structs, nil&#34;)
+	fmt.Printf(&#34;%v  %q\n&#34;, []string{&#34;a&#34;, &#34;b&#34;}, []string{&#34;a&#34;, &#34;b&#34;})
+	fmt.Printf(&#34;%v\n&#34;, map[string]int{&#34;b&#34;: 2, &#34;a&#34;: 1}) // maps print with sorted keys
+	fmt.Printf(&#34;%v\n&#34;, &amp;o)                             // &amp;{...}: fmt follows the pointer
+	var err error
+	fmt.Printf(&#34;%v\n&#34;, err)
+
+	fmt.Println(&#34;-- mistakes fmt reports instead of crashing&#34;)
+	// The formats are variables here so go vet doesn&#39;t stop the build;
+	// written as literals, vet flags every one (see the vet output below).
+	wrongType, missing, extra := &#34;%d\n&#34;, &#34;%d %d\n&#34;, &#34;%d\n&#34;
+	fmt.Printf(wrongType, &#34;seven&#34;)
+	fmt.Printf(missing, 1)
+	fmt.Printf(extra, 1, 2)
+	fmt.Println() // EXTRA is appended after the format, past its newline
+}
+</code></pre><pre class="output" data-run="56-input-formatting/verbs">-- general
+%v   {42 coffee 3.5 true}
+%+v  {ID:42 Item:coffee Price:3.5 Paid:true}
+%#v  main.Order{ID:42, Item:&#34;coffee&#34;, Price:3.5, Paid:true}
+%T   main.Order
+%%   %
+-- integers
+%d 255   %b 11111111   %o 377   %x ff   %X FF
+%c G   %q &#39;G&#39;   %U U+0047
+-- floats
+%f 1234.567800   %.2f 1234.57   %e 1.234568e+03   %g 1234.5678
+-- strings and bools
+%s say &#34;hi&#34;
+%q &#34;say \&#34;hi\&#34;\n&#34;
+%x 476f
+%t true
+-- slices, maps, pointers to structs, nil
+[a b]  [&#34;a&#34; &#34;b&#34;]
+map[a:1 b:2]
+&amp;{42 coffee 3.5 true}
+&lt;nil&gt;
+-- mistakes fmt reports instead of crashing
+%!d(string=seven)
+1 %!d(MISSING)
+1
+%!(EXTRA int=2)</pre></figure>
+  <p>The last three lines are what fmt prints when a verb and its argument don't match: it never crashes, it prints a <code>%!</code> message. Written with literal format strings, the same mistakes are caught before the program runs. This is the real output of <code>go vet</code> on <code>56-input-formatting/testdata/badverbs</code>:</p>
+  <pre class="output">main.go:7:14: fmt.Printf format %d has arg "seven" of wrong type string
+main.go:8:17: fmt.Printf format %d reads arg #2, but call has 1 arg
+main.go:9:2: fmt.Printf call needs 1 arg but has 2 args
+main.go:10:14: fmt.Printf format %! has unknown verb !</pre>
+
+  <h3>Width, precision and lining up columns</h3>
+  <figure class="code" data-src="56-input-formatting/width/main.go"><pre><code class="language-go">// Width, precision and flags: lining up columns in CLI output and reports.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;os&#34;
+)
+
+type line struct {
+	item  string
+	qty   int
+	price float64
+}
+
+func main() {
+	fmt.Printf(&#34;[%5d]  [%-5d]  [%05d]  [%+d]\n&#34;, 42, 42, 42, 42) // width 5, left-align, zero-pad, always sign
+	fmt.Printf(&#34;[%8.2f]  [%-8.2f]  [%.0f]\n&#34;, 3.14159, 3.14159, 2.5)
+	fmt.Printf(&#34;[%10s]  [%-10s]  [%.3s]\n&#34;, &#34;go&#34;, &#34;go&#34;, &#34;gopher&#34;) // %.3s cuts to 3 characters
+	fmt.Printf(&#34;[%*d]\n&#34;, 6, 7)                                   // width from an argument
+
+	lines := []line{{&#34;Espresso&#34;, 2, 2.80}, {&#34;Croissant&#34;, 1, 3.25}, {&#34;Orange juice&#34;, 3, 4.10}}
+	fmt.Println()
+	fmt.Printf(&#34;%-14s %3s %8s\n&#34;, &#34;ITEM&#34;, &#34;QTY&#34;, &#34;TOTAL&#34;)
+	var sum float64
+	for _, l := range lines {
+		t := float64(l.qty) * l.price
+		sum += t
+		fmt.Printf(&#34;%-14s %3d %8.2f\n&#34;, l.item, l.qty, t)
+	}
+	fmt.Printf(&#34;%-14s %3s %8.2f\n&#34;, &#34;TOTAL&#34;, &#34;&#34;, sum)
+
+	// The three families: Print to stdout, Sprint to a string, Fprint to any io.Writer.
+	label := fmt.Sprintf(&#34;order-%04d&#34;, 7)
+	fmt.Fprintln(os.Stdout, &#34;\nSprintf built:&#34;, label)
+	// fmt.Fprintln(os.Stderr, &#34;error: ...&#34;) is how CLIs print errors.
+	fmt.Print(&#34;Print &#34;, &#34;adds spaces only between &#34;, 1, 2, &#34; non-strings\n&#34;)
+	fmt.Println(&#34;Println&#34;, &#34;always&#34;, &#34;adds&#34;, &#34;spaces&#34;, 1, 2)
+}
+</code></pre><pre class="output" data-run="56-input-formatting/width">[   42]  [42   ]  [00042]  [+42]
+[    3.14]  [3.14    ]  [2]
+[        go]  [go        ]  [gop]
+[     7]
+
+ITEM           QTY    TOTAL
+Espresso         2     5.60
+Croissant        1     3.25
+Orange juice     3    12.30
+TOTAL                 21.15
+
+Sprintf built: order-0007
+Print adds spaces only between 1 2 non-strings
+Println always adds spaces 1 2</pre></figure>
+
+  <h3>Making your own types print well: String()</h3>
+  <figure class="code" data-src="56-input-formatting/stringer/main.go"><pre><code class="language-go">// Give a type a String method and every fmt verb that prints values (%v, %s,
+// Println) uses it. GoString controls %#v. Watch the recursion trap.
+package main
+
+import &#34;fmt&#34;
+
+type Money int64 // cents
+
+func (m Money) String() string { return fmt.Sprintf(&#34;₹%d.%02d&#34;, m/100, m%100) }
+
+type Status int
+
+const (
+	Pending Status = iota
+	Paid
+	Refunded
+)
+
+func (s Status) String() string {
+	switch s {
+	case Pending:
+		return &#34;pending&#34;
+	case Paid:
+		return &#34;paid&#34;
+	case Refunded:
+		return &#34;refunded&#34;
+	}
+	return fmt.Sprintf(&#34;Status(%d)&#34;, int(s)) // int(s): avoids calling String again
+}
+
+type Invoice struct {
+	ID     int
+	Total  Money
+	Status Status
+}
+
+func main() {
+	inv := Invoice{ID: 7, Total: 129950, Status: Paid}
+	fmt.Println(inv.Total, inv.Status)
+	fmt.Printf(&#34;%v\n%+v\n&#34;, inv, inv) // String is used inside structs too
+	fmt.Printf(&#34;%d %s\n&#34;, inv.Status, Status(9))
+
+	// The trap: inside String, fmt.Sprintf(&#34;%v&#34;, s) calls String again,
+	// forever, until the stack overflows. Convert to the underlying type first:
+	//   func (s Status) String() string { return fmt.Sprintf(&#34;%v&#34;, s) }      // infinite recursion
+	//   func (s Status) String() string { return fmt.Sprintf(&#34;%d&#34;, int(s)) } // fine
+}
+</code></pre><pre class="output" data-run="56-input-formatting/stringer">₹1299.50 paid
+{7 ₹1299.50 paid}
+{ID:7 Total:₹1299.50 Status:paid}
+1 Status(9)</pre></figure>
+  <p>Any type with a <code>String() string</code> method satisfies <code>fmt.Stringer</code>, and fmt calls it for <code>%v</code>, <code>%s</code> and <code>Println</code>, even for fields inside a struct. <code>%d</code> still prints the number. Error types work the same way through their <code>Error()</code> method.</p>
+
+  <h3>Reading values with Scan</h3>
+  <figure class="code" data-src="56-input-formatting/scan/main.go"><pre><code class="language-go">// Reading typed values with fmt.Scan and friends. A strings.Reader stands in
+// for the keyboard so the output is repeatable; in a real program read from
+// os.Stdin instead (fmt.Scan itself reads os.Stdin).
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+)
+
+func main() {
+	// Fscan reads space- or newline-separated values into pointers.
+	in := strings.NewReader(&#34;Asha 31\n4.5\n&#34;)
+	var name string
+	var age int
+	var rating float64
+	n, err := fmt.Fscan(in, &amp;name, &amp;age, &amp;rating) // newlines count as spaces
+	fmt.Println(n, err, name, age, rating)
+
+	// Fscanln stops at the end of the line: fewer values than pointers is an error.
+	in = strings.NewReader(&#34;Ravi\n28\n&#34;)
+	n, err = fmt.Fscanln(in, &amp;name, &amp;age)
+	fmt.Println(n, err)
+
+	// A value that doesn&#39;t parse: the error says what went wrong.
+	in = strings.NewReader(&#34;Zoe thirty\n&#34;)
+	n, err = fmt.Fscan(in, &amp;name, &amp;age)
+	fmt.Println(n, err)
+
+	// Sscanf parses a string with a format, like a tiny parser.
+	var w, h int
+	n, err = fmt.Sscanf(&#34;1920x1080&#34;, &#34;%dx%d&#34;, &amp;w, &amp;h)
+	fmt.Println(n, err, w, h)
+
+	// Scan reads words, not lines: &#34;New York&#34; becomes two values.
+	in = strings.NewReader(&#34;New York\n&#34;)
+	var city string
+	fmt.Fscan(in, &amp;city)
+	fmt.Printf(&#34;city=%q (the rest of the line is still unread)\n&#34;, city)
+}
+</code></pre><pre class="output" data-run="56-input-formatting/scan">3 &lt;nil&gt; Asha 31 4.5
+1 unexpected newline
+1 expected integer
+2 &lt;nil&gt; 1920 1080
+city=&#34;New&#34; (the rest of the line is still unread)</pre></figure>
+
+  <h3>Reading lines and words</h3>
+  <figure class="code" data-src="56-input-formatting/lines/main.go"><pre><code class="language-go">// Reading whole lines: bufio.Scanner for most programs, bufio.Reader when you
+// need the line ending or very long lines. strings.Reader stands in for
+// os.Stdin so the output is repeatable.
+package main
+
+import (
+	&#34;bufio&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;strings&#34;
+)
+
+const input = &#34;New York\r\n  spaced out  \n\nlast line without newline&#34;
+
+func main() {
+	fmt.Println(&#34;-- bufio.Scanner (lines)&#34;)
+	sc := bufio.NewScanner(strings.NewReader(input)) // os.Stdin in a real program
+	for i := 1; sc.Scan(); i++ {
+		fmt.Printf(&#34;%d: %q\n&#34;, i, sc.Text()) // \n and \r\n are stripped
+	}
+	if err := sc.Err(); err != nil { // always check: Scan returns false on errors too
+		fmt.Println(&#34;error:&#34;, err)
+	}
+
+	fmt.Println(&#34;-- bufio.Scanner (words)&#34;)
+	sc = bufio.NewScanner(strings.NewReader(&#34;go is  fun\nreally&#34;))
+	sc.Split(bufio.ScanWords)
+	var words []string
+	for sc.Scan() {
+		words = append(words, sc.Text())
+	}
+	fmt.Printf(&#34;%q\n&#34;, words)
+
+	fmt.Println(&#34;-- bufio.Reader.ReadString&#34;)
+	r := bufio.NewReader(strings.NewReader(input))
+	for {
+		line, err := r.ReadString(&#39;\n&#39;) // keeps the delimiter
+		if line != &#34;&#34; {
+			fmt.Printf(&#34;%q -&gt; trimmed %q\n&#34;, line, strings.TrimRight(line, &#34;\r\n&#34;))
+		}
+		if err == io.EOF {
+			break // the last line may arrive together with io.EOF
+		}
+	}
+
+	fmt.Println(&#34;-- a line longer than the Scanner&#39;s 64 KiB default&#34;)
+	long := strings.Repeat(&#34;x&#34;, 70_000)
+	sc = bufio.NewScanner(strings.NewReader(long))
+	for sc.Scan() {
+	}
+	fmt.Println(&#34;default buffer:&#34;, sc.Err())
+	sc = bufio.NewScanner(strings.NewReader(long))
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024) // allow lines up to 1 MiB
+	for sc.Scan() {
+		fmt.Println(&#34;with Buffer(...): read&#34;, len(sc.Text()), &#34;bytes&#34;)
+	}
+}
+</code></pre><pre class="output" data-run="56-input-formatting/lines">-- bufio.Scanner (lines)
+1: &#34;New York&#34;
+2: &#34;  spaced out  &#34;
+3: &#34;&#34;
+4: &#34;last line without newline&#34;
+-- bufio.Scanner (words)
+[&#34;go&#34; &#34;is&#34; &#34;fun&#34; &#34;really&#34;]
+-- bufio.Reader.ReadString
+&#34;New York\r\n&#34; -&gt; trimmed &#34;New York&#34;
+&#34;  spaced out  \n&#34; -&gt; trimmed &#34;  spaced out  &#34;
+&#34;\n&#34; -&gt; trimmed &#34;&#34;
+&#34;last line without newline&#34; -&gt; trimmed &#34;last line without newline&#34;
+-- a line longer than the Scanner&#39;s 64 KiB default
+default buffer: bufio.Scanner: token too long
+with Buffer(...): read 70000 bytes</pre></figure>
+  <p>To read from the keyboard, pass <code>os.Stdin</code> instead of the <code>strings.Reader</code>. To read a file, pass the <code>*os.File</code> from <code>os.Open</code> (Topic 51). Because all three are <code>io.Reader</code>s, the same loop works for each, and tests can feed it a string.</p>
+
+  <h3>Command-line arguments</h3>
+  <figure class="code" data-src="56-input-formatting/args/main.go"><pre><code class="language-go">// os.Args holds the program name and its arguments. main passes them to run,
+// which is what tests call; here main calls it with a fixed list so the
+// output is repeatable (go run . greet Asha --shout).
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;os&#34;
+	&#34;strings&#34;
+)
+
+func main() {
+	// In a real program: os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	for _, args := range [][]string{{&#34;greet&#34;, &#34;Asha&#34;, &#34;--shout&#34;}, {&#34;greet&#34;}, {}} {
+		fmt.Println(strings.TrimSpace(&#34;$ app &#34; + strings.Join(args, &#34; &#34;)))
+		code := run(args, os.Stdout, os.Stdout) // stderr shown inline for the demo
+		fmt.Println(&#34;exit code&#34;, code)
+	}
+	_ = os.Args // os.Args[0] is the program path; os.Args[1:] are the arguments
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) &lt; 2 || args[0] != &#34;greet&#34; {
+		fmt.Fprintln(stderr, &#34;usage: app greet NAME [--shout]&#34;)
+		return 2 // 2 is the usual exit code for bad usage
+	}
+	msg := &#34;hello, &#34; + args[1]
+	if len(args) &gt; 2 &amp;&amp; args[2] == &#34;--shout&#34; {
+		msg = strings.ToUpper(msg) + &#34;!&#34;
+	}
+	fmt.Fprintln(stdout, msg)
+	return 0
+}
+</code></pre><pre class="output" data-run="56-input-formatting/args">$ app greet Asha --shout
+HELLO, ASHA!
+exit code 0
+$ app greet
+usage: app greet NAME [--shout]
+exit code 2
+$ app
+usage: app greet NAME [--shout]
+exit code 2</pre></figure>
+  <p>Putting the logic in <code>run(args, stdout, stderr) int</code> instead of <code>main</code> means a test can call it with any arguments and check the output and exit code. The capstone CLI in Topic 50 is built exactly this way.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <ul>
+    <li><b>Printf doesn't add a newline.</b> Forget the <code>\n</code> and the next output joins the same line. Println does add one, but it doesn't take a format: <code>fmt.Println("%d", 5)</code> prints <code>%d 5</code>.</li>
+    <li><b>Infinite recursion in String().</b> Inside <code>func (s Status) String() string</code>, calling <code>fmt.Sprintf("%v", s)</code> calls <code>String</code> again, forever. Convert first: <code>fmt.Sprintf("%d", int(s))</code>.</li>
+    <li><b>Pointer vs value receivers for String.</b> If <code>String</code> has a pointer receiver, <code>fmt.Println(v)</code> with a plain value won't use it; only <code>&amp;v</code> will. Use a value receiver for String unless the type is large.</li>
+    <li><b>Rounding goes to the even number on a tie ("half to even").</b> <code>%.0f</code> of <code>2.5</code> prints <code>2</code>, and of <code>3.5</code> prints <code>4</code>. Don't format money with floats: store cents in an integer (see the Money type above).</li>
+    <li><b>Scan treats newlines as spaces.</b> <code>fmt.Scan</code> happily reads values across several lines, and reads one word at a time. For whole lines, use <code>bufio.Scanner</code>.</li>
+    <li><b>Ignoring <code>sc.Err()</code>.</b> <code>Scan()</code> returns false both at the end of input and on an error (like "token too long"). Without the check, a failed import looks like a short file.</li>
+    <li><b>Mixing fmt.Scan and a bufio reader on the same stdin.</b> Both buffer input, so one can swallow data the other expected. Pick one reader per input stream.</li>
+    <li><b>Windows line endings.</b> <code>ReadString('\n')</code> keeps <code>\r\n</code>. Trim with <code>strings.TrimRight(line, "\r\n")</code>, or use Scanner, which strips both.</li>
+    <li><b>Printing in hot paths.</b> fmt looks up types while running (reflection), so <code>Sprintf("%d", n)</code> is much slower than <code>strconv.Itoa(n)</code>. That only matters in tight loops (Topic 49); for normal code, readability wins.</li>
+  </ul>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Print a receipt for a cart. <code>fmt.Fprintf</code> writes into a <code>strings.Builder</code> instead of the screen, and the widths put every amount in one column. The receipt also shows how much of the total is GST, using <code>gstPart</code> from Topic 5.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/receipt.go</code>:
+      <figure class="code" data-src="shop/part-01b/cmd/dukaan/receipt.go"><pre><code class="language-go">package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+)
+
+// formatReceipt prints the cart as a receipt with lined-up columns.
+// %-8s pads a string on the right to 8 characters, %3d pads a number on
+// the left to 3, and %10s pads the amount so every ₹ sits in one column.
+func formatReceipt(items []lineItem, prices map[string]paise) (string, error) {
+	var b strings.Builder
+	var total paise
+	for _, it := range items {
+		price, ok := prices[it.sku]
+		if !ok {
+			return &#34;&#34;, fmt.Errorf(&#34;no price for %s&#34;, it.sku)
+		}
+		line, err := lineTotal(price, it.qty)
+		if err != nil {
+			return &#34;&#34;, fmt.Errorf(&#34;%s: %w&#34;, it.sku, err)
+		}
+		total += line
+		fmt.Fprintf(&amp;b, &#34;%-8s %3d x %9s = %10s\n&#34;, it.sku, it.qty, formatINR(price), formatINR(line))
+	}
+	b.WriteString(strings.Repeat(&#34;-&#34;, 37) + &#34;\n&#34;)
+	fmt.Fprintf(&amp;b, &#34;%-27s%10s\n&#34;, &#34;Total&#34;, formatINR(total))
+	fmt.Fprintf(&amp;b, &#34;%-27s%10s\n&#34;, fmt.Sprintf(&#34;  includes GST (%d%%)&#34;, gstPercent), formatINR(gstPart(total, gstPercent)))
+	return b.String(), nil
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/receipt_test.go</code>. The expected receipt is written out in full, so any change to the layout shows up as a failing test:
+      <figure class="code" data-src="shop/part-01b/cmd/dukaan/receipt_test.go"><pre><code class="language-go">package main
+
+import &#34;testing&#34;
+
+func TestFormatReceipt(t *testing.T) {
+	items := []lineItem{{&#34;TEA-01&#34;, 2}, {&#34;MUG-02&#34;, 1}}
+	prices := map[string]paise{&#34;TEA-01&#34;: 25000, &#34;MUG-02&#34;: 19900}
+	got, err := formatReceipt(items, prices)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &#34;&#34; +
+		&#34;TEA-01     2 x   ₹250.00 =    ₹500.00\n&#34; +
+		&#34;MUG-02     1 x   ₹199.00 =    ₹199.00\n&#34; +
+		&#34;-------------------------------------\n&#34; +
+		&#34;Total                         ₹699.00\n&#34; +
+		&#34;  includes GST (18%)          ₹106.63\n&#34;
+	if got != want {
+		t.Errorf(&#34;receipt:\n%s\nwant:\n%s&#34;, got, want)
+	}
+	if _, err := formatReceipt([]lineItem{{&#34;NOPE-1&#34;, 1}}, prices); err == nil {
+		t.Error(&#34;unknown SKU: want an error&#34;)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01b/cmd/dukaan" data-test-run="TestFormatReceipt">=== RUN   TestFormatReceipt
+--- PASS: TestFormatReceipt
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01b</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What's the difference between <code>%v</code>, <code>%+v</code> and <code>%#v</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>%v</code> prints just the values, <code>%+v</code> adds field names, and <code>%#v</code> prints Go code including the type.</p>
+    <p><code>%v</code> prints the default format: a struct shows just its values, like <code>{42 coffee}</code>. <code>%+v</code> adds field names, <code>{ID:42 Item:coffee}</code>, which is what you want in logs. <code>%#v</code> prints Go syntax including the type, <code>main.Order{ID:42, Item:"coffee"}</code>, useful when debugging or generating test fixtures. <code>%T</code> prints only the type.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between <code>Println</code>, <code>Printf</code>, <code>Sprintf</code> and <code>Fprintf</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>Println</code> prints with spaces and a newline; <code>Printf</code> uses a format; <code>Sprintf</code> returns a string; <code>Fprintf</code> writes to any <code>io.Writer</code>.</p>
+    <p><code>Println</code> prints its arguments separated by spaces with a newline. <code>Printf</code> prints according to a format string and adds nothing extra. <code>Sprintf</code> formats the same way but returns a string instead of printing. <code>Fprintf</code> writes to any <code>io.Writer</code>, such as a file, an HTTP response, or <code>os.Stderr</code> for error messages.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you read a line of input from the user in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> wrap <code>os.Stdin</code> in a <code>bufio.Scanner</code>, call <code>Scan()</code>, then <code>Text()</code>.</p>
+    <p>Wrap <code>os.Stdin</code> in a <code>bufio.Scanner</code> and call <code>Scan()</code>, then <code>Text()</code> for the line without its newline, and check <code>Err()</code> afterwards. <code>fmt.Scan</code> also reads input, but it splits on spaces and newlines, so it reads words rather than lines. For a single line with spaces in it, the scanner is the right tool.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What does <code>%05.1f</code> print for <code>3.14159</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>003.1</code>.</p>
+    <p><code>003.1</code>. The precision <code>.1</code> rounds to one decimal, giving <code>3.1</code> (three characters), and the width 5 with the <code>0</code> flag pads it to five characters with leading zeros.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you make a custom type print nicely with fmt?</summary><div class="answer">
+    <p><b>Short answer:</b> give it a <code>String() string</code> method.</p>
+    <p>Implement <code>String() string</code>, which makes it a <code>fmt.Stringer</code>. fmt calls it for <code>%v</code>, <code>%s</code> and the Print functions, including when the value is a field of a struct. Errors use <code>Error()</code> the same way. <code>GoString()</code> controls <code>%#v</code>, and implementing <code>fmt.Formatter</code> gives full control of every verb. Two traps: calling <code>Sprintf("%v", s)</code> inside <code>String</code> recurses forever, and a pointer-receiver <code>String</code> is ignored when you print a plain value.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why does <code>fmt.Println("%d", 5)</code> print <code>%d 5</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>Println</code> doesn't read format strings, so it prints <code>"%d"</code> as plain text.</p>
+    <p>Println doesn't interpret format strings. It prints each argument with its default format, separated by spaces, so the string <code>"%d"</code> is printed literally. You need <code>Printf("%d\n", 5)</code>. <code>go vet</code> flags this mistake ("Println call has possible Printf formatting directive").</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What happens when a Printf argument doesn't match its verb?</summary><div class="answer">
+    <p><b>Short answer:</b> it doesn't crash; it prints a <code>%!</code> message in the output instead.</p>
+    <p>fmt doesn't panic. It prints a diagnostic in the output: <code>%!d(string=seven)</code> for a wrong type, <code>%!d(MISSING)</code> for a missing argument, and <code>%!(EXTRA int=2)</code> for an extra one. Because these end up in logs instead of failing loudly, teams rely on <code>go vet</code>, which checks format strings against their arguments at build time, and run it in CI.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you read a very large file line by line without running out of memory?</summary><div class="answer">
+    <p><b>Short answer:</b> loop over a <code>bufio.Scanner</code>, so only one line is in memory at a time, and check <code>sc.Err()</code>.</p>
+    <p>Open it and loop over a <code>bufio.Scanner</code>: only the current line and a small buffer are in memory, so a 10 GB file uses a few kilobytes. Check <code>sc.Err()</code> after the loop, because <code>Scan</code> also returns false on errors. If lines can exceed 64 KiB, raise the limit with <code>sc.Buffer(make([]byte, 0, 64*1024), maxLine)</code>, or use <code>bufio.Reader.ReadString</code> or <code>ReadLine</code>, which have no fixed limit.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Why might <code>fmt.Sprintf</code> show up in a CPU profile, and what would you use instead?</summary><div class="answer">
+    <p><b>Short answer:</b> fmt works out the format at run time and usually allocates memory; in busy loops, use <code>strconv</code> or a <code>strings.Builder</code>.</p>
+    <p>fmt parses the format string at runtime and looks at each argument's type while running (reflection). So each call costs more and usually allocates memory: the arguments move to the heap when wrapped in <code>any</code>, and the result is a new string. In a hot path (building cache keys per request, serializing millions of rows) that adds up. Alternatives are <code>strconv.Itoa</code> or <code>strconv.AppendInt</code> for numbers, <code>strings.Builder</code> or a reused byte buffer for concatenation, and plain <code>+</code> for two or three strings. Measure first with a benchmark and <code>-benchmem</code> (Topics 32 and 49), because for most code the readability of Sprintf is worth it.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you design a CLI so its argument handling and output are testable?</summary><div class="answer">
+    <p><b>Short answer:</b> keep <code>main</code> tiny and put the logic in <code>run(args, stdin, stdout, stderr) int</code>, which tests can call directly.</p>
+    <p>Keep <code>main</code> tiny: it calls <code>os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))</code>. All logic lives in <code>run</code>, which takes the arguments and the streams as parameters and returns an exit code. Tests call <code>run</code> with a slice of strings, a <code>strings.Reader</code> for input and <code>bytes.Buffer</code>s for output, then assert on the text and the code (0 for success, 1 for failure, 2 for bad usage). Nothing touches the real terminal or process. If it reads environment variables, pass a <code>getenv func(string) string</code> too. Topic 50's link-shortener CLI follows this pattern.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>A program reads stdin with <code>fmt.Scan</code> for a number and then <code>bufio.Scanner</code> for the following lines, and some lines go missing. Why?</summary><div class="answer">
+    <p><b>Short answer:</b> both readers keep their own buffer, so data one reader has already pulled in is invisible to the other.</p>
+    <p>Both readers buffer. <code>fmt.Scan</code> on <code>os.Stdin</code> reads only what it needs, but a <code>bufio.Scanner</code> or <code>bufio.Reader</code> pulls a whole chunk (4 KiB or more) into its own buffer. When you mix readers, or create a new <code>bufio.Reader</code> on the same stream in a loop, data that one buffered is invisible to the other. And after <code>fmt.Scan</code> reads the number, the newline after it is still unread, so the next line read is empty. The fix is to use one buffered reader for the whole stream and parse everything from it, for example scanning lines and converting with <code>strconv.Atoi</code>.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Print writes to stdout, Sprint returns a string, Fprint writes to any <code>io.Writer</code>. Only Println adds spaces and a newline for you.</li>
+    <li><code>%v</code> for anything, <code>%+v</code> for structs in logs, <code>%T</code> for types, <code>%q</code> to see hidden characters. Width, precision and flags line up columns.</li>
+    <li>A <code>String()</code> method controls how your type prints. Don't call <code>%v</code> on the receiver inside it.</li>
+    <li>Wrong verbs print <code>%!</code> messages instead of crashing; <code>go vet</code> catches them first.</li>
+    <li>Read lines with <code>bufio.Scanner</code> and check <code>Err()</code>. <code>fmt.Scan</code> reads words. Raise <code>Buffer</code> for long lines.</li>
+    <li><code>os.Args[1:]</code> are the arguments. Put the logic in a testable <code>run</code> function.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex15">Format a receipt</a>, <a href="../practice.html#ex16">Read numbers from input</a></p>
+</section>
+</main>
+</body>
+</html>

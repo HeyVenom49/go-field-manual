@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory: Stack, Heap &amp; Escape Analysis · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/stack-heap.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="28-memory">
+<main class="topic">
+<header>
+  <p class="kicker">Part 5, topic 28</p>
+  <h1>Memory: Stack, Heap &amp; Escape Analysis</h1>
+  <p class="lede">The Go compiler decides, when it builds your program, where each value will live. Knowing why something "escapes to the heap" explains memory profiles, how hard the garbage collector has to work, and why returning a pointer to a local variable is perfectly safe.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p>A program keeps values in two kinds of memory. The <strong>stack</strong> holds each function call's local variables. The <strong>heap</strong> holds values that need to live longer.</p>
+  <aside class="hook"><p>The stack is a notepad on your desk: you scribble on it while working on one task and tear the page off when you're done, for free. The heap is a shared storeroom: anything can go there and stay as long as someone needs it, but someone (the garbage collector) has to walk around clearing it out.</p><p><b>Remember:</b> Stack is free and short-lived; heap lasts but costs GC work.</p></aside>
+  <table>
+    <tr><th></th><th>Stack</th><th>Heap</th></tr>
+    <tr><td>Belongs to</td><td>One goroutine (each has its own)</td><td>The whole program</td></tr>
+    <tr><td>Getting memory</td><td>Move a pointer along, almost free</td><td>A call to the memory allocator (sorted by size, with a cache per processor)</td></tr>
+    <tr><td>Freeing memory</td><td>Automatic when the function returns</td><td>By the garbage collector (GC), later</td></tr>
+    <tr><td>Size</td><td>Starts small (a few KB) and grows by being copied to a bigger space</td><td>Limited by RAM (and <code>GOMEMLIMIT</code>)</td></tr>
+  </table>
+
+  <h3>Escape analysis</h3>
+  <p>You don't pick stack or heap: <code>new</code>, <code>&amp;T{}</code> and <code>make</code> don't mean "heap". The compiler checks whether a value could live past its function, or be shared in ways it can't follow. If it can't prove the value is safe on the stack, the value <strong>escapes</strong> to the heap. This check is called <strong>escape analysis</strong>. Common reasons a value escapes:</p>
+  <ul>
+    <li>Returning a pointer to a local variable (<code>return &amp;o</code>).</li>
+    <li>Storing a pointer in a global variable, a heap object, a channel, or a closure that lives past the call.</li>
+    <li>Turning it into an interface, when the function you pass it to might keep it (that's why <code>fmt.Println</code>'s arguments escape).</li>
+    <li>Values too big for the stack, or slices whose size isn't known when compiling (<code>make([]byte, n)</code> with a variable <code>n</code>, unless it's small and constant).</li>
+  </ul>
+  <p>See the compiler's decisions with <code>go build -gcflags=-m</code> (add <code>-m -m</code> to see the reasons). The exact results can change between Go versions as the compiler gets smarter.</p>
+  <aside class="hook"><p>A value "escapes" when it has to outlive the notepad page: you return a pointer to it, store it somewhere long-lived, or hand it to code that might keep it. The compiler decides, and <code>-gcflags=-m</code> lets you read its notes.</p><p><b>Remember:</b> If it might outlive the function, it goes to the heap.</p></aside>
+
+  <h3>Practical rules</h3>
+  <ul>
+    <li><strong>Write clear code first.</strong> Only reduce allocations where a profile shows they matter (Topic 32).</li>
+    <li>Make slices and maps the right size up front when you know it (<code>make([]T, 0, n)</code>), and use <code>strings.Builder</code> to build strings.</li>
+    <li>Small structs passed as values often need no heap memory at all. Pointers aren't automatically "faster".</li>
+    <li>Watch out for small sub-slices keeping huge arrays alive. Copy the small piece out.</li>
+  </ul>
+  <aside class="hook"><p>Don't tidy a room you never use. Measure first (a benchmark with <code>-benchmem</code>), and only cut allocations in code that runs often, like rendering every order's receipt.</p><p><b>Remember:</b> Measure, then cut allocations on hot paths only.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> V8 also has a stack and a garbage-collected heap, but you have almost no control: every object lives on the heap. Go is closer to C here. Structs are values that can sit directly on the stack or inside other structs, with no extra header per object. Unlike C, taking an address is always safe, because the compiler moves the value to the heap when it needs to.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: frames, escapes and the heap</h2>
+  <div class="anim" data-anim="stack-heap" aria-label="Animation of stack frames being pushed and popped, a value escaping to the heap through a returned pointer, and later becoming garbage"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Cutting garbage-collector time in a JSON-heavy API</h3>
+    <p>A pricing API serving 20,000 requests per second spent about 25% of its CPU in the garbage collector. An allocation profile (<code>go tool pprof -sample_index=alloc_space</code>) showed three hot spots. Response slices were built with <code>append</code> starting from zero capacity. Cache keys were built by joining strings with <code>+</code>. And a 16-byte ID slice stored in a map was keeping a 1 MB request buffer alive.</p>
+    <p>The fixes: size the slices up front, switch to <code>strings.Builder</code>, copy the ID out, and reuse encoder buffers with <code>sync.Pool</code>. Allocations per request dropped by 60%, and GC CPU fell to under 10%, with no change in behavior. <code>-gcflags=-m</code> confirmed which helpers no longer escaped.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>What escapes, and why</h3>
+  <figure class="code" data-src="28-memory/escape/main.go"><pre><code class="language-go">// Escape analysis: the compiler decides whether a value can live on the
+// goroutine&#39;s stack (cheap, freed on return) or must go to the heap (GC&#39;d).
+// See which: go build -gcflags=-m ./28-memory/escape
+package main
+
+import &#34;fmt&#34;
+
+type Order struct {
+	ID    int
+	Total int
+}
+
+// Stays on the stack: the value never outlives the call.
+func totalWithTax(o Order) int {
+	tax := o.Total * 18 / 100
+	return o.Total + tax
+}
+
+// Escapes: returning a pointer means the Order must outlive this frame.
+func newOrder(id, total int) *Order {
+	o := Order{ID: id, Total: total} // moved to heap
+	return &amp;o                        // perfectly safe in Go (no dangling pointer)
+}
+
+// Escapes: storing in a package-level variable keeps it alive.
+var lastOrder *Order
+
+func remember(o *Order) { lastOrder = o }
+
+func main() {
+	fmt.Println(&#34;with tax:&#34;, totalWithTax(Order{ID: 1, Total: 1000}))
+
+	o := newOrder(2, 2500)
+	remember(o)
+	fmt.Println(&#34;last order:&#34;, lastOrder.ID, lastOrder.Total)
+}
+</code></pre><pre class="output" data-run="28-memory/escape">with tax: 1180
+last order: 2 2500</pre></figure>
+  <p>Here's the compiler's own explanation, from a real run on Go 1.27.5 (trimmed to the interesting lines):</p>
+  <figure class="code"><pre><code class="language-sh">$ go build -gcflags=-m ./28-memory/escape
+28-memory/escape/main.go:14:6: can inline totalWithTax
+28-memory/escape/main.go:20:6: can inline newOrder
+28-memory/escape/main.go:21:2: moved to heap: o
+28-memory/escape/main.go:28:15: leaking param: o
+28-memory/escape/main.go:31:14: "with tax:" escapes to heap
+28-memory/escape/main.go:35:38: lastOrder.ID escapes to heap</code></pre></figure>
+  <ul>
+    <li><strong>Line 21, "moved to heap: o"</strong>: <code>newOrder</code> returns <code>&amp;o</code>.</li>
+    <li><strong>"leaking param: o"</strong>: <code>remember</code> stores its argument in a global variable, so whatever callers pass in must already be on the heap.</li>
+    <li><strong>"escapes to heap"</strong> on the <code>fmt.Println</code> arguments: they're turned into <code>any</code> (interfaces).</li>
+    <li><code>totalWithTax</code> has no escape lines. Its <code>Order</code> stays on the stack.</li>
+  </ul>
+
+  <h3>Counting allocations</h3>
+  <p><code>testing.AllocsPerRun</code> also works outside tests. In tests you'd use benchmarks with <code>b.ReportAllocs()</code> (Topic 32).</p>
+  <figure class="code" data-src="28-memory/allocs/main.go"><pre><code class="language-go">// Counting heap allocations with testing.AllocsPerRun. Fewer allocations
+// means less work for the garbage collector in hot paths.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strconv&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+var sink []int
+var sinkS string
+
+func main() {
+	growing := testing.AllocsPerRun(100, func() {
+		var ids []int // starts with no capacity: append reallocates as it grows
+		for i := range 1000 {
+			ids = append(ids, i)
+		}
+		sink = ids
+	})
+	prealloc := testing.AllocsPerRun(100, func() {
+		ids := make([]int, 0, 1000) // one allocation of the right size
+		for i := range 1000 {
+			ids = append(ids, i)
+		}
+		sink = ids
+	})
+	fmt.Println(&#34;append without capacity: several allocations:&#34;, growing &gt; 5)
+	fmt.Println(&#34;make with capacity:&#34;, prealloc, &#34;allocation&#34;)
+
+	concat := testing.AllocsPerRun(100, func() {
+		s := &#34;&#34;
+		for i := range 50 {
+			s += strconv.Itoa(i) + &#34;,&#34; // each += builds a new string
+		}
+		sinkS = s
+	})
+	builder := testing.AllocsPerRun(100, func() {
+		var b strings.Builder
+		b.Grow(256) // reserve once
+		for i := range 50 {
+			b.WriteString(strconv.Itoa(i))
+			b.WriteByte(&#39;,&#39;)
+		}
+		sinkS = b.String()
+	})
+	fmt.Println(&#34;string += in a loop: at least 50 allocations:&#34;, concat &gt;= 50)
+	fmt.Println(&#34;strings.Builder with Grow:&#34;, builder, &#34;allocation&#34;)
+}
+</code></pre><pre class="output" data-run="28-memory/allocs">append without capacity: several allocations: true
+make with capacity: 1 allocation
+string += in a loop: at least 50 allocations: true
+strings.Builder with Grow: 1 allocation</pre></figure>
+
+  <h3>A tiny slice keeping 10 MB alive</h3>
+  <figure class="code" data-src="28-memory/pinning/main.go"><pre><code class="language-go">// A small sub-slice keeps its whole backing array alive. If you keep a tiny
+// piece of a huge buffer, copy it out so the big array can be collected.
+package main
+
+import (
+	&#34;bytes&#34;
+	&#34;fmt&#34;
+	&#34;slices&#34;
+)
+
+func main() {
+	upload := bytes.Repeat([]byte(&#34;x&#34;), 10&lt;&lt;20) // a 10 MB request body
+	copy(upload, &#34;INV-2026-0042|...&#34;)
+
+	idView := upload[:13]               // shares the 10 MB array
+	idCopy := slices.Clone(upload[:13]) // its own 13-byte array
+	idStr := string(upload[:13])        // strings copy too
+
+	fmt.Printf(&#34;view: %q cap=%d bytes (pins 10 MB)\n&#34;, idView, cap(idView))
+	fmt.Printf(&#34;copy: %q cap=%d bytes\n&#34;, idCopy, cap(idCopy))
+	fmt.Printf(&#34;string: %q (independent of upload)\n&#34;, idStr)
+}
+</code></pre><pre class="output" data-run="28-memory/pinning">view: &#34;INV-2026-0042&#34; cap=10485760 bytes (pins 10 MB)
+copy: &#34;INV-2026-0042&#34; cap=16 bytes
+string: &#34;INV-2026-0042&#34; (independent of upload)</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>"Pointers are faster"</strong><p>Returning <code>*T</code> to avoid a copy often forces a heap allocation, plus GC work. Copying a small struct is usually cheaper. Measure before switching.</p></div>
+  <div class="gotcha"><strong>Thinking <code>new</code> means heap</strong><p><code>p := new(Order)</code>, used only inside the function, stays on the stack. Escape analysis decides, not the syntax.</p></div>
+  <div class="gotcha"><strong>Keeping big arrays alive</strong><p>Keeping <code>buf[:13]</code>, or a small piece of a big slice of pointers, keeps the whole array in memory. Use <code>slices.Clone</code>, <code>bytes.Clone</code> or <code>strings.Clone</code>.</p></div>
+  <div class="gotcha"><strong>Tiny optimizations without a profile</strong><p>Tuning allocations makes code harder to read. Only do it in code a profile has shown to be busy, guided by <code>pprof</code> and benchmarks.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Every order renders a receipt, so it's code that runs often. Measure how much memory it asks for, then cut that down. The receipt's text must stay exactly the same, and the Part 2 golden test proves it does.</p>
+  <ol class="build-files">
+    <li>Add <code>receipt/bench_test.go</code>: a 20-line order, a benchmark, and a test that counts allocations per call. Run it now and it fails: the Part 2 <code>Render</code> makes 136 allocations, mostly from <code>fmt</code> and from turning each amount into a new string. That's the number to beat:
+      <figure class="code" data-src="shop/part-05/receipt/bench_test.go"><pre><code class="language-go">package receipt
+
+import (
+	&#34;fmt&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// A big order: 20 lines, like a monthly grocery cart.
+func bigOrder() order.Order {
+	o := order.Order{ID: &#34;ord_42&#34;}
+	for i := range 20 {
+		o.Lines = append(o.Lines, order.Line{SKU: fmt.Sprintf(&#34;SKU-%02d&#34;, i), Qty: i + 1, Price: 12550})
+	}
+	return o
+}
+
+func BenchmarkRender(b *testing.B) {
+	o := bigOrder()
+	for b.Loop() { // Go 1.24+: runs the body enough times to time it
+		Render(o)
+	}
+}
+
+func TestRenderAllocs(t *testing.T) {
+	o := bigOrder()
+	n := testing.AllocsPerRun(100, func() { Render(o) })
+	t.Logf(&#34;allocations per Render: %.0f&#34;, n)
+	if n &gt; 1 { // was 136 before Topic 28; the one left is the builder&#39;s Grow
+		t.Errorf(&#34;Render made %.0f allocations, want at most 1&#34;, n)
+	}
+}
+</code></pre></figure></li>
+    <li>See the starting point. On my laptop it was 6527 ns/op, 4906 B/op and 136 allocs/op; your numbers will differ, but the allocation count won't:
+      <figure class="code"><pre><code class="language-sh">$ go test -run &#x27;^$&#x27; -bench Render -benchmem ./receipt</code></pre></figure></li>
+    <li>Create <code>money/append.go</code>: <code>Append</code> writes an amount onto a buffer you already have, instead of making a new string. Add <code>money/append_test.go</code> to prove it writes exactly what <code>String</code> does:
+      <figure class="code" data-src="shop/part-05/money/append.go"><pre><code class="language-go">package money
+
+import &#34;strconv&#34;
+
+// Append writes p the way String does (&#34;₹12.50&#34;) onto the end of dst and
+// returns the longer slice. Passing a buffer you already have avoids a
+// new string for every amount, which matters on hot paths like receipts.
+func (p Paise) Append(dst []byte) []byte {
+	if p &lt; 0 {
+		dst = append(dst, &#39;-&#39;)
+		p = -p
+	}
+	dst = append(dst, &#34;₹&#34;...)
+	dst = strconv.AppendInt(dst, int64(p)/100, 10)
+	dst = append(dst, &#39;.&#39;)
+	if p%100 &lt; 10 {
+		dst = append(dst, &#39;0&#39;)
+	}
+	return strconv.AppendInt(dst, int64(p)%100, 10)
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-05/money/append_test.go"><pre><code class="language-go">package money
+
+import &#34;testing&#34;
+
+func TestAppendMatchesString(t *testing.T) {
+	for _, p := range []Paise{0, 5, 1250, 25000, -1250, 123456789} {
+		if got := string(p.Append(nil)); got != p.String() {
+			t.Errorf(&#34;Append(%d) = %q, want %q&#34;, int64(p), got, p.String())
+		}
+	}
+	buf := []byte(&#34;Total: &#34;)
+	if got := string(Paise(69900).Append(buf)); got != &#34;Total: ₹699.00&#34; {
+		t.Errorf(&#34;Append keeps what&#39;s in dst: got %q&#34;, got)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-05/money" data-test-run="TestAppendMatchesString">=== RUN   TestAppendMatchesString
+--- PASS: TestAppendMatchesString
+PASS
+ok  	github.com/you/dukaan/money</pre></figure></li>
+    <li>Replace <code>receipt/receipt.go</code> with this version. It sizes the builder once, pads by hand, and writes each amount through a 32-byte buffer that stays on the stack:
+      <figure class="code" data-src="shop/part-05/receipt/receipt.go"><pre><code class="language-go">// Package receipt turns an order into text a customer can read.
+package receipt
+
+import (
+	&#34;strconv&#34;
+	&#34;strings&#34;
+	&#34;unicode/utf8&#34;
+
+	&#34;github.com/you/dukaan/money&#34;
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// lineWidth is how wide each receipt line is, in characters.
+const lineWidth = 37
+
+// Render prints an order as a receipt with the amounts in one column.
+//
+// It&#39;s written to allocate little, because every order renders one:
+// the builder is sized once up front, padding is written by hand instead
+// of through fmt (which turns every argument into an interface value that
+// may escape to the heap), and amounts are written through a small buffer
+// on the stack instead of becoming a new string each (Topic 28).
+func Render(o order.Order) string {
+	var b strings.Builder
+	b.Grow((len(o.Lines) + 4) * (lineWidth + 8)) // +8: &#34;₹&#34; is 3 bytes, and room to spare
+
+	b.WriteString(&#34;Order &#34;)
+	b.WriteString(o.ID)
+	b.WriteByte(&#39;\n&#39;)
+	for _, l := range o.Lines {
+		pad(&amp;b, l.SKU, 8, false)
+		b.WriteByte(&#39; &#39;)
+		pad(&amp;b, strconv.Itoa(l.Qty), 3, true)
+		b.WriteString(&#34; x &#34;)
+		padMoney(&amp;b, l.Price, 9)
+		b.WriteString(&#34; = &#34;)
+		padMoney(&amp;b, l.Price*money.Paise(l.Qty), 10)
+		b.WriteByte(&#39;\n&#39;)
+	}
+	total := o.Sum()
+	b.WriteString(strings.Repeat(&#34;-&#34;, lineWidth))
+	b.WriteByte(&#39;\n&#39;)
+	pad(&amp;b, &#34;Total&#34;, 27, false)
+	padMoney(&amp;b, total, 10)
+	b.WriteByte(&#39;\n&#39;)
+	pad(&amp;b, &#34;  includes GST (&#34;+strconv.Itoa(money.GSTPercent)+&#34;%)&#34;, 27, false)
+	padMoney(&amp;b, total.GSTPart(money.GSTPercent), 10)
+	b.WriteByte(&#39;\n&#39;)
+	return b.String()
+}
+
+// pad writes s padded with spaces to width characters (not bytes:
+// &#34;₹&#34; is one character but three bytes). right puts the spaces first.
+func pad(b *strings.Builder, s string, width int, right bool) {
+	n := width - utf8.RuneCountInString(s)
+	if right {
+		for range n {
+			b.WriteByte(&#39; &#39;)
+		}
+	}
+	b.WriteString(s)
+	if !right {
+		for range n {
+			b.WriteByte(&#39; &#39;)
+		}
+	}
+}
+
+// padMoney writes p right-aligned to width characters. buf lives on the
+// stack: Append fills it, and nothing keeps it after this call returns.
+func padMoney(b *strings.Builder, p money.Paise, width int) {
+	var buf [32]byte
+	s := p.Append(buf[:0])
+	for range width - utf8.RuneCount(s) {
+		b.WriteByte(&#39; &#39;)
+	}
+	b.Write(s)
+}
+</code></pre></figure></li>
+    <li>Run the receipt tests again. The golden test still passes, and the allocation test now passes too. The benchmark on my laptop went to 1350 ns/op, 1152 B/op and 1 allocs/op: five times faster, and one allocation instead of 136:
+      <figure class="code" data-src="shop/part-05/receipt/bench_test.go"><pre><code class="language-go">package receipt
+
+import (
+	&#34;fmt&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// A big order: 20 lines, like a monthly grocery cart.
+func bigOrder() order.Order {
+	o := order.Order{ID: &#34;ord_42&#34;}
+	for i := range 20 {
+		o.Lines = append(o.Lines, order.Line{SKU: fmt.Sprintf(&#34;SKU-%02d&#34;, i), Qty: i + 1, Price: 12550})
+	}
+	return o
+}
+
+func BenchmarkRender(b *testing.B) {
+	o := bigOrder()
+	for b.Loop() { // Go 1.24+: runs the body enough times to time it
+		Render(o)
+	}
+}
+
+func TestRenderAllocs(t *testing.T) {
+	o := bigOrder()
+	n := testing.AllocsPerRun(100, func() { Render(o) })
+	t.Logf(&#34;allocations per Render: %.0f&#34;, n)
+	if n &gt; 1 { // was 136 before Topic 28; the one left is the builder&#39;s Grow
+		t.Errorf(&#34;Render made %.0f allocations, want at most 1&#34;, n)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-05/receipt" data-test-run="TestRender|TestRenderAllocs">=== RUN   TestRenderAllocs
+    bench_test.go:29: allocations per Render: 1
+--- PASS: TestRenderAllocs
+=== RUN   TestRender
+--- PASS: TestRender
+PASS
+ok  	github.com/you/dukaan/receipt</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-05</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What's the difference between stack and heap memory in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> the stack holds each goroutine's local variables and is freed automatically when a function returns; the heap is shared and freed later by the garbage collector.</p>
+    <p>Each goroutine has its own stack for function frames: allocation is nearly free and memory is reclaimed automatically when a function returns. The heap is shared and holds values whose lifetime can't be bounded by a single call. Heap memory is reclaimed by the garbage collector, which costs CPU. The compiler decides placement through escape analysis, not the programmer.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Is it safe to return a pointer to a local variable in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> yes; the compiler sees the value is still needed and puts it on the heap.</p>
+    <p>Yes. Unlike C, escape analysis notices that the variable outlives the function and allocates it on the heap, and the garbage collector keeps it alive as long as it's referenced. There are no dangling pointers in safe Go.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is escape analysis?</summary><div class="answer">
+    <p><b>Short answer:</b> the compiler's check of whether a value could outlive its function; if it might, the value goes on the heap.</p>
+    <p>A compile-time analysis that determines whether a value's lifetime is confined to its function. If the compiler can prove it is, the value goes on the stack. If the value might be referenced after the function returns (returned pointer, stored in a global or heap object, captured by a long-lived closure, passed via interface to code that may keep it), it "escapes" and is allocated on the heap. View it with <code>go build -gcflags=-m</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Name common causes of heap escapes.</summary><div class="answer">
+    <p><b>Short answer:</b> returning a pointer to a local, storing a pointer in a global or long-lived object, closures that outlive the call, and passing values as interfaces.</p>
+    <p>Returning pointers to locals. Storing pointers in globals, maps, slices or struct fields that live on the heap. Sending pointers on channels. Closures capturing variables when the closure outlives the frame (for example, started as a goroutine). Converting values to interfaces passed to functions the compiler can't see through (<code>fmt</code>, reflection). Slices or arrays of non-constant or large size. Calling methods through interfaces, which hinders analysis.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you reduce allocations in a hot path?</summary><div class="answer">
+    <p><b>Short answer:</b> measure first, then size slices and maps up front, use <code>strings.Builder</code>, reuse buffers, and avoid needless pointers and interfaces.</p>
+    <p>Profile first (<code>pprof</code> alloc profiles, benchmarks with <code>-benchmem</code>). Then: pre-size slices and maps, use <code>strings.Builder</code> or <code>bytes.Buffer</code> with <code>Grow</code>, reuse buffers (<code>sync.Pool</code>, or passing a buffer in), avoid unnecessary interface conversions and <code>fmt.Sprintf</code> in tight loops (<code>strconv</code> is cheaper), return small structs by value, and avoid <code>[]byte</code>↔<code>string</code> conversions where possible. Verify each change with benchmarks and <code>-gcflags=-m</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do goroutine stacks grow?</summary><div class="answer">
+    <p><b>Short answer:</b> they start small, and when one runs out of space it's copied to a new stack twice the size.</p>
+    <p>A goroutine starts with a small contiguous stack (a few KB). Function prologues check whether there's enough space. If not, the runtime allocates a new stack twice the size, copies the old frames over, and adjusts pointers into the stack. This is why goroutines are cheap to create, and why Go can afford millions of them. Stacks can also shrink during GC if mostly unused. The maximum stack size defaults to 1 GB on 64-bit systems, and exceeding it (runaway recursion) is a fatal "stack overflow".</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why can a small sub-slice cause high memory usage?</summary><div class="answer">
+    <p><b>Short answer:</b> the sub-slice shares the original's array, so the whole array stays in memory as long as the small slice is used.</p>
+    <p>A slice header points into a backing array, and the GC keeps the entire array alive while any slice references any part of it. Keeping <code>data[:16]</code> from a 10 MB buffer retains all 10 MB. The same goes for substrings of huge strings. Fix it by copying the needed part: <code>slices.Clone</code>, <code>bytes.Clone</code>, <code>strings.Clone</code>, or <code>append([]byte(nil), s...)</code>.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How does Go's heap allocator work?</summary><div class="answer">
+    <p><b>Short answer:</b> it sorts allocations into size classes and gives each processor its own cache of memory, so most allocations need no lock.</p>
+    <p>It's derived from TCMalloc. Small objects (up to 32 KB) are rounded up to one of about 70 size classes. Each P has an <code>mcache</code> holding spans per size class, so most allocations need no lock. When a span fills up, it gets a new one from the central <code>mcentral</code> for that class, which in turn gets pages from the global <code>mheap</code>. Large objects get dedicated spans directly from the heap. Spans are also split into pointer and no-pointer ("noscan") kinds, so the GC can skip scanning memory that contains no pointers. Very small pointer-free objects can be combined by a tiny allocator.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Value vs pointer receivers and fields: how do they affect memory and performance?</summary><div class="answer">
+    <p><b>Short answer:</b> values avoid heap allocations and keep data close together; pointers avoid copying big structs but give the GC more to track.</p>
+    <p>Values are copied but can stay on the stack and are laid out contiguously, which is cache-friendly. A <code>[]Order</code> is one allocation, while a <code>[]*Order</code> is one allocation per element plus pointer chasing and more GC scanning work. Pointers avoid copying large structs and allow mutation, but often force escapes. Guideline: use pointers for large structs, for mutation, and for types with identity (contain a mutex, or represent a resource); use values for small immutable data. Profile when it matters.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you investigate high memory usage in a Go service?</summary><div class="answer">
+    <p><b>Short answer:</b> look at memory metrics, take a heap profile with pprof, compare profiles over time, and check for goroutine leaks and big arrays kept alive.</p>
+    <p>Check whether it's live heap or garbage: <code>runtime/metrics</code> or <code>MemStats</code> (<code>HeapAlloc</code>, <code>HeapInuse</code>, <code>HeapReleased</code>), or GC traces with <code>GODEBUG=gctrace=1</code>. Take heap profiles from <code>/debug/pprof/heap</code>: <code>inuse_space</code> shows what's retained, and <code>alloc_space</code> shows churn. Compare two profiles over time (<code>-base</code>) to find growth. Look for unbounded caches and maps, leaked goroutines (Topic 27), sub-slices pinning buffers, and big <code>sync.Pool</code> buffers. Then tune <code>GOMEMLIMIT</code> or <code>GOGC</code> if the issue is GC pacing rather than retention (Topic 29).</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Stack: one per goroutine, almost free, cleaned up when a function returns. Heap: shared, and cleaned up by the garbage collector.</li>
+    <li>The compiler decides where values go with escape analysis. Check it with <code>-gcflags=-m</code>.</li>
+    <li>Values escape through returned pointers, globals, long-lived closures and interfaces.</li>
+    <li>Size things up front, use builders, copy small pieces out of big buffers, and measure before optimizing.</li>
+    <li>Goroutine stacks start small and grow by being copied, which is why goroutines are cheap.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

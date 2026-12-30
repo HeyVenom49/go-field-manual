@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go Field Manual: from zero to backend engineer</title>
+<meta name="description" content="An offline Go learning guide with animations, real backend examples, runnable code and interview questions for every topic.">
+<link rel="stylesheet" href="assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="assets/js/nav-data.js"></script>
+<script defer src="assets/js/search-index.js"></script>
+<script defer src="assets/js/highlight.js"></script>
+<script defer src="assets/js/stepper.js"></script>
+<script defer src="assets/js/search.js"></script>
+<script defer src="assets/js/core.js"></script>
+</head>
+<body>
+<main class="home">
+
+  <section class="hero">
+    <div>
+      <h1>Learn Go, from your first variable to running a backend.</h1>
+      <p>One guide to learn from, and to come back to whenever you need to get sharp again before an interview.</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="topics/01-setup.html">Start with topic 1</a>
+        <a class="btn" href="#how">How this guide works</a>
+      </div>
+    </div>
+    <figure class="hero-figure">
+      <svg viewBox="0 0 420 250" role="img" aria-label="Diagram: an HTTP request enters a Go server, a handler fans work out to goroutines that talk over a channel, and results come back from the database and cache.">
+        <defs>
+          <marker id="h-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--ink)"/></marker>
+          <marker id="h-ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--accent)"/></marker>
+        </defs>
+        <g style="font-family:var(--f-code);font-size:11px;fill:var(--ink)" text-anchor="middle" dominant-baseline="middle">
+          <rect x="4" y="100" width="56" height="40" rx="3" style="fill:var(--sheet);stroke:var(--ink);stroke-width:1.5"/>
+          <text x="32" y="120">client</text>
+          <line x1="60" y1="120" x2="118" y2="120" style="stroke:var(--ink);stroke-width:1.5" marker-end="url(#h-ah)"/>
+          <text x="89" y="108" style="font-size:8px;fill:var(--ink-2)">GET /orders</text>
+
+          <rect x="120" y="20" width="290" height="210" rx="4" style="fill:none;stroke:var(--ink);stroke-width:1.5;stroke-dasharray:5 4"/>
+          <text x="265" y="34" style="font-family:var(--f-head);font-size:12px;fill:var(--ink-2)">one Go binary</text>
+
+          <rect x="135" y="98" width="78" height="44" rx="3" style="fill:var(--accent-wash);stroke:var(--accent);stroke-width:2"/>
+          <text x="174" y="114">handler</text>
+          <text x="174" y="128" style="font-size:9px;fill:var(--ink-2)">net/http</text>
+
+          <g>
+            <circle cx="262" cy="70" r="15" style="fill:var(--sheet);stroke:var(--accent);stroke-width:2"/><text x="262" y="70">g1</text>
+            <circle cx="262" cy="120" r="15" style="fill:var(--sheet);stroke:var(--accent);stroke-width:2"/><text x="262" y="120">g2</text>
+            <circle cx="262" cy="170" r="15" style="fill:var(--sheet);stroke:var(--accent);stroke-width:2"/><text x="262" y="170">g3</text>
+          </g>
+          <path d="M213 112 C230 100 235 76 245 72" style="fill:none;stroke:var(--accent);stroke-width:1.8" marker-end="url(#h-ah2)"/>
+          <line x1="213" y1="120" x2="245" y2="120" style="stroke:var(--accent);stroke-width:1.8" marker-end="url(#h-ah2)"/>
+          <path d="M213 128 C230 140 235 164 245 168" style="fill:none;stroke:var(--accent);stroke-width:1.8" marker-end="url(#h-ah2)"/>
+          <text x="222" y="190" style="font-size:9px;fill:var(--ink-2)">go func()</text>
+
+          <rect x="300" y="55" width="96" height="30" rx="3" style="fill:var(--sheet);stroke:var(--ink);stroke-width:1.5"/><text x="348" y="70">Postgres</text>
+          <rect x="300" y="105" width="96" height="30" rx="3" style="fill:var(--sheet);stroke:var(--ink);stroke-width:1.5"/><text x="348" y="120">Redis</text>
+          <rect x="300" y="155" width="96" height="30" rx="3" style="fill:var(--warn-wash);stroke:var(--warn-band);stroke-width:2"/><text x="348" y="170">chan Result</text>
+          <line x1="277" y1="70" x2="298" y2="70" style="stroke:var(--ink);stroke-width:1.3" marker-end="url(#h-ah)"/>
+          <line x1="277" y1="120" x2="298" y2="120" style="stroke:var(--ink);stroke-width:1.3" marker-end="url(#h-ah)"/>
+          <line x1="277" y1="170" x2="298" y2="170" style="stroke:var(--ink);stroke-width:1.3" marker-end="url(#h-ah)"/>
+          <text x="265" y="214" style="font-size:9px;fill:var(--ink-2)">ctx cancels all three on timeout</text>
+        </g>
+      </svg>
+      <figcaption>Fig. 1. Where this guide takes you: one request, three goroutines, one deadline. Every box here is a topic.</figcaption>
+    </figure>
+  </section>
+
+  <section id="progress" class="progress" aria-labelledby="progress-h">
+    <h2 id="progress-h">Your progress</h2>
+  </section>
+
+  <section id="how" class="howto-wrap">
+    <h2>How this guide works</h2>
+    <div class="howto">
+      <dl>
+        <dt>Concept</dt><dd>The idea in plain words, with notes in the margin where JavaScript habits would trip you up.</dd>
+        <dt>Animation</dt><dd>Step through what Go does in memory. Use the buttons, or click the drawing and press <kbd>←</kbd> <kbd>→</kbd>.</dd>
+        <dt>Use case</dt><dd>Where this shows up in a real backend: orders, payments, caches, job queues.</dd>
+        <dt>Code</dt><dd>Programs that compile and run. Each one is also in the <code>code/</code> folder, so you can run it yourself with <code>go run</code>.</dd>
+      </dl>
+      <dl>
+        <dt>Gotchas</dt><dd>The mistakes people actually make, and how to spot them in code review.</dd>
+        <dt>Interview questions</dt><dd>Each answer starts with a one-line short answer, then the detail, written the way a strong candidate would say it. Filter by level: Fresher, Mid, Experienced.</dd>
+        <dt>Recap</dt><dd>The page in a few lines, for revision.</dd>
+        <dt>Search</dt><dd>Press <kbd>/</kbd> from any page to search topics and questions.</dd>
+      </dl>
+      <dl>
+        <dt>Coming back after months?</dt>
+        <dd>Skim the <a href="cheatsheet.html">cheatsheet</a>, then open <a href="interview.html">interview prep</a> in quiz mode and answer out loud before showing each answer. Whatever you mark "Review again" tells you which topics to reread. Then solve a few <a href="practice.html">practice exercises</a>: writing code brings it back faster than reading.</dd>
+        <dt>Your progress stays here</dt>
+        <dd>"Mark topic as done" is saved in this browser only. Nothing leaves your computer.</dd>
+      </dl>
+    </div>
+  </section>
+
+  <section aria-labelledby="roadmap-h">
+    <h2 id="roadmap-h">The route</h2>
+    <p>60 topics in twelve parts, from your first program to system design and the coding round. Part 1B fills in the everyday basics right after Part 1.</p>
+    <div id="roadmap" class="roadmap"></div>
+  </section>
+
+  <section class="shop-intro" aria-labelledby="shop-h">
+    <h2 id="shop-h">The shop you build</h2>
+    <p>Every topic ends with a "Build it" step that adds one piece to the same project: <b>dukaan</b>, the backend of an online shop. It starts as a program that prints a greeting. By the last topic it has a REST API, accounts, orders that can't oversell, Postgres, Redis, receipts by email, metrics, Docker, CI and Kubernetes manifests. Each part ends in a checkpoint folder you can compare with, so you never get stuck for long.</p>
+    <p><a href="project.html">See the finished project</a>: how it fits together, what each topic adds, and how to explain it in an interview.</p>
+  </section>
+
+  <section class="extras" aria-labelledby="extras-h">
+    <h2 id="extras-h">When you're revising</h2>
+    <div class="extras-grid">
+      <a class="extra-card" href="interview.html">
+        <h3>Interview prep</h3>
+        <p>All the interview questions from every topic in one place. Filter by level and topic, run a random quiz, and keep a "Review again" list for the week before an interview.</p>
+      </a>
+      <a class="extra-card" href="cheatsheet.html">
+        <h3>Cheatsheet</h3>
+        <p>The syntax, idioms and commands you reach for most, on one printable page, each linked back to its topic. Every Go snippet on it compiles.</p>
+      </a>
+      <a class="extra-card" href="practice.html">
+        <h3>Practice</h3>
+        <p>40 exercises with real tests, from FizzBuzz to a worker pool. Write the function until <code>go test</code> passes; a hint and a worked solution wait under each one.</p>
+      </a>
+    </div>
+  </section>
+
+  <footer class="site-footer">
+    <p>Written for Go 1.27. Last updated December 2026. Works offline: open <code>index.html</code> in any browser.</p>
+  </footer>
+</main>
+</body>
+</html>

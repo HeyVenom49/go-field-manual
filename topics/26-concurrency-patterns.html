@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Concurrency Patterns · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/worker-pool.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="26-concurrency-patterns">
+<main class="topic">
+<header>
+  <p class="kicker">Part 4, topic 26</p>
+  <h1>Concurrency Patterns</h1>
+  <p class="lede">A handful of patterns covers most backend concurrency: worker pools, pipelines, fan-out/fan-in, semaphores, "the first error cancels the rest", and rate limiting. Learn their shapes, and you'll spot them in every codebase and interview.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <table>
+    <tr><th>Pattern</th><th>Shape</th><th>Use it for</th></tr>
+    <tr><td>Worker pool</td><td>N goroutines all <code>range</code> over one jobs channel</td><td>Doing work in parallel, but only N at a time: thumbnails, emails, imports</td></tr>
+    <tr><td>Pipeline</td><td>Steps (<em>stages</em>) joined by channels; each stage closes its output when done</td><td>Processing a stream step by step: parse → filter → add data → write</td></tr>
+    <tr><td>Fan-out / fan-in</td><td>Many goroutines read from one channel / many channels merged into one</td><td>Speeding up a slow step, combining several sources</td></tr>
+    <tr><td>Semaphore</td><td><code>make(chan struct{}, n)</code>: send to take a slot, receive to give it back</td><td>Limiting how many run at once, without a fixed set of workers</td></tr>
+    <tr><td>Error group</td><td>Run tasks, return the first error, and cancel the rest through a context</td><td>Parallel calls where any one failing fails the request</td></tr>
+    <tr><td>Rate limiter</td><td>A ticker or a "token bucket" that lets each operation through in turn</td><td>Staying within a partner API's quota, protecting your database</td></tr>
+  </table>
+
+  <h3>Rules that stop these patterns leaking goroutines</h3>
+  <ul>
+    <li><strong>Every goroutine needs a way to finish.</strong> Either its input channel gets closed, or it watches <code>ctx.Done()</code>.</li>
+    <li><strong>The owner of a channel closes it.</strong> The producer closes <code>jobs</code>. A coordinator closes <code>results</code> after <code>wg.Wait()</code>.</li>
+    <li>Every stage's send should also <code>select</code> on <code>ctx.Done()</code>. Then if the consumer stops early, the earlier stages aren't left stuck.</li>
+    <li>Size pools from the real bottleneck (database pool size, CPU cores, a partner's limits), not from how many jobs there are.</li>
+  </ul>
+  <aside class="hook"><p>Fan-out is a team splitting a shopping list. If one person finds a shop shut, they phone the others to stop (cancel), so nobody wastes the trip.</p><p><b>Remember:</b> On the first error, cancel the rest.</p></aside>
+  <aside class="hook"><p>A semaphore is a car park with four spaces: a car can only drive in when a space is free, and leaving frees one. A buffered channel with room for four makes one.</p><p><b>Remember:</b> <code>make(chan struct{}, n)</code> caps work at n at a time.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> <code>Promise.all</code> is fan-out/fan-in with no limit on how many run at once. Libraries like <code>p-limit</code> add the semaphore. Go has no built-in "all", but a few lines of channels plus a WaitGroup give you the limit, the cancelling and the streaming that <code>Promise.all</code> lacks.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: a worker pool and the close cascade</h2>
+  <div class="anim" data-anim="worker-pool" aria-label="Animation of a producer, jobs channel, three workers, results channel and collector, including how closing channels shuts everything down"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Processing 50,000 product images without melting anything</h3>
+    <p>A marketplace moved its catalogue and had to make thumbnails for 50,000 images. The first try started one goroutine per image. Memory jumped to several GB, and the storage API started refusing requests for going too fast. The final version is a <strong>pipeline</strong>: list the files → download (a pool of 16 workers) → resize (a pool the size of <code>runtime.NumCPU()</code>) → upload (a pool of 8, behind a rate limiter matching the storage quota).</p>
+    <p>A context cancels everything if the operator presses Ctrl+C. Product page requests use the <strong>error group</strong> pattern: price, stock and reviews are fetched in parallel. If pricing fails, the others are cancelled and a 503 goes back straight away.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Worker pool, with results back in the original order</h3>
+  <figure class="code" data-src="26-concurrency-patterns/workerpool/main.go"><pre><code class="language-go">// Worker pool: N goroutines pull jobs from one channel. Bounded concurrency,
+// no matter how many jobs arrive.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+	&#34;sync&#34;
+)
+
+type Image struct {
+	Index int
+	Name  string
+}
+
+type Thumb struct {
+	Index int
+	File  string
+}
+
+func resize(img Image) Thumb { // the &#34;expensive&#34; work
+	return Thumb{Index: img.Index, File: strings.TrimSuffix(img.Name, &#34;.jpg&#34;) + &#34;_200.jpg&#34;}
+}
+
+func main() {
+	images := []string{&#34;cat.jpg&#34;, &#34;dog.jpg&#34;, &#34;sunset.jpg&#34;, &#34;menu.jpg&#34;, &#34;logo.jpg&#34;, &#34;team.jpg&#34;, &#34;map.jpg&#34;}
+	const workers = 3
+
+	jobs := make(chan Image)
+	results := make(chan Thumb)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for img := range jobs {
+				results &lt;- resize(img)
+			}
+		})
+	}
+
+	go func() { // producer
+		for i, name := range images {
+			jobs &lt;- Image{Index: i, Name: name}
+		}
+		close(jobs)
+	}()
+
+	go func() { // closer
+		wg.Wait()
+		close(results)
+	}()
+
+	out := make([]string, len(images)) // put results back in input order
+	for t := range results {
+		out[t.Index] = t.File
+	}
+	fmt.Println(workers, &#34;workers resized&#34;, len(out), &#34;images:&#34;)
+	for _, f := range out {
+		fmt.Println(&#34; &#34;, f)
+	}
+}
+</code></pre><pre class="output" data-run="26-concurrency-patterns/workerpool">3 workers resized 7 images:
+  cat_200.jpg
+  dog_200.jpg
+  sunset_200.jpg
+  menu_200.jpg
+  logo_200.jpg
+  team_200.jpg
+  map_200.jpg</pre></figure>
+
+  <h3>Pipeline that can stop early</h3>
+  <figure class="code" data-src="26-concurrency-patterns/pipeline/main.go"><pre><code class="language-go">// Pipeline: stages connected by channels, each stage its own goroutine.
+// A context lets the consumer stop the whole pipeline early.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;strings&#34;
+)
+
+// Stage 1: emit raw log lines
+func readLines(ctx context.Context, lines []string) &lt;-chan string {
+	out := make(chan string)
+	go func() {
+		defer close(out)
+		for _, l := range lines {
+			select {
+			case out &lt;- l:
+			case &lt;-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// Stage 2: keep only errors
+func filterErrors(ctx context.Context, in &lt;-chan string) &lt;-chan string {
+	out := make(chan string)
+	go func() {
+		defer close(out)
+		for l := range in {
+			if !strings.Contains(l, &#34;ERROR&#34;) {
+				continue
+			}
+			select {
+			case out &lt;- l:
+			case &lt;-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// Stage 3: extract the service name
+func service(ctx context.Context, in &lt;-chan string) &lt;-chan string {
+	out := make(chan string)
+	go func() {
+		defer close(out)
+		for l := range in {
+			select {
+			case out &lt;- strings.Fields(l)[1]:
+			case &lt;-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+func main() {
+	logs := []string{
+		&#34;INFO  api    request ok&#34;,
+		&#34;ERROR db     connection refused&#34;,
+		&#34;INFO  worker job done&#34;,
+		&#34;ERROR api    upstream timeout&#34;,
+		&#34;ERROR cache  eviction storm&#34;,
+		&#34;ERROR db     deadlock detected&#34;,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel() // stops every stage if we return early
+
+	n := 0
+	for svc := range service(ctx, filterErrors(ctx, readLines(ctx, logs))) {
+		fmt.Println(&#34;alert:&#34;, svc)
+		n++
+		if n == 3 { // we only need the first 3 alerts
+			break // deferred cancel() unblocks the upstream stages
+		}
+	}
+}
+</code></pre><pre class="output" data-run="26-concurrency-patterns/pipeline">alert: db
+alert: api
+alert: cache</pre></figure>
+
+  <h3>Semaphore: limiting how many run at once</h3>
+  <figure class="code" data-src="26-concurrency-patterns/semaphore/main.go"><pre><code class="language-go">// Semaphore: a buffered channel limits how many goroutines run a section at
+// once, e.g. at most 3 concurrent calls to a partner API.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+	&#34;sync/atomic&#34;
+	&#34;time&#34;
+)
+
+func main() {
+	sem := make(chan struct{}, 3) // capacity = max concurrency
+	var inFlight, maxSeen atomic.Int32
+	var wg sync.WaitGroup
+
+	for range 12 {
+		wg.Go(func() {
+			sem &lt;- struct{}{}        // acquire: blocks while 3 are running
+			defer func() { &lt;-sem }() // release
+
+			n := inFlight.Add(1)
+			for { // record the highest concurrency observed
+				m := maxSeen.Load()
+				if n &lt;= m || maxSeen.CompareAndSwap(m, n) {
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond) // the partner API call
+			inFlight.Add(-1)
+		})
+	}
+	wg.Wait()
+	// The guarantee is an upper bound; the exact peak depends on scheduling.
+	fmt.Println(&#34;calls made: 12 | never more than 3 at once:&#34;, maxSeen.Load() &lt;= 3)
+}
+</code></pre><pre class="output" data-run="26-concurrency-patterns/semaphore">calls made: 12 | never more than 3 at once: true</pre></figure>
+
+  <h3>The first error cancels the rest (an errgroup using only the standard library)</h3>
+  <figure class="code" data-src="26-concurrency-patterns/firsterror/main.go"><pre><code class="language-go">// &#34;errgroup&#34; with only the standard library: run tasks concurrently, return
+// the first error, and cancel the others. (golang.org/x/sync/errgroup does
+// exactly this; see the static figure on the page.)
+package main
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+type Group struct {
+	wg     sync.WaitGroup
+	once   sync.Once
+	err    error
+	cancel context.CancelFunc
+}
+
+func WithContext(ctx context.Context) (*Group, context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+	return &amp;Group{cancel: cancel}, ctx
+}
+
+func (g *Group) Go(f func() error) {
+	g.wg.Go(func() {
+		if err := f(); err != nil {
+			g.once.Do(func() { // only the first error is kept
+				g.err = err
+				g.cancel() // tell the other tasks to stop
+			})
+		}
+	})
+}
+
+func (g *Group) Wait() error {
+	g.wg.Wait()
+	g.cancel()
+	return g.err
+}
+
+func task(ctx context.Context, name string, d time.Duration, fail bool) error {
+	select {
+	case &lt;-time.After(d):
+		if fail {
+			return fmt.Errorf(&#34;%s: service unavailable&#34;, name)
+		}
+		return nil
+	case &lt;-ctx.Done():
+		return ctx.Err() // cancelled because a sibling failed
+	}
+}
+
+func main() {
+	g, ctx := WithContext(context.Background())
+	var mu sync.Mutex
+	cancelled := 0
+	run := func(name string, d time.Duration, fail bool) {
+		g.Go(func() error {
+			err := task(ctx, name, d, fail)
+			if errors.Is(err, context.Canceled) {
+				mu.Lock()
+				cancelled++
+				mu.Unlock()
+			}
+			return err
+		})
+	}
+	run(&#34;inventory&#34;, 20*time.Millisecond, true) // fails fast
+	run(&#34;pricing&#34;, 500*time.Millisecond, false)
+	run(&#34;reviews&#34;, 500*time.Millisecond, false)
+
+	err := g.Wait()
+	fmt.Println(&#34;first error:&#34;, err)
+	fmt.Println(&#34;tasks cancelled early:&#34;, cancelled)
+}
+</code></pre><pre class="output" data-run="26-concurrency-patterns/firsterror">first error: inventory: service unavailable
+tasks cancelled early: 2</pre></figure>
+  <p>In real projects, use <code>golang.org/x/sync/errgroup</code>, maintained by the Go team. It also has <code>SetLimit</code>, to cap how many run at once. This guide's code uses only the standard library, so here's the same thing as a snippet that is <strong>shown but not run</strong>:</p>
+  <figure class="code"><pre><code class="language-go">import "golang.org/x/sync/errgroup"
+
+g, ctx := errgroup.WithContext(r.Context())
+g.SetLimit(4) // at most 4 at once
+var price Price
+var stock Stock
+g.Go(func() error { var err error; price, err = pricing.Get(ctx, id); return err })
+g.Go(func() error { var err error; stock, err = inventory.Get(ctx, id); return err })
+if err := g.Wait(); err != nil {
+	return err // first error; ctx was cancelled for the others
+}</code></pre></figure>
+
+  <h3>Rate limiting with a ticker</h3>
+  <figure class="code" data-src="26-concurrency-patterns/ratelimit/main.go"><pre><code class="language-go">// Rate limiting with a Ticker: at most one outgoing call per interval,
+// e.g. a partner API that allows 50 requests per second.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+func main() {
+	const interval = 20 * time.Millisecond // 50 per second
+	limiter := time.NewTicker(interval)
+	defer limiter.Stop()
+
+	start := time.Now()
+	for i := 1; i &lt;= 5; i++ {
+		&lt;-limiter.C // wait for the next token
+		fmt.Println(&#34;sent SMS&#34;, i)
+	}
+	elapsed := time.Since(start)
+	// 5 calls need at least 5 intervals (100ms); allow generous slack.
+	fmt.Println(&#34;respected the limit (took ≥ 90ms):&#34;, elapsed &gt;= 90*time.Millisecond)
+}
+</code></pre><pre class="output" data-run="26-concurrency-patterns/ratelimit">sent SMS 1
+sent SMS 2
+sent SMS 3
+sent SMS 4
+sent SMS 5
+respected the limit (took ≥ 90ms): true</pre></figure>
+  <p>For bursts and limits per client, the standard choice is the token bucket in <code>golang.org/x/time/rate</code> (shown, not run):</p>
+  <figure class="code"><pre><code class="language-go">import "golang.org/x/time/rate"
+
+limiter := rate.NewLimiter(rate.Limit(50), 10) // 50/s, bursts of up to 10
+if err := limiter.Wait(ctx); err != nil {      // blocks for a token, honors ctx
+	return err
+}
+if !limiter.Allow() { // or: reject instead of waiting
+	http.Error(w, "too many requests", http.StatusTooManyRequests)
+}</code></pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>One goroutine per item, with no limit</strong><p><code>for _, x := range items { go process(x) }</code> on 1 million items starts 1 million goroutines, all hitting the same database at once. Use a pool or a semaphore.</p></div>
+  <div class="gotcha"><strong>Closing results from a worker</strong><p>The first worker to finish would close it while the others still send, causing a panic. Close it from one goroutine, after <code>wg.Wait()</code>.</p></div>
+  <div class="gotcha"><strong>Leaving a pipeline without cancelling</strong><p>The earlier stages get stuck forever on their next send. Always <code>defer cancel()</code>, and select on <code>ctx.Done()</code> in each stage.</p></div>
+  <div class="gotcha"><strong>Deadlocking the collector</strong><p>If <code>main</code> calls <code>wg.Wait()</code> before reading results from an unbuffered channel, the workers get stuck sending, and <code>Wait</code> never returns. Wait in a separate goroutine, as the examples do.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Checkout looks up each product's price. In a real database every lookup takes time, so look them up at the same time, but never more than four at once, so one big cart can't use every database connection. If one lookup fails, the others stop. <code>context.WithCancelCause</code> keeps the first error as the reason.</p>
+  <ol class="build-files">
+    <li>Create <code>checkout/quote.go</code>. It checks the whole cart first, so a bad quantity starts no work at all:
+      <figure class="code" data-src="shop/part-04/checkout/quote.go"><pre><code class="language-go">package checkout
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;sync&#34;
+
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// maxLookups caps how many product lookups run at once, so one big cart
+// can&#39;t use up all of the store&#39;s connections.
+const maxLookups = 4
+
+// Quote fills in each line&#39;s price from the store, looking products up
+// at the same time, at most 4 at once. The first error cancels the rest.
+// The result keeps the cart&#39;s order.
+func Quote(ctx context.Context, store Store, lines []order.Line) ([]order.Line, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	for _, l := range lines { // check the whole cart before starting any goroutine
+		if l.Qty &lt; 1 || l.Qty &gt; 999 {
+			return nil, fmt.Errorf(&#34;%s: %w&#34;, l.SKU, ErrBadQty)
+		}
+	}
+
+	priced := make([]order.Line, len(lines))
+	sem := make(chan struct{}, maxLookups) // a semaphore: 4 slots
+	var wg sync.WaitGroup
+	for i, l := range lines {
+		wg.Go(func() {
+			select {
+			case sem &lt;- struct{}{}: // take a slot, waiting if all 4 are taken
+				defer func() { &lt;-sem }()
+			case &lt;-ctx.Done():
+				return // something already failed: don&#39;t start
+			}
+			p, err := store.GetProduct(ctx, l.SKU)
+			if err != nil {
+				cancel(fmt.Errorf(&#34;checkout: %w&#34;, err)) // only the first cause is kept
+				return
+			}
+			priced[i] = order.Line{SKU: p.SKU, Qty: l.Qty, Price: p.Price} // never trust a price from the cart
+		})
+	}
+	wg.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	return priced, nil
+}
+</code></pre></figure></li>
+    <li>In <code>checkout/service.go</code>, replace the pricing loop at the top of <code>Checkout</code> with a call to <code>Quote</code>:
+      <figure class="code" data-in="shop/part-04/checkout/service.go"><pre><code class="language-go">func (s *Service) Checkout(ctx context.Context, customerID string, lines []order.Line, key string) (order.Order, error) {
+	if len(lines) == 0 {
+		return order.Order{}, ErrEmptyCart
+	}
+	priced, err := Quote(ctx, s.Store, lines)
+	if err != nil {
+		return order.Order{}, err
+	}
+// ...
+</code></pre></figure></li>
+    <li>Add <code>checkout/quote_test.go</code> and run it. A fake store counts how many lookups run at once:
+      <figure class="code" data-src="shop/part-04/checkout/quote_test.go"><pre><code class="language-go">package checkout_test
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;sync/atomic&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/memstore&#34;
+	&#34;github.com/you/dukaan/money&#34;
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// slowStore counts how many GetProduct calls run at the same time.
+type slowStore struct {
+	*memstore.Store
+	now, max atomic.Int32
+}
+
+func (s *slowStore) GetProduct(ctx context.Context, sku string) (catalog.Product, error) {
+	n := s.now.Add(1)
+	defer s.now.Add(-1)
+	for {
+		m := s.max.Load()
+		if n &lt;= m || s.max.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	time.Sleep(5 * time.Millisecond)
+	return s.Store.GetProduct(ctx, sku)
+}
+
+func TestQuoteBounded(t *testing.T) {
+	var products []catalog.Product
+	var lines []order.Line
+	for i := range 20 {
+		sku := fmt.Sprintf(&#34;SKU-%02d&#34;, i)
+		products = append(products, catalog.Product{SKU: sku, Price: money.Paise(100 * (i + 1)), Stock: 1})
+		lines = append(lines, order.Line{SKU: sku, Qty: 1})
+	}
+	st := &amp;slowStore{Store: memstore.New(products...)}
+	got, err := checkout.Quote(context.Background(), st, lines)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := st.max.Load(); m &gt; 4 || m &lt; 2 {
+		t.Errorf(&#34;max concurrent lookups = %d, want 2..4&#34;, m)
+	}
+	for i, l := range got {
+		if l.SKU != lines[i].SKU || l.Price != products[i].Price {
+			t.Fatalf(&#34;line %d = %+v, want the store&#39;s price in the cart&#39;s order&#34;, i, l)
+		}
+	}
+}
+
+func TestQuoteStopsOnError(t *testing.T) {
+	st := memstore.New(catalog.Product{SKU: &#34;TEA-01&#34;, Price: 25000, Stock: 1})
+	_, err := checkout.Quote(context.Background(), st, []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 1}, {SKU: &#34;NOPE-1&#34;, Qty: 1}})
+	if !errors.Is(err, catalog.ErrNotFound) {
+		t.Errorf(&#34;err = %v, want catalog.ErrNotFound&#34;, err)
+	}
+}
+
+func TestQuoteBadQtyStartsNothing(t *testing.T) {
+	st := &amp;slowStore{Store: memstore.New(catalog.Product{SKU: &#34;TEA-01&#34;, Price: 25000, Stock: 9})}
+	lines := []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 1}, {SKU: &#34;TEA-01&#34;, Qty: 0}}
+	if _, err := checkout.Quote(context.Background(), st, lines); !errors.Is(err, checkout.ErrBadQty) {
+		t.Fatalf(&#34;err = %v, want ErrBadQty&#34;, err)
+	}
+	if n := st.max.Load(); n != 0 {
+		t.Errorf(&#34;%d lookups ran; a bad cart should be refused before any lookup starts&#34;, n)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-04/checkout" data-test-run="TestQuoteBounded|TestQuoteStopsOnError|TestQuoteBadQtyStartsNothing">=== RUN   TestQuoteBounded
+--- PASS: TestQuoteBounded
+=== RUN   TestQuoteStopsOnError
+--- PASS: TestQuoteStopsOnError
+=== RUN   TestQuoteBadQtyStartsNothing
+--- PASS: TestQuoteBadQtyStartsNothing
+PASS
+ok  	github.com/you/dukaan/checkout</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-04</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is a worker pool and why use one?</summary><div class="answer">
+    <p><b>Short answer:</b> a fixed number of goroutines taking jobs from one channel; it caps how much runs at once, so memory and other systems aren't overwhelmed.</p>
+    <p>A fixed number of goroutines that pull tasks from a shared channel and push results to another. It bounds concurrency, protecting memory, CPU, DB connections and third-party rate limits, while still processing work in parallel. It also load-balances naturally, because idle workers take the next job.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's fan-out and fan-in?</summary><div class="answer">
+    <p><b>Short answer:</b> fan-out is several goroutines taking work from one channel; fan-in is merging several channels into one.</p>
+    <p>Fan-out: several goroutines read from the same channel to parallelize a slow stage. Fan-in: merging several channels into one, typically with one goroutine per input forwarding into a shared output, plus a WaitGroup to close the output when all inputs are done. A worker pool is fan-out of jobs followed by fan-in of results.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you limit the number of concurrent goroutines?</summary><div class="answer">
+    <p><b>Short answer:</b> use a worker pool, or a semaphore: a buffered channel of size N that each goroutine must put a value into before starting.</p>
+    <p>Either a worker pool with N workers, or a semaphore: a buffered channel <code>sem := make(chan struct{}, N)</code>, where each goroutine sends before starting (blocking when N are active) and receives when done. <code>errgroup.Group.SetLimit(N)</code> does the same. Choose N from the real bottleneck.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do the goroutines in a worker pool know when to stop?</summary><div class="answer">
+    <p><b>Short answer:</b> the producer closes the jobs channel; each worker's <code>range</code> loop then ends.</p>
+    <p>The producer closes the jobs channel after sending everything, and each worker's <code>for job := range jobs</code> loop ends once the channel is closed and drained. For early termination (errors, shutdown), workers also select on <code>ctx.Done()</code>. A coordinator waits for all workers with a WaitGroup and then closes the results channel.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you build a pipeline that can stop early without leaking goroutines?</summary><div class="answer">
+    <p><b>Short answer:</b> pass a context to every stage, <code>select</code> on <code>ctx.Done()</code> whenever a stage sends, and <code>defer cancel()</code> in the consumer.</p>
+    <p>Each stage takes a context and an input channel and returns an output channel. It runs in its own goroutine, does <code>defer close(out)</code>, and every send is a <code>select</code> between <code>out &lt;- v</code> and <code>&lt;-ctx.Done()</code>. The consumer does <code>defer cancel()</code>, so if it stops reading, every stage unblocks on <code>ctx.Done()</code>, returns and closes its output, which cascades downstream.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does errgroup give you over a plain WaitGroup?</summary><div class="answer">
+    <p><b>Short answer:</b> it collects the first error and cancels a shared context so the other tasks stop early; it can also limit how many run at once.</p>
+    <p><code>Go(func() error)</code> collects errors, and <code>Wait()</code> returns the first non-nil one. With <code>WithContext</code>, the derived context is cancelled on the first error so the remaining tasks can stop early. <code>SetLimit</code> bounds concurrency and <code>TryGo</code> starts a task only if under the limit. A WaitGroup only counts, so you'd hand-roll error collection and cancellation, as in the example.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you preserve input order when processing concurrently?</summary><div class="answer">
+    <p><b>Short answer:</b> send each job with its index, and have workers write each result into that slot of a results slice.</p>
+    <p>Attach the index to each job and write results into a pre-sized slice at that index (each index written by exactly one goroutine, so no lock is needed), then read the slice after all workers finish. For streaming in order, buffer out-of-order results in a map and emit when the next expected index arrives, accepting the extra memory.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How would you rate-limit outgoing requests to 100 per second?</summary><div class="answer">
+    <p><b>Short answer:</b> use a token bucket (<code>golang.org/x/time/rate</code>), or a ticker that fires every 10 ms, and wait for it before each request.</p>
+    <p>Simplest: a <code>time.Ticker</code> every 10 ms that each request waits on (no bursts). Better: a token bucket via <code>golang.org/x/time/rate</code>: <code>rate.NewLimiter(100, burst)</code> and <code>limiter.Wait(ctx)</code> before each call, which allows short bursts and honors cancellation. For limits shared across many instances, use a distributed limiter (Redis-based) or enforce it at a gateway.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you choose the number of workers?</summary><div class="answer">
+    <p><b>Short answer:</b> from the real bottleneck: CPU cores for CPU work, and the database pool or partner limit for I/O work; then measure.</p>
+    <p>CPU-bound work: around <code>runtime.NumCPU()</code> (<code>GOMAXPROCS</code>), since more just adds scheduling overhead. I/O-bound work: limited by the downstream resource, such as the DB pool size, partner rate limits or file descriptor limits, often much more than the core count. Then load-test: increase until throughput stops improving or latency or errors climb, and make it configurable.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you handle backpressure in a concurrent system?</summary><div class="answer">
+    <p><b>Short answer:</b> use bounded buffers and limited pools, so a slow step makes the earlier steps wait instead of piling up work in memory.</p>
+    <p>Bound everything: buffered channels with modest sizes, fixed pools and semaphores, so a slow stage makes upstream senders block instead of growing memory. At the edges, choose a policy when full: block (with a context deadline), shed load (<code>select</code> with <code>default</code> returning 429/503), or spill to a durable queue. Expose queue depth and wait times as metrics, so saturation is visible before it becomes an outage.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Design a service that crawls 1 million URLs politely.</summary><div class="answer">
+    <p><b>Short answer:</b> a URL queue, a limited pool of fetchers, a rate limit per website, robots.txt checks, a set of seen URLs, retries with backoff, and saved progress.</p>
+    <p>A pipeline: URL source (DB cursor or queue) → dedupe (a set or Bloom filter) → per-host scheduling (a map of host to rate limiter, so each domain gets, say, 1 request per second; a global semaphore caps total in-flight requests and sockets) → a fetch worker pool with HTTP client timeouts and contexts → parse workers sized to CPU → results written in batches. Persist progress for restarts, retry with exponential backoff and jitter, respect <code>robots.txt</code>, and cancel everything through one root context on shutdown, draining in-flight work.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>When would you not use channels for a concurrent design?</summary><div class="answer">
+    <p><b>Short answer:</b> when the data is simply shared and updated, like a cache or counter; a mutex is clearer there.</p>
+    <p>When the problem is shared state rather than flow: a cache or counters are simpler with a mutex or atomics. When per-item work is tiny, channel overhead (lock plus possible park and wake per item) dominates, so batch items or partition the data into chunks per goroutine. And when a library already provides the coordination (errgroup, the <code>sync.OnceValue</code> family, or <code>singleflight</code> to collapse duplicate concurrent requests for the same key). Channels shine for ownership transfer, pipelines and signalling.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Worker pools and semaphores cap how much runs at once. Size them from the real bottleneck.</li>
+    <li>Pipelines: each stage owns and closes its output, and selects on <code>ctx.Done()</code> when sending.</li>
+    <li>The close cascade: the producer closes jobs, then <code>wg.Wait()</code>, then <code>close(results)</code>.</li>
+    <li>Error group: the first error wins, and the context cancels the rest (<code>x/sync/errgroup</code> in real code).</li>
+    <li>Rate limit with a ticker or a token bucket (<code>x/time/rate</code>). Put limits on everything so slow steps push back.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex40">Worker pool</a></p>
+</section>
+</main>
+</body>
+</html>

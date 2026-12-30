@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package inventory.v1;
+
+option go_package = "example.com/shop/gen/inventory/v1;inventoryv1";
+
+service Inventory {
+  // Unary: one request, one response.
+  rpc Reserve(ReserveRequest) returns (ReserveResponse);
+  // Server streaming: one request, a stream of responses.
+  rpc WatchStock(WatchStockRequest) returns (stream StockLevel);
+}
+
+message ReserveRequest {
+  string sku = 1;           // field numbers, not names, go on the wire
+  int32 quantity = 2;
+  string order_id = 3;
+  reserved 4;               // a removed field: its number must never be reused
+}
+
+message ReserveResponse {
+  string reservation_id = 1;
+  int32 remaining = 2;
+}
+
+message WatchStockRequest {
+  string sku = 1;
+}
+
+message StockLevel {
+  string sku = 1;
+  int32 available = 2;
+}

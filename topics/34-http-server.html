@@ -1,0 +1,708 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HTTP Servers &amp; Routing · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/mux-routing.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="34-http-server">
+<main class="topic">
+<header>
+  <p class="kicker">Part 7, topic 34</p>
+  <h1>HTTP Servers &amp; Routing</h1>
+  <p class="lede"><code>net/http</code> is ready for production as it is: real companies serve heavy traffic with nothing but the standard library. Since Go 1.22, its router also matches HTTP methods and path parameters, so many services don't need a framework at all.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>The whole model in one interface</h3>
+  <figure class="code"><pre><code class="language-go">type Handler interface {
+    ServeHTTP(w http.ResponseWriter, r *http.Request)
+}
+// HandlerFunc adapts a plain function into a Handler:
+type HandlerFunc func(http.ResponseWriter, *http.Request)</code></pre></figure>
+  <ul>
+    <li>A <strong>handler</strong> reads the <code>*http.Request</code> (method, URL, headers, body, <code>Context()</code>), and writes a status, headers and body to the <code>ResponseWriter</code>.</li>
+    <li>A <strong>mux</strong> (short for multiplexer; a router) is itself a Handler, which picks another Handler based on the request. Middleware (Topic 36) is a Handler that wraps another one. Everything fits together because everything is a Handler.</li>
+    <li>The server runs <strong>each request on its own goroutine</strong>. Handlers run at the same time, so shared data needs a mutex (Topic 24).</li>
+    <li>Write headers <em>before</em> the body. The first <code>Write</code> or <code>WriteHeader</code> sends the status line (200 if you didn't set one). After that, header changes are ignored.</li>
+  </ul>
+  <aside class="hook"><p>A handler is a clerk at a shop counter. A customer walks up with a slip (the request: method, path, headers, body) and the clerk writes the answer on another slip (<code>w</code>). The mux is the signboard at the door that sends each customer to the right counter.</p><p><b>Remember:</b> Handler = <code>ServeHTTP(w, r)</code>. A mux is a router, and it's a Handler too.</p></aside>
+
+  <h3>ServeMux patterns (Go 1.22+)</h3>
+  <table>
+    <tr><th>Pattern</th><th>Matches</th></tr>
+    <tr><td><code>GET /products/{id}</code></td><td>GET (and HEAD) on <code>/products/42</code>. <code>r.PathValue("id")</code> is <code>"42"</code>.</td></tr>
+    <tr><td><code>POST /products</code></td><td>Only POST, on exactly <code>/products</code>.</td></tr>
+    <tr><td><code>/files/{path...}</code></td><td>Any method; the rest of the path goes into <code>path</code>.</td></tr>
+    <tr><td><code>/docs/</code></td><td>A slash at the end means everything under <code>/docs/…</code>.</td></tr>
+    <tr><td><code>/{$}</code></td><td>Only <code>/</code> exactly. A plain <code>/</code> would match everything.</td></tr>
+    <tr><td><code>api.example.com/</code></td><td>Patterns for one host name.</td></tr>
+  </table>
+  <p><strong>Which pattern wins:</strong> the most specific one (fixed text beats a <code>{wildcard}</code>), whatever order you registered them in. Two patterns that overlap, where neither is more specific, <strong>conflict</strong>, and registering them panics. A path that matches but with the wrong method gets a <strong>405</strong> (Method Not Allowed), plus an <code>Allow</code> header listing the right methods. No match gets a <strong>404</strong> (Not Found).</p>
+
+  <h3>Server timeouts: never use the bare defaults in production</h3>
+  <p><code>http.ListenAndServe(":8080", h)</code> makes a server with <strong>no timeouts at all</strong>. A client that opens connections and sends its headers one byte a minute (an attack called <em>slowloris</em>) holds goroutines and file handles forever. Always build an <code>http.Server</code> with <code>ReadHeaderTimeout</code>, <code>ReadTimeout</code>, <code>WriteTimeout</code> and <code>IdleTimeout</code>, and cap request bodies with <code>http.MaxBytesReader</code>.</p>
+  <aside class="hook"><p>Timeouts are the shop's closing time. Without them, one customer can stand at the counter forever saying nothing, and soon every counter is taken.</p><p><b>Remember:</b> Always build an <code>http.Server</code> with timeouts; never the bare <code>ListenAndServe</code>.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> A Go handler is like an Express <code>(req, res) =&gt; {}</code> callback, and <code>ServeMux</code> does the job of Express's router: <code>app.get("/products/:id")</code> → <code>"GET /products/{id}"</code>, and <code>req.params.id</code> → <code>r.PathValue("id")</code>. The big difference: Node runs handlers on one event-loop thread, while Go runs each request on its own goroutine, across all CPU cores. You can wait inside a handler (for a database call, say), but you must lock shared data.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: how the mux picks a handler</h2>
+  <div class="anim" data-anim="mux-routing" aria-label="Animation of requests being matched against ServeMux patterns, showing specificity, 405 and 404"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>A product catalogue API without a framework</h3>
+    <p>A retail team's catalogue service used a third-party router, mainly for <code>/products/:id</code> parameters and method matching. After moving to Go 1.22, they switched to <code>http.NewServeMux()</code>:</p>
+    <ul>
+      <li>Routes became <code>"GET /products/{id}"</code>, <code>"POST /products"</code> and <code>"GET /products/{id}/reviews"</code>. The handlers are methods on a <code>catalogue</code> struct that holds the store and the logger.</li>
+      <li>Correct 405 responses with <code>Allow</code> headers came for free. Clashing routes now fail at startup, instead of sending requests to the wrong handler in production.</li>
+      <li>The <code>http.Server</code> got timeouts after a load test showed idle keep-alive connections piling up. Uploads got a 10 MB <code>MaxBytesReader</code>.</li>
+    </ul>
+    <p>One less dependency, and new hires only need to learn the standard library.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Routing: methods, wildcards, which pattern wins, 404 and 405</h3>
+  <figure class="code" data-src="34-http-server/routes/main.go"><pre><code class="language-go">// Go 1.22+ ServeMux patterns: methods, wildcards, precedence, 404 vs 405.
+// Requests go straight to the mux through httptest, so no port is opened.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+)
+
+// A handler with dependencies is a struct; its methods are the endpoints.
+type catalogue struct {
+	products map[string]string
+}
+
+func (c *catalogue) getProduct(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue(&#34;id&#34;) // the {id} wildcard
+	name, ok := c.products[id]
+	if !ok {
+		http.Error(w, &#34;no product &#34;+id, http.StatusNotFound)
+		return
+	}
+	fmt.Fprintf(w, &#34;product %s: %s&#34;, id, name)
+}
+
+func main() {
+	c := &amp;catalogue{products: map[string]string{&#34;42&#34;: &#34;kettle&#34;}}
+	mux := http.NewServeMux()
+
+	mux.HandleFunc(&#34;GET /products/{id}&#34;, c.getProduct)
+	mux.HandleFunc(&#34;POST /products&#34;, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, &#34;created&#34;)
+	})
+	// More specific beats less specific, whatever the registration order.
+	mux.HandleFunc(&#34;GET /products/featured&#34;, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, &#34;featured list&#34;)
+	})
+	// {path...} matches the rest of the path.
+	mux.HandleFunc(&#34;GET /files/{path...}&#34;, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, &#34;file: &#34;+r.PathValue(&#34;path&#34;))
+	})
+	// A trailing slash makes a subtree pattern; {$} means &#34;exactly this path&#34;.
+	mux.HandleFunc(&#34;GET /docs/&#34;, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, &#34;docs subtree: &#34;+r.URL.Path)
+	})
+	mux.HandleFunc(&#34;GET /{$}&#34;, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, &#34;home&#34;)
+	})
+
+	requests := []string{
+		&#34;GET /&#34;,
+		&#34;GET /products/42&#34;,
+		&#34;GET /products/7&#34;,
+		&#34;GET /products/featured&#34;,
+		&#34;POST /products&#34;,
+		&#34;DELETE /products/42&#34;,
+		&#34;GET /files/img/2026/logo.png&#34;,
+		&#34;GET /docs/http/routing&#34;,
+		&#34;GET /nope&#34;,
+	}
+	for _, line := range requests {
+		method, path, _ := strings.Cut(line, &#34; &#34;)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+		extra := &#34;&#34;
+		if allow := rec.Header().Get(&#34;Allow&#34;); allow != &#34;&#34; {
+			extra = &#34;  (Allow: &#34; + allow + &#34;)&#34;
+		}
+		fmt.Printf(&#34;%-30s → %d %s%s\n&#34;, line, rec.Code, strings.TrimSpace(rec.Body.String()), extra)
+	}
+}
+</code></pre><pre class="output" data-run="34-http-server/routes">GET /                          → 200 home
+GET /products/42               → 200 product 42: kettle
+GET /products/7                → 404 no product 7
+GET /products/featured         → 200 featured list
+POST /products                 → 201 created
+DELETE /products/42            → 405 Method Not Allowed  (Allow: GET, HEAD)
+GET /files/img/2026/logo.png   → 200 file: img/2026/logo.png
+GET /docs/http/routing         → 200 docs subtree: /docs/http/routing
+GET /nope                      → 404 404 page not found</pre></figure>
+  <p><code>http.Error</code> adds a newline at the end, which the demo trims for tidy output. Notice the built-in 405 body and <code>Allow: GET, HEAD</code>: a <code>GET</code> pattern also serves <code>HEAD</code>.</p>
+
+  <h3>Clashing patterns fail at startup</h3>
+  <figure class="code" data-src="34-http-server/conflict/main.go"><pre><code class="language-go">// Two patterns that match some of the same requests, where neither is more
+// specific, conflict. ServeMux refuses them at registration time (it panics),
+// so ambiguous routing can&#39;t reach production.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;regexp&#34;
+)
+
+// The real message also says where each pattern was registered (an absolute
+// file path); that part is trimmed so the output is the same on any machine.
+var registeredAt = regexp.MustCompile(` \(registered at [^)]*\)`)
+
+func main() {
+	ok := func(http.ResponseWriter, *http.Request) {}
+	mux := http.NewServeMux()
+	mux.HandleFunc(&#34;GET /users/{id}&#34;, ok)
+	mux.HandleFunc(&#34;GET /users/me&#34;, ok) // fine: a literal is more specific than a wildcard
+	fmt.Println(&#34;registered /users/{id} and /users/me&#34;)
+
+	defer func() { fmt.Println(&#34;panic:&#34;, registeredAt.ReplaceAllString(fmt.Sprint(recover()), &#34;&#34;)) }()
+	mux.HandleFunc(&#34;GET /users/{id}/orders&#34;, ok)
+	mux.HandleFunc(&#34;GET /{kind}/me/orders&#34;, ok) // /users/me/orders matches both
+}
+</code></pre><pre class="output" data-run="34-http-server/conflict">registered /users/{id} and /users/me
+panic: pattern &#34;GET /{kind}/me/orders&#34; conflicts with pattern &#34;GET /users/{id}/orders&#34;:
+GET /{kind}/me/orders and GET /users/{id}/orders both match some paths, like &#34;/users/me/orders&#34;.
+But neither is more specific than the other.
+GET /{kind}/me/orders matches &#34;/kind/me/orders&#34;, but GET /users/{id}/orders doesn&#39;t.
+GET /users/{id}/orders matches &#34;/users/id/orders&#34;, but GET /{kind}/me/orders doesn&#39;t.</pre></figure>
+
+  <h3>A production-ready server: timeouts and body limits</h3>
+  <figure class="code" data-src="34-http-server/server/main.go"><pre><code class="language-go">// A production-shaped http.Server: timeouts set, request bodies limited.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;log&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+	&#34;time&#34;
+)
+
+func upload(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1&lt;&lt;10) // 1 KiB limit for this endpoint
+	data, err := io.ReadAll(r.Body)
+	var tooBig *http.MaxBytesError
+	switch {
+	case errors.As(err, &amp;tooBig):
+		http.Error(w, fmt.Sprintf(&#34;body over %d bytes&#34;, tooBig.Limit), http.StatusRequestEntityTooLarge)
+		return
+	case err != nil:
+		http.Error(w, &#34;bad body&#34;, http.StatusBadRequest)
+		return
+	}
+	fmt.Fprintf(w, &#34;stored %d bytes&#34;, len(data))
+}
+
+func newServer(addr string, h http.Handler) *http.Server {
+	return &amp;http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,  // slowloris: clients trickling headers
+		ReadTimeout:       15 * time.Second, // whole request, including body
+		WriteTimeout:      30 * time.Second, // handler + writing the response
+		IdleTimeout:       60 * time.Second, // keep-alive connections between requests
+		MaxHeaderBytes:    1 &lt;&lt; 20,
+	}
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc(&#34;POST /upload&#34;, upload)
+	srv := newServer(&#34;:8080&#34;, mux)
+	fmt.Println(&#34;ReadHeaderTimeout:&#34;, srv.ReadHeaderTimeout, &#34;WriteTimeout:&#34;, srv.WriteTimeout)
+
+	for _, size := range []int{100, 5000} {
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, httptest.NewRequest(&#34;POST&#34;, &#34;/upload&#34;, strings.NewReader(strings.Repeat(&#34;x&#34;, size))))
+		fmt.Printf(&#34;upload %4d bytes → %d %s&#34;, size, rec.Code, rec.Body)
+		if !strings.HasSuffix(rec.Body.String(), &#34;\n&#34;) {
+			fmt.Println()
+		}
+	}
+
+	if false { // in a real program:
+		log.Fatal(srv.ListenAndServe())
+	}
+}
+</code></pre><pre class="output" data-run="34-http-server/server">ReadHeaderTimeout: 5s WriteTimeout: 30s
+upload  100 bytes → 200 stored 100 bytes
+upload 5000 bytes → 413 body over 1024 bytes</pre></figure>
+
+  <h3>One goroutine per request</h3>
+  <figure class="code" data-src="34-http-server/concurrent/main.go"><pre><code class="language-go">// net/http serves each request on its own goroutine. Three slow requests sent
+// at once finish together, not one after another. That&#39;s also why handlers
+// must not touch shared state without synchronization.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;sync&#34;
+	&#34;sync/atomic&#34;
+	&#34;time&#34;
+)
+
+func main() {
+	var inFlight, peak atomic.Int32
+	slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for { // record the highest concurrency seen
+			p := peak.Load()
+			if n &lt;= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		time.Sleep(200 * time.Millisecond) // a slow database call
+		fmt.Fprint(w, &#34;ok&#34;)
+	})
+	srv := httptest.NewServer(slow)
+	defer srv.Close()
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Go(func() {
+			resp, err := srv.Client().Get(srv.URL)
+			if err == nil {
+				resp.Body.Close()
+			}
+		})
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	fmt.Println(&#34;peak concurrent handlers:&#34;, peak.Load())
+	fmt.Println(&#34;3 × 200ms requests took under 600ms:&#34;, elapsed &lt; 600*time.Millisecond)
+}
+</code></pre><pre class="output" data-run="34-http-server/concurrent">peak concurrent handlers: 3
+3 × 200ms requests took under 600ms: true</pre></figure>
+  <p><code>httptest.NewServer</code> listens on a random local port, which is ideal for tests. Shutting down cleanly with <code>srv.Shutdown(ctx)</code> is covered in Topic 39.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Forgetting <code>return</code> after an error</strong><p><code>http.Error(w, …)</code> doesn't stop the handler. Without <code>return</code>, the code goes on to write a second response ("superfluous response.WriteHeader call" in the logs).</p></div>
+  <div class="gotcha"><strong>Setting headers too late</strong><p><code>w.Header().Set(…)</code> after <code>w.Write</code> or <code>w.WriteHeader</code> does nothing, because the headers have already been sent. Set the headers, then the status, then the body.</p></div>
+  <div class="gotcha"><strong>Using <code>http.DefaultServeMux</code></strong><p><code>http.HandleFunc</code> adds to a global mux, which any package you import can also add to (<code>net/http/pprof</code> does). Make your own with <code>http.NewServeMux()</code>.</p></div>
+  <div class="gotcha"><strong><code>GET /</code> catching everything</strong><p>A pattern ending in <code>/</code> covers everything under it, so <code>"GET /"</code> matches every GET. Use <code>"GET /{$}"</code> for the home page only.</p></div>
+  <div class="gotcha"><strong>No timeouts, no body limit</strong><p>The defaults never time out and accept a body of any size. Set server timeouts, and wrap bodies with <code>MaxBytesReader</code>.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Time for the shop to answer real web requests. This topic starts the package <code>httpapi</code> with two endpoints: <code>GET /healthz</code> ("is the program alive?") and <code>GET /v1/products/{sku}</code>. Each later topic in Part 7 adds to it, so some files here are first versions: their label says so, and later topics tell you exactly which lines to add or change.</p>
+  <ol class="build-files">
+    <li>Create <code>httpapi/server.go</code>. <code>Store</code> is what the API needs from storage (just a <code>checkout.Store</code> for now), <code>api</code> holds what every handler needs, and <code>New</code> builds the router. The <code>var h http.Handler = mux</code> line looks pointless today; Topic 36 starts wrapping <code>h</code> in layers:
+      <figure class="code" data-file="shop/part-07/httpapi/server.go"><pre><code class="language-go">// Package httpapi is the shop&#x27;s JSON web API.
+package httpapi
+
+import (
+	&quot;encoding/json&quot;
+	&quot;log/slog&quot;
+	&quot;net/http&quot;
+
+	&quot;github.com/you/dukaan/checkout&quot;
+)
+
+// Store is everything the API needs from storage. It starts as just a
+// checkout.Store; Topic 38 adds accounts, sessions and admin updates.
+type Store interface {
+	checkout.Store
+}
+
+// api holds what every handler needs.
+type api struct {
+	svc   *checkout.Service
+	store Store
+	log   *slog.Logger
+}
+
+// New returns the shop&#x27;s whole API as one http.Handler.
+func New(svc *checkout.Service, store Store, log *slog.Logger) http.Handler {
+	a := &amp;api{svc: svc, store: store, log: log}
+	mux := http.NewServeMux()
+	// Go 1.22+ patterns: a method, then a path with {wildcards}.
+	mux.HandleFunc(&quot;GET /healthz&quot;, a.healthz)
+	mux.HandleFunc(&quot;GET /v1/products/{sku}&quot;, a.getProduct)
+
+	// Each line wraps h in one more layer. The last one added is the
+	// outermost, so it runs first on every request.
+	var h http.Handler = mux
+	return h
+}
+
+func (a *api) healthz(w http.ResponseWriter, r *http.Request) {
+	w.Write([]byte(&quot;ok\n&quot;))
+}
+
+// writeJSON sends v as JSON with the given status code.
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set(&quot;Content-Type&quot;, &quot;application/json&quot;)
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v) // the status is already sent, so an error here can&#x27;t change it
+}
+</code></pre></figure></li>
+    <li>Add <code>httpapi/problem.go</code>. Every error the API sends has one standard shape ("problem details", RFC 9457), so clients only need one way to read errors:
+      <figure class="code" data-src="shop/part-07/httpapi/problem.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;encoding/json&#34;
+	&#34;net/http&#34;
+)
+
+// problem is an error response in the standard &#34;problem details&#34; shape
+// (RFC 9457), so every client can read every error the same way.
+type problem struct {
+	Type   string `json:&#34;type&#34;`
+	Title  string `json:&#34;title&#34;`
+	Status int    `json:&#34;status&#34;`
+	Detail string `json:&#34;detail,omitempty&#34;`
+}
+
+// writeProblem sends an error. detail is shown to the caller, so it must
+// never contain internal details such as SQL or stack traces.
+func writeProblem(w http.ResponseWriter, status int, detail string) {
+	w.Header().Set(&#34;Content-Type&#34;, &#34;application/problem+json&#34;)
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(problem{
+		Type:   &#34;about:blank&#34;, // &#34;nothing more to say than the status code&#34;
+		Title:  http.StatusText(status),
+		Status: status,
+		Detail: detail,
+	})
+}
+</code></pre></figure></li>
+    <li>Add <code>httpapi/products.go</code>. <code>productJSON</code> is the product as the API shows it, separate from <code>catalog.Product</code>, so renaming a Go field can't break clients by accident. <code>fail</code> logs the real error and tells the client nothing about it:
+      <figure class="code" data-file="shop/part-07/httpapi/products.go"><pre><code class="language-go">package httpapi
+
+import (
+	&quot;errors&quot;
+	&quot;net/http&quot;
+
+	&quot;github.com/you/dukaan/catalog&quot;
+	&quot;github.com/you/dukaan/money&quot;
+)
+
+// productJSON is what a product looks like on the wire. It&#x27;s separate
+// from catalog.Product so the API&#x27;s shape can&#x27;t change by accident when
+// the Go struct does. Prices are whole paise: JSON numbers are floats in
+// many clients, and paise never need a decimal point.
+type productJSON struct {
+	SKU          string      `json:&quot;sku&quot;`
+	Name         string      `json:&quot;name&quot;`
+	Category     string      `json:&quot;category&quot;`
+	Price        money.Paise `json:&quot;price&quot;`
+	PriceDisplay string      `json:&quot;price_display&quot;`
+	Stock        int         `json:&quot;stock&quot;`
+}
+
+func toProductJSON(p catalog.Product) productJSON {
+	return productJSON{SKU: p.SKU, Name: p.Name, Category: p.Category, Price: p.Price, PriceDisplay: p.Price.String(), Stock: p.Stock}
+}
+
+func (a *api) getProduct(w http.ResponseWriter, r *http.Request) {
+	p, err := a.store.GetProduct(r.Context(), r.PathValue(&quot;sku&quot;))
+	if errors.Is(err, catalog.ErrNotFound) {
+		writeProblem(w, http.StatusNotFound, &quot;no product with that SKU&quot;)
+		return
+	}
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toProductJSON(p))
+}
+
+// fail logs an unexpected error and sends a 500 that gives nothing away.
+func (a *api) fail(w http.ResponseWriter, r *http.Request, err error) {
+	a.log.ErrorContext(r.Context(), &quot;request failed&quot;, &quot;path&quot;, r.URL.Path, &quot;err&quot;, err)
+	writeProblem(w, http.StatusInternalServerError, &quot;something went wrong on our side&quot;)
+}
+</code></pre></figure></li>
+    <li>Tests don't need a real server: <code>httptest.NewRecorder</code> records what a handler writes. Add the test helpers in <code>httpapi/helpers_test.go</code>; Topics 38 and 43 add a few lines to them:
+      <figure class="code" data-file="shop/part-07/httpapi/helpers_test.go"><pre><code class="language-go">package httpapi
+
+import (
+	&quot;io&quot;
+	&quot;log/slog&quot;
+	&quot;net/http&quot;
+	&quot;net/http/httptest&quot;
+	&quot;strings&quot;
+	&quot;testing&quot;
+
+	&quot;github.com/you/dukaan/catalog&quot;
+	&quot;github.com/you/dukaan/checkout&quot;
+	&quot;github.com/you/dukaan/memstore&quot;
+	&quot;github.com/you/dukaan/payment&quot;
+)
+
+// testShop is the whole API on top of a memory store, for tests.
+type testShop struct {
+	h      http.Handler
+	store  *memstore.Store
+	pay    *payment.Fake
+}
+
+func newShop(t *testing.T) *testShop {
+	t.Helper()
+	store := memstore.New(
+		catalog.Product{SKU: &quot;TEA-01&quot;, Name: &quot;Assam tea&quot;, Category: &quot;Groceries/Tea&quot;, Price: 25000, Stock: 5},
+		catalog.Product{SKU: &quot;MUG-02&quot;, Name: &quot;Steel mug&quot;, Category: &quot;Kitchen&quot;, Price: 19900, Stock: 1},
+		catalog.Product{SKU: &quot;JAR-03&quot;, Name: &quot;Glass jar&quot;, Category: &quot;Kitchen&quot;, Price: 1250, Stock: 9},
+	)
+	pay := &amp;payment.Fake{}
+	svc := &amp;checkout.Service{Store: store, Payments: pay}
+	s := &amp;testShop{h: New(svc, store, slog.New(slog.DiscardHandler)), store: store, pay: pay}
+	return s
+}
+
+// do sends one request through the API and returns the recorded response.
+// hdr is pairs of header name and value.
+func (s *testShop) do(t *testing.T, method, path, body string, hdr ...string) *httptest.ResponseRecorder {
+	t.Helper()
+	var r io.Reader
+	if body != &quot;&quot; {
+		r = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, r)
+	if body != &quot;&quot; {
+		req.Header.Set(&quot;Content-Type&quot;, &quot;application/json&quot;)
+	}
+	for i := 0; i+1 &lt; len(hdr); i += 2 {
+		req.Header.Set(hdr[i], hdr[i+1])
+	}
+	w := httptest.NewRecorder()
+	s.h.ServeHTTP(w, req)
+	return w
+}
+</code></pre></figure></li>
+    <li>Add <code>httpapi/products_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-07/httpapi/products_test.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;encoding/json&#34;
+	&#34;net/http&#34;
+	&#34;testing&#34;
+)
+
+func TestHealthz(t *testing.T) {
+	w := newShop(t).do(t, &#34;GET&#34;, &#34;/healthz&#34;, &#34;&#34;)
+	if w.Code != http.StatusOK || w.Body.String() != &#34;ok\n&#34; {
+		t.Errorf(&#34;GET /healthz = %d %q, want 200 \&#34;ok\\n\&#34;&#34;, w.Code, w.Body)
+	}
+}
+
+func TestGetProduct(t *testing.T) {
+	w := newShop(t).do(t, &#34;GET&#34;, &#34;/v1/products/JAR-03&#34;, &#34;&#34;)
+	if w.Code != http.StatusOK {
+		t.Fatalf(&#34;status = %d, want 200; body %s&#34;, w.Code, w.Body)
+	}
+	if ct := w.Header().Get(&#34;Content-Type&#34;); ct != &#34;application/json&#34; {
+		t.Errorf(&#34;Content-Type = %q&#34;, ct)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &amp;got); err != nil {
+		t.Fatal(err)
+	}
+	// Prices travel as whole paise (no float rounding), plus text for display.
+	if got[&#34;sku&#34;] != &#34;JAR-03&#34; || got[&#34;price&#34;] != 1250.0 || got[&#34;price_display&#34;] != &#34;₹12.50&#34; || got[&#34;stock&#34;] != 9.0 {
+		t.Errorf(&#34;body = %v&#34;, got)
+	}
+}
+
+func TestGetProductMissing(t *testing.T) {
+	w := newShop(t).do(t, &#34;GET&#34;, &#34;/v1/products/NOPE-1&#34;, &#34;&#34;)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf(&#34;status = %d, want 404&#34;, w.Code)
+	}
+	if ct := w.Header().Get(&#34;Content-Type&#34;); ct != &#34;application/problem+json&#34; {
+		t.Errorf(&#34;Content-Type = %q, want application/problem+json&#34;, ct)
+	}
+	var p map[string]any
+	json.Unmarshal(w.Body.Bytes(), &amp;p)
+	if p[&#34;status&#34;] != 404.0 || p[&#34;title&#34;] != &#34;Not Found&#34; || p[&#34;type&#34;] != &#34;about:blank&#34; || p[&#34;detail&#34;] == &#34;&#34; {
+		t.Errorf(&#34;problem = %v&#34;, p)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/httpapi" data-test-run="TestHealthz|TestGetProduct">=== RUN   TestHealthz
+--- PASS: TestHealthz
+=== RUN   TestGetProduct
+--- PASS: TestGetProduct
+PASS
+ok  	github.com/you/dukaan/httpapi</pre></figure></li>
+    <li>Now make <code>cmd/dukaan/main.go</code> serve the API instead of printing the catalog. Replace the whole file. The <code>http.Server</code> has a timeout for every stage of a request; Topic 39 replaces the last line with a proper shutdown:
+      <figure class="code" data-file="shop/part-07/cmd/dukaan/main.go"><pre><code class="language-go">// Command dukaan is the online shop backend you build through the guide.
+package main
+
+import (
+	_ &quot;embed&quot;
+	&quot;fmt&quot;
+	&quot;log&quot;
+	&quot;log/slog&quot;
+	&quot;net/http&quot;
+	&quot;os&quot;
+	&quot;strings&quot;
+	&quot;time&quot;
+
+	&quot;github.com/you/dukaan/catalog&quot;
+	&quot;github.com/you/dukaan/checkout&quot;
+	&quot;github.com/you/dukaan/httpapi&quot;
+	&quot;github.com/you/dukaan/internal/memlimit&quot;
+	&quot;github.com/you/dukaan/internal/runtimeinfo&quot;
+	&quot;github.com/you/dukaan/memstore&quot;
+	&quot;github.com/you/dukaan/payment&quot;
+)
+
+// The catalog file is built into the program (Topic 51 explains embed).
+//
+//go:embed catalog.csv
+var catalogCSV string
+
+func main() {
+	if err := memlimit.Apply(os.Getenv(&quot;DUKAAN_MEMORY_LIMIT&quot;)); err != nil {
+		log.Fatal(err)
+	}
+	log.Println(runtimeinfo.Describe()) // log writes to stderr, with the time
+	fmt.Println(welcome())
+
+	items, err := catalog.ParseCSV(strings.NewReader(catalogCSV))
+	if err != nil {
+		log.Fatal(err)
+	}
+	store := memstore.New(items...)
+	// payment.Fake approves every charge: there&#x27;s no real payment provider.
+	svc := &amp;checkout.Service{Store: store, Payments: &amp;payment.Fake{}}
+
+	// Never use http.ListenAndServe(addr, h) in production: it has no
+	// timeouts, so slow clients can hold connections open forever.
+	srv := &amp;http.Server{
+		Addr:              &quot;localhost:8080&quot;,
+		Handler:           httpapi.New(svc, store, slog.Default()),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	log.Println(&quot;listening on http://localhost:8080&quot;)
+	log.Fatal(srv.ListenAndServe()) // Topic 39 replaces this with a graceful shutdown
+}
+</code></pre></figure></li>
+    <li>Run it, and ask for a product from a second terminal. <code>-i</code> shows the status line and headers too:
+      <figure class="code"><pre><code class="language-sh">$ go run ./cmd/dukaan
+
+$ curl -i localhost:8080/v1/products/TEA-01
+HTTP/1.1 200 OK
+Content-Type: application/json
+…
+{&quot;sku&quot;:&quot;TEA-01&quot;,&quot;name&quot;:&quot;Assam tea 250g&quot;,&quot;category&quot;:&quot;Tea&quot;,&quot;price&quot;:25000,&quot;price_display&quot;:&quot;₹250.00&quot;,&quot;stock&quot;:40}
+
+$ curl -i localhost:8080/v1/products/NOPE-99
+HTTP/1.1 404 Not Found
+Content-Type: application/problem+json
+…
+{&quot;type&quot;:&quot;about:blank&quot;,&quot;title&quot;:&quot;Not Found&quot;,&quot;status&quot;:404,&quot;detail&quot;:&quot;no product with that SKU&quot;}</code></pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-07</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is <code>http.Handler</code>, and how does <code>http.HandlerFunc</code> relate to it?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>http.Handler</code> is any type with <code>ServeHTTP(w, r)</code>; <code>http.HandlerFunc</code> turns a plain function into one.</p>
+    <p><code>http.Handler</code> is an interface with one method, <code>ServeHTTP(http.ResponseWriter, *http.Request)</code>. <code>http.HandlerFunc</code> is a function type that implements it by calling itself, so any function with the right signature can become a Handler: <code>http.HandlerFunc(myFunc)</code>. Routers, middleware and servers all work in terms of Handler, which is why they compose so easily.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you read path parameters and query strings?</summary><div class="answer">
+    <p><b>Short answer:</b> path parameters with <code>r.PathValue("id")</code>, and query strings with <code>r.URL.Query().Get("q")</code>.</p>
+    <p>Path parameters come from wildcards in the pattern: for <code>"GET /users/{id}"</code>, use <code>r.PathValue("id")</code> (Go 1.22+). Query parameters come from <code>r.URL.Query().Get("page")</code>. Form bodies come from <code>r.ParseForm()</code> then <code>r.PostForm</code>, and JSON bodies from <code>json.NewDecoder(r.Body)</code>. All values are strings, so parse and validate them (<code>strconv.Atoi</code>) and return 400 on bad input.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between 404 and 405?</summary><div class="answer">
+    <p><b>Short answer:</b> 404 means no route matches the path; 405 means the path matches but not with that HTTP method.</p>
+    <p>404 Not Found: no route exists for that path. 405 Method Not Allowed: the path exists but not for that method (for example DELETE on a read-only resource), and the response should include an <code>Allow</code> header listing valid methods. Go 1.22+ <code>ServeMux</code> returns the right one automatically when patterns include methods.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Does a Go HTTP server handle requests concurrently?</summary><div class="answer">
+    <p><b>Short answer:</b> yes; every request runs on its own goroutine.</p>
+    <p>Yes. <code>http.Server</code> starts a goroutine per connection, and each request runs its handler on that goroutine, so many requests run in parallel across CPU cores. That means blocking I/O in a handler is fine, but any shared state (maps, counters, caches) must be protected with a mutex, atomics or channels, and <code>-race</code> should be part of testing.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How does the Go 1.22 ServeMux decide which pattern wins?</summary><div class="answer">
+    <p><b>Short answer:</b> the most specific pattern wins, whatever the registration order; two equally specific overlapping patterns panic at startup.</p>
+    <p>The most specific pattern that matches wins. A pattern is more specific if it matches a strict subset of another's requests: a literal segment beats a wildcard, and a pattern with a method beats one without. Registration order doesn't matter. If two patterns overlap and neither is more specific (like <code>/users/{id}/orders</code> and <code>/{kind}/me/orders</code>), registering the second panics with an explanation, so ambiguity is caught at startup.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Which <code>http.Server</code> timeouts would you set and why?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>ReadHeaderTimeout</code>, <code>ReadTimeout</code>, <code>WriteTimeout</code> and <code>IdleTimeout</code>, so slow or idle clients can't hold connections forever.</p>
+    <p><code>ReadHeaderTimeout</code> (for example 5s) stops slowloris clients trickling headers. <code>ReadTimeout</code> covers the full request including the body. <code>WriteTimeout</code> bounds the time from the end of the header read to the end of the response write (it must exceed your slowest handler, or streaming handlers need a <code>ResponseController</code> deadline). <code>IdleTimeout</code> closes idle keep-alive connections. Without them a server can run out of goroutines or file descriptors. Also set per-request deadlines through context for downstream calls.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you limit request body size, and why?</summary><div class="answer">
+    <p><b>Short answer:</b> wrap the body with <code>http.MaxBytesReader</code>, so a huge upload can't use up memory or disk.</p>
+    <p>Wrap the body: <code>r.Body = http.MaxBytesReader(w, r.Body, limit)</code>. Reads past the limit return <code>*http.MaxBytesError</code> and the server closes the connection afterwards. Reply 413. Without a limit, a client can send gigabytes and exhaust memory, especially with <code>io.ReadAll</code> or a JSON decoder reading everything. Pick limits per endpoint (small for JSON, larger for uploads).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why avoid <code>http.DefaultServeMux</code> and <code>http.ListenAndServe</code> in production?</summary><div class="answer">
+    <p><b>Short answer:</b> the global mux can be changed by any package you import, and <code>ListenAndServe</code> has no timeouts.</p>
+    <p><code>DefaultServeMux</code> is global: any package can register routes on it (pprof's debug endpoints appear there just by importing it), which is a security and testability problem. <code>http.ListenAndServe</code> builds a server with zero timeouts. Use <code>mux := http.NewServeMux()</code> and an explicit <code>&amp;http.Server{…timeouts…}</code>, and pass dependencies to handlers through structs rather than globals.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you structure handlers that need a database or logger?</summary><div class="answer">
+    <p><b>Short answer:</b> make them methods on a struct that holds the database and the logger, and build that struct in <code>main</code>.</p>
+    <p>Put dependencies in a struct and make handlers methods on it (<code>func (s *Server) getProduct(w, r)</code>), or use closures that capture dependencies and return a <code>http.HandlerFunc</code>. Construct the struct in <code>main</code> with real implementations and in tests with fakes. Avoid package-level globals, which make testing and concurrency harder. A <code>routes()</code> method that registers everything keeps the route table in one readable place.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>When would you still pick a router like chi or a framework like Gin or Echo?</summary><div class="answer">
+    <p><b>Short answer:</b> when you want features the standard library leaves out, such as route groups, built-in middleware, or binding and validation helpers.</p>
+    <p>After Go 1.22, the stdlib mux covers methods, wildcards and precedence. chi remains popular because it's <code>net/http</code>-compatible and adds route groups with per-group middleware and subrouter mounting. Gin and Echo add their own context type, binding and validation, and conveniences, at the cost of a non-standard handler signature and lock-in. Choose stdlib or chi for most services and keep handlers as <code>http.Handler</code>. Adopt a framework when a team already standardizes on it.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What happens if a handler panics?</summary><div class="answer">
+    <p><b>Short answer:</b> the server recovers the panic and closes that one connection; add recovery middleware to log it and return a proper 500.</p>
+    <p><code>net/http</code> recovers panics in handlers, logs them with a stack trace, and closes the connection, so the client gets a broken response rather than a 500, but the server keeps running. (<code>http.ErrAbortHandler</code> aborts silently.) Production services add recovery middleware (Topic 36) to log with context, increment a metric and return a proper 500. Panics in goroutines a handler started are <em>not</em> recovered and crash the whole process.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How does request cancellation work in net/http?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>r.Context()</code> is cancelled when the client disconnects or the request finishes; pass it to database and HTTP calls so they stop too.</p>
+    <p>Each request has a context, <code>r.Context()</code>, which is cancelled when the client disconnects, when an HTTP/2 stream is reset, or when the handler returns. Pass it to every downstream call (<code>db.QueryContext(r.Context(), …)</code>, outgoing HTTP requests) so work stops when nobody is waiting for the answer (Topic 25). Add per-request deadlines with <code>context.WithTimeout</code> or <code>http.TimeoutHandler</code>. Server shutdown cancels base contexts set with <code>BaseContext</code>.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Everything is an <code>http.Handler</code>. Routers and middleware are Handlers that call other Handlers.</li>
+    <li>Go 1.22+ patterns: <code>"GET /items/{id}"</code>, <code>{rest...}</code> and <code>{$}</code>. The most specific wins, clashes panic, and 405 and 404 are automatic.</li>
+    <li>Each request runs on its own goroutine: waiting is fine, but protect shared data.</li>
+    <li>In production: your own mux, an <code>http.Server</code> with timeouts, and <code>MaxBytesReader</code>.</li>
+    <li>Headers, then status, then body. And <code>return</code> after writing an error.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

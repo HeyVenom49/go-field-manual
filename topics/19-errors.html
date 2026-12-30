@@ -1,0 +1,693 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Errors as Values · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/error-wrap-chain.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="19-errors">
+<main class="topic">
+<header>
+  <p class="kicker">Part 3, topic 19</p>
+  <h1>Errors as Values</h1>
+  <p class="lede">Go doesn't use exceptions for normal failures. A function returns an <code>error</code> value, and you decide what to do right where it happens. This page covers named error values (sentinels), your own error types, adding context with <code>%w</code>, <code>errors.Is</code>/<code>As</code>/<code>Join</code>, and how a backend turns errors into HTTP responses.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p><code>error</code> is a built-in interface with one method:</p>
+  <pre><code class="language-go">type error interface {
+	Error() string
+}</code></pre>
+  <p>By habit, a function that can fail returns the error as its <strong>last</strong> result, and <code>nil</code> means success. The caller checks it straight away:</p>
+  <pre><code class="language-go">user, err := repo.Find(ctx, id)
+if err != nil {
+	return fmt.Errorf("load user %d: %w", id, err)
+}</code></pre>
+  <p>The failure path is right there in the code, not hidden in a <code>throw</code> several functions away. The cost is more lines, and Go accepts that on purpose.</p>
+  <aside class="hook"><p>A Go error is an envelope handed back, not a fire alarm. The function returns it, and the caller decides what to do: try again, tell the customer, or pass it up with a note attached.</p><p><b>Remember:</b> Errors are values: return them, check them, add context.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> Instead of wrapping a block in <code>try { … } catch (e) { … }</code>, every call that can fail returns <code>(result, err)</code>, and you check it right away. It's like the <code>const [data, error] = await to(promise)</code> helpers some JS code uses. Nothing jumps to a faraway <code>catch</code>. Go's <code>panic</code> exists, but it's for bugs (Topic 20), not for "user not found".</aside>
+
+  <h3>Three kinds of errors</h3>
+  <table>
+    <tr><th>Kind</th><th>Example</th><th>Caller checks with</th><th>Use when</th></tr>
+    <tr><td>Sentinel (a named error value)</td><td><code>var ErrNotFound = errors.New("not found")</code></td><td><code>errors.Is(err, ErrNotFound)</code></td><td>the caller only needs to know <em>which</em> problem happened</td></tr>
+    <tr><td>Error type</td><td><code>type ValidationError struct{ Field string }</code></td><td><code>errors.As(err, &amp;verr)</code></td><td>the caller needs <em>details</em> (which field, when to retry, a status code)</td></tr>
+    <tr><td>Opaque (just a message)</td><td><code>fmt.Errorf("dial %s: %v", addr, err)</code></td><td>only <code>err != nil</code></td><td>the caller shouldn't depend on the details</td></tr>
+  </table>
+
+  <h3>Wrapping</h3>
+  <p><strong>Wrapping</strong> means adding context to an error while keeping the original inside it.</p>
+  <ul>
+    <li><code>fmt.Errorf("context: %w", err)</code> adds context <em>and</em> keeps the original reachable through <code>Unwrap()</code>. You can use several <code>%w</code> in one call.</li>
+    <li><code>%v</code> includes the original's text but <strong>hides</strong> the error itself. Use it on purpose when callers shouldn't depend on it.</li>
+    <li><code>errors.Is</code> and <code>errors.As</code> search the whole chain of wrapped errors (and every branch of joined errors). <code>errors.AsType[T]</code> (Go 1.26+) is a generic version of <code>As</code>.</li>
+    <li><code>errors.Join(errs...)</code> (Go 1.20+) combines several errors into one, and returns <code>nil</code> if they're all nil.</li>
+  </ul>
+  <aside class="hook"><p>Wrapping is putting a letter inside a bigger envelope, with a note on the outside: "while placing order 42". <code>errors.Is</code> opens the envelopes one by one until it finds the letter it's looking for.</p><p><b>Remember:</b> Wrap with <code>%w</code>; check with <code>errors.Is</code> and <code>errors.As</code>.</p></aside>
+
+  <h3>Handle each error once</h3>
+  <p>Either <strong>handle</strong> an error (retry, use a fallback, turn it into a response, log it), or <strong>return</strong> it with context. Not both. Logging at every layer gives you five log lines for one failure. Usually only the outermost layer, such as the HTTP handler or the job runner, logs.</p>
+  <aside class="hook"><p>Treat an error like a parcel: either you deal with it, or you pass it on. If you log it and pass it on, everyone up the chain logs it again, and one problem fills the logs five times.</p><p><b>Remember:</b> Handle it or return it, never both.</p></aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: the wrap chain</h2>
+  <div class="anim" data-anim="error-wrap-chain" aria-label="Animation of wrapping errors with %w and searching the chain with errors.Is, errors.As and errors.Join"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Turning business errors into the right HTTP status</h3>
+    <p>A user service has three layers. The <strong>repository</strong> (the code that talks to the database) turns <code>sql.ErrNoRows</code> into the service's own sentinel <code>user.ErrNotFound</code>. That way the upper layers never need to import database packages. The <strong>service</strong> checks input and returns a <code>*ValidationError</code> with the field name. It also wraps repository errors with context (<code>rename user 7: …</code>).</p>
+    <p>One function in the <strong>HTTP layer</strong> turns errors into responses. <code>errors.Is(err, ErrNotFound)</code> → 404. <code>errors.As(err, &amp;verr)</code> → 400, with the field in the JSON body. Anything else → 500 with a general message, while the full wrapped error is logged with the request ID. Clients never see "connection refused to 10.0.3.7:5432", and the engineers on call see exactly which call failed and why.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Returning, wrapping and checking</h3>
+  <figure class="code" data-src="19-errors/basics/main.go"><pre><code class="language-go">// Errors are ordinary values returned as the last result. Check them right away.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;strconv&#34;
+)
+
+func parseQuantity(s string) (int, error) {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		// add context and wrap the cause with %w
+		return 0, fmt.Errorf(&#34;parse quantity %q: %w&#34;, s, err)
+	}
+	if n &lt;= 0 {
+		return 0, errors.New(&#34;quantity must be positive&#34;) // a simple error value
+	}
+	return n, nil
+}
+
+func main() {
+	for _, in := range []string{&#34;3&#34;, &#34;abc&#34;, &#34;-1&#34;} {
+		n, err := parseQuantity(in)
+		if err != nil {
+			fmt.Println(&#34;error:&#34;, err)
+			continue
+		}
+		fmt.Println(&#34;ok:&#34;, n)
+	}
+
+	// The wrapped cause is still inspectable
+	_, err := parseQuantity(&#34;abc&#34;)
+	var numErr *strconv.NumError
+	fmt.Println(&#34;is a NumError?&#34;, errors.As(err, &amp;numErr), &#34;| func:&#34;, numErr.Func)
+	fmt.Println(&#34;is ErrSyntax?&#34;, errors.Is(err, strconv.ErrSyntax))
+}
+</code></pre><pre class="output" data-run="19-errors/basics">ok: 3
+error: parse quantity &#34;abc&#34;: strconv.Atoi: parsing &#34;abc&#34;: invalid syntax
+error: quantity must be positive
+is a NumError? true | func: Atoi
+is ErrSyntax? true</pre></figure>
+
+  <h3>Layers: sentinel, error type, status mapping</h3>
+  <figure class="code" data-src="19-errors/layers/main.go"><pre><code class="language-go">// Repository → service → HTTP handler: sentinel errors and error types travel
+// up the layers wrapped with context, and the handler maps them to status codes.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+)
+
+// ErrNotFound is a sentinel: callers compare with errors.Is.
+var ErrNotFound = errors.New(&#34;not found&#34;)
+
+// ValidationError is an error type: callers extract details with errors.As.
+type ValidationError struct {
+	Field, Reason string
+}
+
+func (e *ValidationError) Error() string { return e.Field + &#34;: &#34; + e.Reason }
+
+// --- repository layer
+func findUser(id int) (string, error) {
+	if id == 404 {
+		return &#34;&#34;, ErrNotFound
+	}
+	if id == 500 {
+		return &#34;&#34;, errors.New(&#34;connection refused&#34;)
+	}
+	return &#34;asha&#34;, nil
+}
+
+// --- service layer
+func renameUser(id int, name string) error {
+	if name == &#34;&#34; {
+		return &amp;ValidationError{Field: &#34;name&#34;, Reason: &#34;must not be empty&#34;}
+	}
+	if _, err := findUser(id); err != nil {
+		return fmt.Errorf(&#34;rename user %d: %w&#34;, id, err) // wrap with context
+	}
+	return nil
+}
+
+// --- HTTP layer: decide the status code once, at the edge
+func statusFor(err error) int {
+	var verr *ValidationError
+	switch {
+	case err == nil:
+		return http.StatusOK
+	case errors.Is(err, ErrNotFound):
+		return http.StatusNotFound
+	case errors.As(err, &amp;verr):
+		return http.StatusBadRequest
+	default:
+		return http.StatusInternalServerError // log the details, show a generic message
+	}
+}
+
+func main() {
+	cases := []struct {
+		id   int
+		name string
+	}{{1, &#34;ravi&#34;}, {404, &#34;ravi&#34;}, {1, &#34;&#34;}, {500, &#34;ravi&#34;}}
+
+	for _, c := range cases {
+		err := renameUser(c.id, c.name)
+		fmt.Printf(&#34;id=%-4d %-36v → %d\n&#34;, c.id, err, statusFor(err))
+	}
+}
+</code></pre><pre class="output" data-run="19-errors/layers">id=1    &lt;nil&gt;                                → 200
+id=404  rename user 404: not found           → 404
+id=1    name: must not be empty              → 400
+id=500  rename user 500: connection refused  → 500</pre></figure>
+
+  <h3>Reporting several problems with <code>errors.Join</code></h3>
+  <figure class="code" data-src="19-errors/join/main.go"><pre><code class="language-go">// errors.Join collects several errors, e.g. every invalid field in a form.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;strings&#34;
+)
+
+var ErrRequired = errors.New(&#34;required&#34;)
+
+type SignupForm struct {
+	Email, Password string
+	Age             int
+}
+
+func (f SignupForm) Validate() error {
+	var errs []error
+	if f.Email == &#34;&#34; {
+		errs = append(errs, fmt.Errorf(&#34;email: %w&#34;, ErrRequired))
+	} else if !strings.Contains(f.Email, &#34;@&#34;) {
+		errs = append(errs, errors.New(&#34;email: invalid format&#34;))
+	}
+	if len(f.Password) &lt; 8 {
+		errs = append(errs, errors.New(&#34;password: at least 8 characters&#34;))
+	}
+	if f.Age &lt; 13 {
+		errs = append(errs, errors.New(&#34;age: must be 13 or older&#34;))
+	}
+	return errors.Join(errs...) // nil if errs is empty
+}
+
+func main() {
+	err := SignupForm{Password: &#34;abc&#34;, Age: 10}.Validate()
+	fmt.Println(err) // one line per joined error
+	fmt.Println(&#34;--&#34;)
+	fmt.Println(&#34;any field required?&#34;, errors.Is(err, ErrRequired)) // Is searches every branch
+
+	// The joined error exposes its parts via Unwrap() []error
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		fmt.Println(&#34;problems:&#34;, len(multi.Unwrap()))
+	}
+
+	fmt.Println(&#34;valid form error:&#34;, SignupForm{&#34;a@x.io&#34;, &#34;longpassword&#34;, 30}.Validate())
+}
+</code></pre><pre class="output" data-run="19-errors/join">email: required
+password: at least 8 characters
+age: must be 13 or older
+--
+any field required? true
+problems: 3
+valid form error: &lt;nil&gt;</pre></figure>
+
+  <h3>Your own types: extra data, an <code>Is</code> method, and <code>errors.AsType</code></h3>
+  <figure class="code" data-src="19-errors/custom/main.go"><pre><code class="language-go">// Custom error types can carry data, define how they match (Is), and be
+// extracted generically with errors.AsType (Go 1.26+).
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+// APIError is returned by a payment provider client.
+type APIError struct {
+	Code       string
+	StatusCode int
+	RetryAfter time.Duration
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf(&#34;payment API: %s (HTTP %d)&#34;, e.Code, e.StatusCode)
+}
+
+// Is lets errors.Is(err, ErrRateLimited) match any APIError with code &#34;rate_limited&#34;.
+func (e *APIError) Is(target error) bool {
+	t, ok := target.(*APIError)
+	return ok &amp;&amp; t.Code == e.Code
+}
+
+var ErrRateLimited = &amp;APIError{Code: &#34;rate_limited&#34;}
+
+func charge() error {
+	err := &amp;APIError{Code: &#34;rate_limited&#34;, StatusCode: 429, RetryAfter: 2 * time.Second}
+	return fmt.Errorf(&#34;charge order 1001: %w&#34;, err)
+}
+
+func main() {
+	err := charge()
+	fmt.Println(err)
+
+	fmt.Println(&#34;rate limited?&#34;, errors.Is(err, ErrRateLimited))
+
+	// classic form: declare a target variable and pass its address
+	var apiErr *APIError
+	if errors.As(err, &amp;apiErr) {
+		fmt.Println(&#34;As: retry after&#34;, apiErr.RetryAfter)
+	}
+
+	// generic form (Go 1.26+): no target variable needed
+	if e, ok := errors.AsType[*APIError](err); ok {
+		fmt.Println(&#34;AsType: status&#34;, e.StatusCode)
+	}
+
+	fmt.Println(&#34;unwrapped once:&#34;, errors.Unwrap(err))
+}
+</code></pre><pre class="output" data-run="19-errors/custom">charge order 1001: payment API: rate_limited (HTTP 429)
+rate limited? true
+As: retry after 2s
+AsType: status 429
+unwrapped once: payment API: rate_limited (HTTP 429)</pre></figure>
+
+  <h3>The typed-nil error trap</h3>
+  <p>The same gotcha as in Topic 14, seen from the caller's side: a save that worked is treated as a failure.</p>
+  <figure class="code" data-src="19-errors/typednil/main.go"><pre><code class="language-go">// The typed-nil trap with errors: a nil *ValidationError returned as an error
+// is NOT nil, so the success path looks like a failure.
+package main
+
+import &#34;fmt&#34;
+
+type ValidationError struct{ Field string }
+
+func (e *ValidationError) Error() string { return &#34;invalid &#34; + e.Field }
+
+func validateBuggy(email string) error {
+	var verr *ValidationError
+	if email == &#34;&#34; {
+		verr = &amp;ValidationError{&#34;email&#34;}
+	}
+	return verr // BUG: non-nil interface holding a nil pointer
+}
+
+func validate(email string) error {
+	if email == &#34;&#34; {
+		return &amp;ValidationError{&#34;email&#34;}
+	}
+	return nil
+}
+
+func save(email string, check func(string) error) string {
+	if err := check(email); err != nil {
+		return fmt.Sprintf(&#34;rejected (err type %T)&#34;, err)
+	}
+	return &#34;saved&#34;
+}
+
+func main() {
+	fmt.Println(&#34;buggy:&#34;, save(&#34;asha@x.io&#34;, validateBuggy))
+	fmt.Println(&#34;fixed:&#34;, save(&#34;asha@x.io&#34;, validate))
+	fmt.Println(&#34;fixed, empty:&#34;, save(&#34;&#34;, validate))
+}
+</code></pre><pre class="output" data-run="19-errors/typednil">buggy: rejected (err type *main.ValidationError)
+fixed: saved
+fixed, empty: rejected (err type *main.ValidationError)</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Comparing with <code>==</code> after wrapping</strong><p><code>err == ErrNotFound</code> is false once anything has wrapped it. Always use <code>errors.Is</code>.</p></div>
+  <div class="gotcha"><strong>Shadowed <code>err</code></strong><p><code>if x, err := f(); err != nil {…}</code> inside a block makes a new <code>err</code>, so an outer <code>err</code> you check later is still nil (Topic 3).</p></div>
+  <div class="gotcha"><strong>Ignoring errors with <code>_</code></strong><p><code>json.Unmarshal(b, &amp;v)</code> without a check quietly leaves <code>v</code> empty. Linters (<code>errcheck</code>, staticcheck) catch this. Even <code>rows.Close()</code> and <code>tx.Commit()</code> return errors worth checking.</p></div>
+  <div class="gotcha"><strong>Messages that repeat themselves</strong><p>"failed to get user: failed to query: failed to dial" is noise. Add only the context you have ("get user 7: query: dial db:5432"), in lowercase, with no full stop at the end, because messages get joined together.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Write the checkout service: it prices the cart from the store, reserves the stock, takes the payment and marks the order paid. Each way it can fail gets its own error value, so the shop can tell the customer exactly what went wrong. Running out of stock even says which product and how many are left.</p>
+  <ol class="build-files">
+    <li>Create <code>checkout/errors.go</code>. The <code>Is</code> method makes <code>errors.Is(err, ErrOutOfStock)</code> true for an <code>*OutOfStockError</code>:
+      <figure class="code" data-src="shop/part-03/checkout/errors.go"><pre><code class="language-go">package checkout
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+)
+
+// Errors a caller can check with errors.Is. Each one means something
+// different to a customer, so each one gets its own value.
+var (
+	ErrEmptyCart  = errors.New(&#34;checkout: cart is empty&#34;)
+	ErrBadQty     = errors.New(&#34;checkout: quantity must be 1 to 999&#34;)
+	ErrOutOfStock = errors.New(&#34;checkout: out of stock&#34;)
+	ErrPayment    = errors.New(&#34;checkout: payment failed&#34;)
+)
+
+// OutOfStockError says which product ran out, so the shop can tell the
+// customer exactly what to change. errors.Is(err, ErrOutOfStock) is true
+// for it, and errors.As gets the details out.
+type OutOfStockError struct {
+	SKU        string
+	Want, Have int
+}
+
+func (e *OutOfStockError) Error() string {
+	return fmt.Sprintf(&#34;checkout: not enough %s: want %d, have %d&#34;, e.SKU, e.Want, e.Have)
+}
+
+// Is makes errors.Is(err, ErrOutOfStock) match this error.
+func (e *OutOfStockError) Is(target error) bool {
+	return target == ErrOutOfStock
+}
+</code></pre></figure></li>
+    <li>In <code>memstore/memstore.go</code>, import <code>checkout</code> and replace the "not enough" error with an <code>*OutOfStockError</code>:
+      <figure class="code" data-in="shop/part-03/memstore/memstore.go"><pre><code class="language-go">import (
+	// ...
+	&quot;github.com/you/dukaan/checkout&quot;
+	// ...
+)
+
+// ...
+		if !p.Has(qty) {
+			return &amp;checkout.OutOfStockError{SKU: sku, Want: qty, Have: p.Stock}
+		}
+</code></pre></figure></li>
+    <li>Create <code>checkout/service.go</code>. Prices always come from the store, never from the cart. If the payment fails, <code>SetStatus(…, Cancelled)</code> puts the stock back, and the error wraps both <code>ErrPayment</code> and the provider's own error (two <code>%w</code> in one message, Go 1.20+):
+      <figure class="code" data-src="shop/part-03/checkout/service.go"><pre><code class="language-go">package checkout
+
+import (
+	&#34;context&#34;
+	&#34;crypto/rand&#34;
+	&#34;encoding/hex&#34;
+	&#34;fmt&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// Service turns a cart into a paid order.
+type Service struct {
+	Store    Store
+	Payments Payments
+	Now      func() time.Time // nil means time.Now; tests pass a fixed clock
+	NewID    func() string    // nil means a random ID like &#34;ord_3f9c…&#34;
+}
+
+// Checkout prices the lines from the store, reserves the stock, charges
+// the customer and marks the order paid. If the payment fails, the stock
+// goes back and the order is cancelled. key makes a retried payment safe.
+func (s *Service) Checkout(ctx context.Context, customerID string, lines []order.Line, key string) (order.Order, error) {
+	if len(lines) == 0 {
+		return order.Order{}, ErrEmptyCart
+	}
+	priced := make([]order.Line, len(lines))
+	for i, l := range lines {
+		if l.Qty &lt; 1 || l.Qty &gt; 999 {
+			return order.Order{}, fmt.Errorf(&#34;%s: %w&#34;, l.SKU, ErrBadQty)
+		}
+		p, err := s.Store.GetProduct(ctx, l.SKU)
+		if err != nil {
+			return order.Order{}, fmt.Errorf(&#34;checkout: %w&#34;, err)
+		}
+		priced[i] = order.Line{SKU: p.SKU, Qty: l.Qty, Price: p.Price} // never trust a price from the cart
+	}
+
+	o := order.Order{ID: s.newID(), CustomerID: customerID, Lines: priced, Status: order.Pending}
+	o.Total = o.Sum()
+	o.Touch(s.now())
+	if err := s.Store.PlaceOrder(ctx, o); err != nil {
+		return order.Order{}, fmt.Errorf(&#34;checkout: %w&#34;, err)
+	}
+
+	if key == &#34;&#34; {
+		key = o.ID
+	}
+	if _, err := s.Payments.Charge(ctx, key, o.Total); err != nil {
+		// Give the stock back. If that fails too, report both errors.
+		if cerr := s.Store.SetStatus(ctx, o.ID, order.Cancelled); cerr != nil {
+			return order.Order{}, fmt.Errorf(&#34;%w: %w (and cancelling failed: %w)&#34;, ErrPayment, err, cerr)
+		}
+		return order.Order{}, fmt.Errorf(&#34;%w: %w&#34;, ErrPayment, err)
+	}
+	if err := s.Store.SetStatus(ctx, o.ID, order.Paid); err != nil {
+		return order.Order{}, fmt.Errorf(&#34;checkout: mark paid: %w&#34;, err)
+	}
+	o.Status = order.Paid
+	return o, nil
+}
+
+func (s *Service) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s *Service) newID() string {
+	if s.NewID != nil {
+		return s.NewID()
+	}
+	b := make([]byte, 8)
+	rand.Read(b) // crypto/rand: order IDs shouldn&#39;t be guessable
+	return &#34;ord_&#34; + hex.EncodeToString(b)
+}
+</code></pre></figure></li>
+    <li>Add <code>checkout/service_test.go</code> and run it. It's in package <code>checkout_test</code>, so it uses the service from outside, the way the rest of the shop will:
+      <figure class="code" data-src="shop/part-03/checkout/service_test.go"><pre><code class="language-go">package checkout_test
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/memstore&#34;
+	&#34;github.com/you/dukaan/order&#34;
+	&#34;github.com/you/dukaan/payment&#34;
+)
+
+var errDeclined = errors.New(&#34;card declined&#34;)
+
+func newService(pay *payment.Fake) (*checkout.Service, *memstore.Store) {
+	store := memstore.New(
+		catalog.Product{SKU: &#34;TEA-01&#34;, Name: &#34;Assam tea&#34;, Price: 25000, Stock: 5},
+		catalog.Product{SKU: &#34;MUG-02&#34;, Name: &#34;Steel mug&#34;, Price: 19900, Stock: 1},
+	)
+	n := 0
+	svc := &amp;checkout.Service{
+		Store:    store,
+		Payments: pay,
+		Now:      func() time.Time { return time.Date(2026, 3, 7, 10, 0, 0, 0, time.UTC) },
+		NewID:    func() string { n++; return &#34;ord_&#34; + string(rune(&#39;0&#39;+n)) },
+	}
+	return svc, store
+}
+
+func stock(t *testing.T, s *memstore.Store, sku string) int {
+	t.Helper()
+	p, err := s.GetProduct(context.Background(), sku)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p.Stock
+}
+
+func TestCheckoutHappyPath(t *testing.T) {
+	svc, store := newService(&amp;payment.Fake{})
+	// The cart&#39;s prices are zero: checkout must use the store&#39;s prices.
+	o, err := svc.Checkout(context.Background(), &#34;cust_1&#34;, []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 2}, {SKU: &#34;MUG-02&#34;, Qty: 1}}, &#34;key-1&#34;)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Status != order.Paid || o.ID != &#34;ord_1&#34; || o.CustomerID != &#34;cust_1&#34; {
+		t.Errorf(&#34;order = %+v&#34;, o)
+	}
+	if o.Total != 69900 { // 2 × ₹250 + ₹199; prices already include GST
+		t.Errorf(&#34;Total = %d, want 69900&#34;, o.Total)
+	}
+	if o.CreatedAt.IsZero() {
+		t.Error(&#34;CreatedAt not set&#34;)
+	}
+	saved, _ := store.GetOrder(context.Background(), &#34;ord_1&#34;)
+	if saved.Status != order.Paid {
+		t.Errorf(&#34;stored status = %s, want paid&#34;, saved.Status)
+	}
+	if got := stock(t, store, &#34;TEA-01&#34;); got != 3 {
+		t.Errorf(&#34;tea stock = %d, want 3&#34;, got)
+	}
+}
+
+func TestCheckoutEmpty(t *testing.T) {
+	svc, _ := newService(&amp;payment.Fake{})
+	_, err := svc.Checkout(context.Background(), &#34;cust_1&#34;, nil, &#34;k&#34;)
+	if !errors.Is(err, checkout.ErrEmptyCart) {
+		t.Errorf(&#34;err = %v, want ErrEmptyCart&#34;, err)
+	}
+	_, err = svc.Checkout(context.Background(), &#34;cust_1&#34;, []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 0}}, &#34;k&#34;)
+	if !errors.Is(err, checkout.ErrBadQty) {
+		t.Errorf(&#34;qty 0: err = %v, want ErrBadQty&#34;, err)
+	}
+}
+
+func TestCheckoutOutOfStock(t *testing.T) {
+	svc, store := newService(&amp;payment.Fake{})
+	_, err := svc.Checkout(context.Background(), &#34;cust_1&#34;, []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 1}, {SKU: &#34;MUG-02&#34;, Qty: 3}}, &#34;k&#34;)
+	if !errors.Is(err, checkout.ErrOutOfStock) {
+		t.Fatalf(&#34;err = %v, want ErrOutOfStock&#34;, err)
+	}
+	var oos *checkout.OutOfStockError
+	if !errors.As(err, &amp;oos) || oos.SKU != &#34;MUG-02&#34; || oos.Want != 3 || oos.Have != 1 {
+		t.Errorf(&#34;OutOfStockError = %+v, want MUG-02 want 3 have 1&#34;, oos)
+	}
+	if got := stock(t, store, &#34;TEA-01&#34;); got != 5 {
+		t.Errorf(&#34;tea stock = %d, want 5 (nothing taken)&#34;, got)
+	}
+}
+
+func TestCheckoutUnknownSKU(t *testing.T) {
+	svc, _ := newService(&amp;payment.Fake{})
+	_, err := svc.Checkout(context.Background(), &#34;cust_1&#34;, []order.Line{{SKU: &#34;NOPE-1&#34;, Qty: 1}}, &#34;k&#34;)
+	if !errors.Is(err, catalog.ErrNotFound) {
+		t.Errorf(&#34;err = %v, want catalog.ErrNotFound&#34;, err)
+	}
+}
+
+func TestCheckoutPaymentFails(t *testing.T) {
+	svc, store := newService(&amp;payment.Fake{Fail: errDeclined})
+	_, err := svc.Checkout(context.Background(), &#34;cust_1&#34;, []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 2}}, &#34;k&#34;)
+	if !errors.Is(err, checkout.ErrPayment) || !errors.Is(err, errDeclined) {
+		t.Fatalf(&#34;err = %v, want both ErrPayment and the provider&#39;s error&#34;, err)
+	}
+	if got := stock(t, store, &#34;TEA-01&#34;); got != 5 {
+		t.Errorf(&#34;tea stock = %d, want 5 (given back)&#34;, got)
+	}
+	o, _ := store.GetOrder(context.Background(), &#34;ord_1&#34;)
+	if o.Status != order.Cancelled {
+		t.Errorf(&#34;order status = %s, want cancelled&#34;, o.Status)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-03/checkout" data-test-run="TestCheckoutHappyPath|TestCheckoutEmpty|TestCheckoutOutOfStock|TestCheckoutUnknownSKU|TestCheckoutPaymentFails">=== RUN   TestCheckoutHappyPath
+--- PASS: TestCheckoutHappyPath
+=== RUN   TestCheckoutEmpty
+--- PASS: TestCheckoutEmpty
+=== RUN   TestCheckoutOutOfStock
+--- PASS: TestCheckoutOutOfStock
+=== RUN   TestCheckoutUnknownSKU
+--- PASS: TestCheckoutUnknownSKU
+=== RUN   TestCheckoutPaymentFails
+--- PASS: TestCheckoutPaymentFails
+PASS
+ok  	github.com/you/dukaan/checkout</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-03</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How does Go handle errors, and why no exceptions?</summary><div class="answer">
+    <p><b>Short answer:</b> functions return an <code>error</code> value, and the caller checks it right away; failures are normal values, not jumps to a distant <code>catch</code>.</p>
+    <p>Functions return an <code>error</code> as the last value, and callers check <code>if err != nil</code> right after the call. The designers chose explicit values over exceptions so the control flow is visible: you can see where every failure is handled, and errors can't jump silently across many frames. Errors are ordinary values, so they can be stored, wrapped, compared and passed around. <code>panic</code> exists, but it's reserved for programmer errors and unrecoverable states.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is the <code>error</code> type?</summary><div class="answer">
+    <p><b>Short answer:</b> a built-in interface with one method, <code>Error() string</code>.</p>
+    <p>A built-in interface with one method, <code>Error() string</code>. Any type with that method is an error. <code>errors.New("msg")</code> and <code>fmt.Errorf(...)</code> create simple ones, and you can define your own struct types to carry extra data. A nil <code>error</code> means "no error".</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between <code>errors.New</code> and <code>fmt.Errorf</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>errors.New</code> makes an error from fixed text; <code>fmt.Errorf</code> formats a message and can wrap another error with <code>%w</code>.</p>
+    <p><code>errors.New</code> creates an error with a fixed message, often stored in a package-level variable as a sentinel. <code>fmt.Errorf</code> formats a message with values, and with the <code>%w</code> verb it wraps another error, keeping it reachable for <code>errors.Is</code>/<code>As</code>. Use <code>fmt.Errorf</code> to add context as errors travel up the call stack.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is a sentinel error?</summary><div class="answer">
+    <p><b>Short answer:</b> a named error value, like <code>ErrNotFound</code>, that callers check for with <code>errors.Is</code>.</p>
+    <p>A package-level error variable that represents a specific condition, like <code>io.EOF</code>, <code>sql.ErrNoRows</code> or <code>os.ErrNotExist</code>. Callers detect it with <code>errors.Is(err, io.EOF)</code>. Sentinels become part of your public API, so define them only for conditions callers genuinely need to react to, such as "not found" or "already exists".</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What's the difference between <code>errors.Is</code> and <code>errors.As</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>errors.Is</code> asks "is this error (or anything it wraps) this specific value?"; <code>errors.As</code> asks "is any of them this type?" and gives it to you.</p>
+    <p><code>errors.Is(err, target)</code> reports whether any error in the chain <em>equals</em> the target value (or has an <code>Is</code> method that says it matches). Use it for sentinels. <code>errors.As(err, &amp;target)</code> finds the first error in the chain that is <em>assignable to the target's type</em> and stores it in the target. Use it to extract a custom error type and read its fields. Both traverse <code>Unwrap() error</code> and <code>Unwrap() []error</code>. Go 1.26 added <code>errors.AsType[T]</code>, which returns the match directly.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary><code>%w</code> vs <code>%v</code> in <code>fmt.Errorf</code>: when to use which?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>%w</code> keeps the original error reachable for <code>errors.Is</code>/<code>As</code>; <code>%v</code> keeps only its text.</p>
+    <p>Both include the inner error's text. <code>%w</code> also wraps it, so callers can inspect the cause with <code>errors.Is</code>/<code>As</code>, which makes the inner error part of your API contract. <code>%v</code> flattens it to text and hides the cause. Use <code>%w</code> when callers should be able to react to the underlying condition (your own sentinels and types). Use <code>%v</code> at boundaries where exposing an implementation detail (a specific database driver's error) would couple callers to it.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Explain the typed-nil error bug.</summary><div class="answer">
+    <p><b>Short answer:</b> returning a nil pointer of your error type as an <code>error</code> makes a non-nil interface, so <code>err != nil</code> is true even on success.</p>
+    <p>If a function returns a variable of a concrete pointer error type that happens to be nil (<code>var e *MyErr; return e</code>), the returned <code>error</code> interface has a non-nil type word, so <code>err != nil</code> is true even though nothing failed. Callers then treat success as failure. Fix it by returning a literal <code>nil</code> on success and never declaring concrete error type variables that flow into an <code>error</code> return. Linters like nilness help, but code review awareness is the main defense.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Where should errors be logged?</summary><div class="answer">
+    <p><b>Short answer:</b> once, at the top layer that handles the error, such as the HTTP handler; lower layers add context and return it.</p>
+    <p>Once, at the place that handles them: usually the top of the request or job (HTTP middleware or handler, worker loop). Lower layers return errors wrapped with context instead of logging, or one failure produces many log lines with partial information. The handler logs the full wrapped chain with structured fields (request ID, user ID) using <code>log/slog</code>, and sends the client a safe, generic message. Errors you deliberately swallow (a retried call, a best-effort cache write) can be logged at debug or warn level where they're swallowed.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you return multiple validation errors at once?</summary><div class="answer">
+    <p><b>Short answer:</b> collect them and combine them with <code>errors.Join</code>, or return one error type that holds a list.</p>
+    <p>Collect them in a slice and return <code>errors.Join(errs...)</code> (Go 1.20+), which is nil when the slice is empty, prints one error per line, and supports <code>errors.Is</code>/<code>As</code> across all members. For API responses, you might instead return a custom <code>ValidationErrors</code> type holding field→message pairs, so the handler can render structured JSON. It can still implement <code>Unwrap() []error</code> for compatibility.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you design the errors of a package's public API?</summary><div class="answer">
+    <p><b>Short answer:</b> export a few sentinels or types that callers really need to check for, wrap everything else with <code>%v</code>, and document them.</p>
+    <p>Expose as little as possible. Make most errors opaque (callers only check non-nil). Export sentinels or types only for conditions callers must handle differently (not found, conflict, rate-limited with a retry-after). Document which errors each function can return and whether they're wrapped. Prefer checking behavior over identity when many types share a trait, for example an interface like <code>interface{ Temporary() bool }</code>, or a custom <code>Is</code> method so <code>errors.Is(err, ErrRateLimited)</code> matches any API error with that code. Translate lower-level errors at layer boundaries (repository: <code>sql.ErrNoRows</code> → <code>ErrNotFound</code>) so internals don't leak into the API.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Go errors don't carry stack traces. How do you debug production failures?</summary><div class="answer">
+    <p><b>Short answer:</b> add context at each layer when wrapping, log once with a request ID, and use tracing; add stack traces only where they help.</p>
+    <p>Wrapping with good context usually tells you the path better than a stack trace ("PUT /users/7: rename user 7: update: deadline exceeded"). Add structured logging with request or trace IDs, and use distributed tracing (OpenTelemetry) to see which downstream call failed. When stack traces are really needed, capture <code>runtime.Callers</code> in a custom error type at creation, or use a library that does (at an allocation cost), typically only for unexpected errors. Panics do come with full goroutine traces. Avoid wrapping with stack capture in hot paths.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How does <code>errors.Is</code> traverse error trees, and how can a custom type customize matching?</summary><div class="answer">
+    <p><b>Short answer:</b> it checks the error, then follows <code>Unwrap</code> through every branch; a type can add its own <code>Is(target error) bool</code> method to decide what counts as a match.</p>
+    <p><code>errors.Is</code> checks the current error: first <code>==</code> against the target (if comparable), then the error's own <code>Is(target) bool</code> method if it has one. Then it unwraps: <code>Unwrap() error</code> gives a single next link, while <code>Unwrap() []error</code> (from <code>Join</code> or multiple <code>%w</code>) is searched depth-first, branch by branch. <code>errors.As</code> works the same way with assignability and an optional <code>As(any) bool</code> method. A custom <code>Is</code> lets one sentinel match a family of errors (every API error with code "rate_limited"), and a custom <code>Unwrap</code> lets a wrapper type participate in the chain. Don't make <code>Is</code> unwrap by itself, because the package already does that.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Errors are values: return <code>error</code> last, check <code>if err != nil</code> immediately.</li>
+    <li>Use sentinels for identity, error types for details, and opaque errors for everything else.</li>
+    <li>Wrap with <code>%w</code> to add context. Check with <code>errors.Is</code>/<code>As</code>/<code>AsType</code>, never <code>==</code>.</li>
+    <li><code>%v</code> hides the cause on purpose. <code>errors.Join</code> reports several errors at once.</li>
+    <li>Handle or return, never both. Log once at the edge and map errors to status codes there.</li>
+    <li>Never return a typed nil pointer as an <code>error</code>.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex33">Wrapped errors</a>, <a href="../practice.html#ex34">Custom error type</a></p>
+</section>
+</main>
+</body>
+</html>

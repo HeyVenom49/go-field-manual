@@ -1,0 +1,1817 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Authentication &amp; Authorization · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/auth-flow.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="38-auth">
+<main class="topic">
+<header>
+  <p class="kicker">Part 7, topic 38</p>
+  <h1>Authentication &amp; Authorization</h1>
+  <p class="lede"><strong>Authentication</strong> answers "who are you?". <strong>Authorization</strong> answers "are you allowed to do this?". Getting either wrong makes the news. This topic covers storing passwords safely, sessions versus JWTs, role checks in middleware, and the mistakes interviewers expect you to know.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Storing passwords</h3>
+  <ul>
+    <li><strong>Hashing, not encryption.</strong> Encryption can be undone with a key. A password <em>hash</em> is one-way: you can't get the password back. To check a login, you hash the attempt again and compare.</li>
+    <li><strong>Use slow, salted algorithms with a tunable cost:</strong> argon2id (today's recommendation; it also uses lots of memory, which slows attackers more), bcrypt (proven over many years, has a cost setting, and only reads the first 72 bytes), or PBKDF2 (when a standard requires it; in the standard library since Go 1.24). <em>Never</em> plain SHA-256 or MD5: graphics cards test billions of those per second.</li>
+    <li>A different random <strong>salt</strong> for each password makes two identical passwords hash differently, and defeats tables of pre-computed hashes. bcrypt and the PHC string format store the salt and settings inside the hash string.</li>
+    <li>Compare secrets with <code>crypto/subtle.ConstantTimeCompare</code> or <code>hmac.Equal</code>. Never use <code>==</code> or <code>bytes.Equal</code>: they stop at the first difference, and how long they take leaks how much matched.</li>
+  </ul>
+  <aside class="hook"><p>A password hash is a fingerprint, not a locked box. You can check a finger against it, but you can't turn the fingerprint back into a finger. bcrypt is a deliberately slow fingerprint machine: one check takes a person a blink and takes an attacker with a stolen database years.</p><p><b>Remember:</b> Store <code>bcrypt</code> hashes, never passwords. Slow is the point.</p></aside>
+
+  <h3>Sessions vs JWTs</h3>
+  <table>
+    <tr><th></th><th>Server-side session</th><th>JWT (a self-contained token)</th></tr>
+    <tr><td>What the client holds</td><td>A random ID in a cookie</td><td>Signed facts ("claims"): <code>header.payload.signature</code></td></tr>
+    <tr><td>What the server stores</td><td>A session store (Redis or a database), looked up on every request</td><td>Nothing: it checks the signature and expiry itself</td></tr>
+    <tr><td>Logout and revoking access</td><td>Instant: delete the session</td><td>Hard: the token works until <code>exp</code>, unless you keep a block list</td></tr>
+    <tr><td>Best for</td><td>Browser apps (your own website)</td><td>Calls between services, mobile and third-party APIs, short-lived access tokens</td></tr>
+  </table>
+  <p>JWT rules: the payload is only base64, <strong>not encrypted</strong>, so keep secrets out of it. <strong>Fix the algorithm</strong> you expect, which defeats the <code>alg: none</code> and RS/HS mix-up attacks. Keep access tokens short-lived (5–15 min), with a <strong>refresh token</strong> that's stored on the server, replaced each time it's used, and can be revoked. HS256 uses one shared secret. RS256 and EdDSA sign with a private key, and let other services check with the public key (published as JWKS).</p>
+
+  <h3>Cookies that are hard to steal</h3>
+  <p><code>HttpOnly</code> (JavaScript can't read it, so an XSS attack can't steal it), <code>Secure</code> (sent over HTTPS only), <code>SameSite=Lax</code> or <code>Strict</code> (not sent on POSTs from other sites, which blocks CSRF), a narrow <code>Path</code>, and an expiry. Make session IDs and tokens with <code>crypto/rand</code>. <code>rand.Text()</code> (Go 1.24) returns a random string of at least 128 bits in one call.</p>
+  <aside class="hook"><p>A session cookie is a cloakroom ticket. The ticket is a random number that means nothing by itself; the cloakroom (your database) knows whose coat it is. Lose the ticket and you go to the desk (log in) again; the shop can tear up a ticket any time (log out).</p><p><b>Remember:</b> Random token in an HttpOnly, Secure, SameSite cookie; store only its hash.</p></aside>
+
+  <h3>OAuth 2.0 and OpenID Connect</h3>
+  <p>"Log in with Google" is <strong>OIDC</strong> built on OAuth 2.0. Your server sends the user to the provider (the "authorization code flow with PKCE"), and gets a code back. It swaps the code for tokens in a direct server-to-server call, checks the ID token's signature, issuer, audience and expiry, and then creates its <em>own</em> session. In Go, <code>golang.org/x/oauth2</code> plus an OIDC library (such as coreos/go-oidc) handle this. Never build your own crypto or token formats for production.</p>
+
+  <aside class="js-note"><b>In JS →</b> The <code>bcrypt</code>/<code>argon2</code> npm packages are <code>golang.org/x/crypto/bcrypt</code> and <code>argon2</code>. <code>jsonwebtoken</code>'s <code>jwt.verify(token, key, { algorithms: ["HS256"] })</code> is the same "fix the algorithm" rule you follow in Go. Passport-style strategies become plain middleware: authenticate, put the user in the request context, then check permissions per route.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: register, log in, then call the API</h2>
+  <div class="anim" data-anim="auth-flow" aria-label="Animation of registration storing a hash, login issuing a token, and requests being authenticated and authorized with 200, 401 and 403 outcomes"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Login and admin-only endpoints for an internal support tool</h3>
+    <p>A support team's internal tool started with one shared password. Moving it to an account per person:</p>
+    <ul>
+      <li>Passwords are stored as argon2id hashes (64 MiB, t=1, p=4), tuned to take about 50ms per login on the production machines. A failed login always says "invalid email or password".</li>
+      <li>The browser app uses <strong>server-side sessions</strong> in Redis, with <code>HttpOnly; Secure; SameSite=Lax</code> cookies. When an employee leaves, deleting their sessions locks them out instantly.</li>
+      <li>The tool calls the billing service with a short-lived <strong>RS256 JWT</strong>. Billing checks it with the auth service's public key, so no secret has to be shared.</li>
+      <li>One <code>authenticate</code> middleware wraps every route, and <code>requireRole("admin", …)</code> wraps the dangerous ones, like refunds and deleting users. A test checks that every route under <code>/admin/</code> is wrapped.</li>
+      <li>Login is rate limited per account and per IP (Topic 36), and failed attempts are logged without the password that was tried.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Password hashing: bcrypt and argon2id (<code>golang.org/x/crypto</code>)</h3>
+  <p>This example uses <code>x/crypto</code>, so it lives in the guide's <code>code/ext</code> module. The output below is from a real run made when the guide is built.</p>
+  <figure class="code" data-src="ext/38-auth/passwords/main.go"><pre><code class="language-go">// Password hashing with bcrypt and argon2id from golang.org/x/crypto.
+package main
+
+import (
+	&#34;crypto/rand&#34;
+	&#34;crypto/subtle&#34;
+	&#34;encoding/base64&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;strings&#34;
+	&#34;time&#34;
+
+	&#34;golang.org/x/crypto/argon2&#34;
+	&#34;golang.org/x/crypto/bcrypt&#34;
+)
+
+// --- bcrypt: salt and cost are stored inside the hash string ---
+
+func bcryptDemo() {
+	hash, err := bcrypt.GenerateFromPassword([]byte(&#34;s3cret-Pa55&#34;), 12) // cost 12 ≈ 2^12 rounds
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(&#34;bcrypt hash prefix:&#34;, string(hash[:7]), &#34;(algorithm $2a$, cost 12), length&#34;, len(hash))
+	fmt.Println(&#34;  correct password:&#34;, bcrypt.CompareHashAndPassword(hash, []byte(&#34;s3cret-Pa55&#34;)) == nil)
+	err = bcrypt.CompareHashAndPassword(hash, []byte(&#34;guess&#34;))
+	fmt.Println(&#34;  wrong password:  &#34;, errors.Is(err, bcrypt.ErrMismatchedHashAndPassword))
+
+	// Each +1 of cost doubles the work: tune it so one hash takes ~100–300ms.
+	t10 := timeIt(func() { bcrypt.GenerateFromPassword([]byte(&#34;x&#34;), 10) })
+	t12 := timeIt(func() { bcrypt.GenerateFromPassword([]byte(&#34;x&#34;), 12) })
+	fmt.Println(&#34;  cost 12 takes over 2× cost 10:&#34;, t12 &gt; 2*t10)
+
+	_, err = bcrypt.GenerateFromPassword([]byte(strings.Repeat(&#34;a&#34;, 73)), 10)
+	fmt.Println(&#34;  73-byte password:&#34;, err) // bcrypt only uses 72 bytes, and x/crypto refuses more
+}
+
+// --- argon2id: you store the parameters and salt yourself (PHC string format) ---
+
+type params struct {
+	time, memory uint32
+	threads      uint8
+	keyLen       uint32
+}
+
+var p = params{time: 1, memory: 64 * 1024, threads: 4, keyLen: 32} // 64 MiB
+
+func argonHash(password string) string {
+	salt := make([]byte, 16)
+	rand.Read(salt)
+	key := argon2.IDKey([]byte(password), salt, p.time, p.memory, p.threads, p.keyLen)
+	enc := base64.RawStdEncoding
+	return fmt.Sprintf(&#34;$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s&#34;,
+		argon2.Version, p.memory, p.time, p.threads, enc.EncodeToString(salt), enc.EncodeToString(key))
+}
+
+func argonVerify(password, encoded string) bool {
+	parts := strings.Split(encoded, &#34;$&#34;) // [&#34;&#34;, &#34;argon2id&#34;, &#34;v=19&#34;, &#34;m=…&#34;, salt, key]
+	if len(parts) != 6 {
+		return false
+	}
+	var q params
+	if _, err := fmt.Sscanf(parts[3], &#34;m=%d,t=%d,p=%d&#34;, &amp;q.memory, &amp;q.time, &amp;q.threads); err != nil {
+		return false
+	}
+	salt, err1 := base64.RawStdEncoding.DecodeString(parts[4])
+	want, err2 := base64.RawStdEncoding.DecodeString(parts[5])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	got := argon2.IDKey([]byte(password), salt, q.time, q.memory, q.threads, uint32(len(want)))
+	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+func argonDemo() {
+	h := argonHash(&#34;s3cret-Pa55&#34;)
+	parts := strings.Split(h, &#34;$&#34;)
+	fmt.Println(&#34;argon2id:&#34;, strings.Join(parts[:4], &#34;$&#34;)+&#34;$&lt;salt&gt;$&lt;hash&gt;&#34;)
+	fmt.Println(&#34;  correct password:&#34;, argonVerify(&#34;s3cret-Pa55&#34;, h))
+	fmt.Println(&#34;  wrong password:  &#34;, argonVerify(&#34;guess&#34;, h))
+	fmt.Println(&#34;  same password hashed twice is different (random salt):&#34;, argonHash(&#34;x&#34;) != argonHash(&#34;x&#34;))
+}
+
+func timeIt(f func()) time.Duration {
+	start := time.Now()
+	f()
+	return time.Since(start)
+}
+
+func main() {
+	bcryptDemo()
+	argonDemo()
+}
+</code></pre><pre class="output" data-run="ext/38-auth/passwords">bcrypt hash prefix: $2a$12$ (algorithm $2a$, cost 12), length 60
+  correct password: true
+  wrong password:   true
+  cost 12 takes over 2× cost 10: true
+  73-byte password: bcrypt: password length exceeds 72 bytes
+argon2id: $argon2id$v=19$m=65536,t=1,p=4$&lt;salt&gt;$&lt;hash&gt;
+  correct password: true
+  wrong password:   false
+  same password hashed twice is different (random salt): true</pre></figure>
+
+  <h3>PBKDF2 from the standard library, and constant-time comparison</h3>
+  <figure class="code" data-src="38-auth/pbkdf2/main.go"><pre><code class="language-go">// Password hashing with the standard library&#39;s crypto/pbkdf2 (Go 1.24+), and
+// why comparisons must be constant-time. bcrypt or argon2id (next example,
+// in x/crypto) are better choices for new systems; PBKDF2 is the one to use
+// when a standard (e.g. FIPS) requires it.
+package main
+
+import (
+	&#34;crypto/pbkdf2&#34;
+	&#34;crypto/sha256&#34;
+	&#34;crypto/subtle&#34;
+	&#34;encoding/hex&#34;
+	&#34;fmt&#34;
+)
+
+const iterations = 600_000 // OWASP&#39;s 2023 guidance for PBKDF2-HMAC-SHA256
+
+func hash(password string, salt []byte) []byte {
+	key, err := pbkdf2.Key(sha256.New, password, salt, iterations, 32)
+	if err != nil {
+		panic(err)
+	}
+	return key
+}
+
+func main() {
+	// Real code: salt := make([]byte, 16); rand.Read(salt), stored next to the hash.
+	salt := []byte(&#34;fixed-demo-salt!&#34;)
+	stored := hash(&#34;correct horse battery staple&#34;, salt)
+	fmt.Println(&#34;stored hash:&#34;, hex.EncodeToString(stored)[:32]+&#34;…&#34;)
+
+	for _, attempt := range []string{&#34;correct horse battery staple&#34;, &#34;Correct horse battery staple&#34;} {
+		ok := subtle.ConstantTimeCompare(hash(attempt, salt), stored) == 1 // not bytes.Equal
+		fmt.Printf(&#34;login with %q → %v\n&#34;, attempt, ok)
+	}
+
+	// Same password, different salt → completely different hash, so identical
+	// passwords don&#39;t look identical in a leaked database.
+	other := hash(&#34;correct horse battery staple&#34;, []byte(&#34;another-salt-123&#34;))
+	fmt.Println(&#34;same password, other salt:&#34;, hex.EncodeToString(other)[:32]+&#34;…&#34;)
+}
+</code></pre><pre class="output" data-run="38-auth/pbkdf2">stored hash: 1d254212968b8db6ac4e065bdbca60da…
+login with &#34;correct horse battery staple&#34; → true
+login with &#34;Correct horse battery staple&#34; → false
+same password, other salt: 86f0af7f3e8800ba113a880ffae9a5a1…</pre></figure>
+
+  <h3>Server-side sessions with safe cookies</h3>
+  <figure class="code" data-src="38-auth/session/main.go"><pre><code class="language-go">// Server-side sessions: a random ID in a locked-down cookie, the session data
+// on the server. Logging out deletes it, so revocation is instant.
+package main
+
+import (
+	&#34;crypto/rand&#34;
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+type sessionStore struct {
+	mu   sync.Mutex
+	data map[string]string // session ID → user ID (Redis in production)
+}
+
+func (s *sessionStore) login(w http.ResponseWriter, userID string) {
+	id := rand.Text() // Go 1.24+: ≥128 bits of randomness, base32
+	s.mu.Lock()
+	s.data[id] = userID
+	s.mu.Unlock()
+	http.SetCookie(w, &amp;http.Cookie{
+		Name:     &#34;sid&#34;,
+		Value:    id,
+		Path:     &#34;/&#34;,
+		MaxAge:   int((8 * time.Hour).Seconds()),
+		HttpOnly: true,                 // JavaScript can&#39;t read it (XSS can&#39;t steal it)
+		Secure:   true,                 // only sent over HTTPS
+		SameSite: http.SameSiteLaxMode, // not sent on cross-site POSTs (CSRF)
+	})
+}
+
+func (s *sessionStore) user(r *http.Request) (string, bool) {
+	c, err := r.Cookie(&#34;sid&#34;)
+	if err != nil {
+		return &#34;&#34;, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.data[c.Value]
+	return u, ok
+}
+
+func (s *sessionStore) logout(r *http.Request) {
+	if c, err := r.Cookie(&#34;sid&#34;); err == nil {
+		s.mu.Lock()
+		delete(s.data, c.Value)
+		s.mu.Unlock()
+	}
+}
+
+func main() {
+	store := &amp;sessionStore{data: map[string]string{}}
+
+	rec := httptest.NewRecorder()
+	store.login(rec, &#34;u_42&#34;)
+	setCookie := rec.Header().Get(&#34;Set-Cookie&#34;)
+	id := rec.Result().Cookies()[0].Value
+	fmt.Println(&#34;Set-Cookie:&#34;, strings.Replace(setCookie, id, &#34;&lt;random-id&gt;&#34;, 1))
+	fmt.Println(&#34;session ID length:&#34;, len(id))
+
+	req := httptest.NewRequest(&#34;GET&#34;, &#34;/me&#34;, nil)
+	req.AddCookie(&amp;http.Cookie{Name: &#34;sid&#34;, Value: id})
+	u, ok := store.user(req)
+	fmt.Println(&#34;lookup:&#34;, u, ok)
+
+	store.logout(req)
+	_, ok = store.user(req)
+	fmt.Println(&#34;after logout:&#34;, ok)
+
+	guess := httptest.NewRequest(&#34;GET&#34;, &#34;/me&#34;, nil)
+	guess.AddCookie(&amp;http.Cookie{Name: &#34;sid&#34;, Value: &#34;AAAAAAAAAAAAAAAAAAAAAAAAAA&#34;})
+	_, ok = store.user(guess)
+	fmt.Println(&#34;guessed ID:&#34;, ok)
+}
+</code></pre><pre class="output" data-run="38-auth/session">Set-Cookie: sid=&lt;random-id&gt;; Path=/; Max-Age=28800; HttpOnly; Secure; SameSite=Lax
+session ID length: 26
+lookup: u_42 true
+after logout: false
+guessed ID: false</pre></figure>
+
+  <h3>A JWT built by hand (HS256)</h3>
+  <figure class="code" data-src="38-auth/jwt/main.go"><pre><code class="language-go">// A minimal HS256 JWT, built from the standard library so every step is
+// visible. Production code uses a maintained library (e.g. golang-jwt/jwt),
+// but must apply the same rules: pin the algorithm, check expiry, check
+// signatures in constant time.
+package main
+
+import (
+	&#34;crypto/hmac&#34;
+	&#34;crypto/sha256&#34;
+	&#34;encoding/base64&#34;
+	&#34;encoding/json&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;strings&#34;
+	&#34;time&#34;
+)
+
+type Claims struct {
+	Sub  string `json:&#34;sub&#34;`  // subject: the user ID
+	Role string `json:&#34;role&#34;` // a custom claim
+	Exp  int64  `json:&#34;exp&#34;`  // expiry, Unix seconds
+	Iat  int64  `json:&#34;iat&#34;`  // issued at
+}
+
+var b64 = base64.RawURLEncoding
+
+func sign(c Claims, key []byte) string {
+	header := b64.EncodeToString([]byte(`{&#34;alg&#34;:&#34;HS256&#34;,&#34;typ&#34;:&#34;JWT&#34;}`))
+	payload, _ := json.Marshal(c)
+	unsigned := header + &#34;.&#34; + b64.EncodeToString(payload)
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(unsigned))
+	return unsigned + &#34;.&#34; + b64.EncodeToString(mac.Sum(nil))
+}
+
+var (
+	ErrMalformed = errors.New(&#34;malformed token&#34;)
+	ErrAlg       = errors.New(&#34;unexpected signing algorithm&#34;)
+	ErrSignature = errors.New(&#34;invalid signature&#34;)
+	ErrExpired   = errors.New(&#34;token expired&#34;)
+)
+
+func verify(token string, key []byte, now time.Time) (Claims, error) {
+	parts := strings.Split(token, &#34;.&#34;)
+	if len(parts) != 3 {
+		return Claims{}, ErrMalformed
+	}
+	hb, err := b64.DecodeString(parts[0])
+	if err != nil {
+		return Claims{}, ErrMalformed
+	}
+	var h struct{ Alg string }
+	if json.Unmarshal(hb, &amp;h) != nil || h.Alg != &#34;HS256&#34; { // pin the algorithm: never trust the header&#39;s choice
+		return Claims{}, ErrAlg
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(parts[0] + &#34;.&#34; + parts[1]))
+	sig, err := b64.DecodeString(parts[2])
+	if err != nil || !hmac.Equal(sig, mac.Sum(nil)) { // constant-time comparison
+		return Claims{}, ErrSignature
+	}
+	var c Claims
+	pb, _ := b64.DecodeString(parts[1])
+	if err := json.Unmarshal(pb, &amp;c); err != nil {
+		return Claims{}, ErrMalformed
+	}
+	if now.Unix() &gt;= c.Exp {
+		return Claims{}, ErrExpired
+	}
+	return c, nil
+}
+
+func main() {
+	key := []byte(&#34;demo-secret-use-32+-random-bytes-from-a-secret-store&#34;)
+	issued := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC) // fixed so the output is stable
+	tok := sign(Claims{Sub: &#34;u_42&#34;, Role: &#34;admin&#34;, Iat: issued.Unix(), Exp: issued.Add(15 * time.Minute).Unix()}, key)
+
+	parts := strings.Split(tok, &#34;.&#34;)
+	payload, _ := b64.DecodeString(parts[1])
+	fmt.Printf(&#34;token:    %s.\n          %s.\n          %s\n&#34;, parts[0], parts[1], parts[2])
+	fmt.Println(&#34;payload:&#34;, string(payload), &#34;(base64, NOT encrypted: anyone can read it)&#34;)
+
+	c, err := verify(tok, key, issued.Add(5*time.Minute))
+	fmt.Printf(&#34;valid:    sub=%s role=%s err=%v\n&#34;, c.Sub, c.Role, err)
+
+	_, err = verify(tok, key, issued.Add(20*time.Minute))
+	fmt.Println(&#34;later:   &#34;, err)
+
+	// An attacker edits the payload to escalate privileges…
+	forged, _ := json.Marshal(Claims{Sub: &#34;u_7&#34;, Role: &#34;admin&#34;, Exp: issued.Add(time.Hour).Unix()})
+	tampered := parts[0] + &#34;.&#34; + b64.EncodeToString(forged) + &#34;.&#34; + parts[2]
+	_, err = verify(tampered, key, issued)
+	fmt.Println(&#34;tampered:&#34;, err)
+
+	// …or claims there is no signature at all (the classic &#34;alg&#34;:&#34;none&#34; attack).
+	none := b64.EncodeToString([]byte(`{&#34;alg&#34;:&#34;none&#34;}`)) + &#34;.&#34; + b64.EncodeToString(forged) + &#34;.&#34;
+	_, err = verify(none, key, issued)
+	fmt.Println(&#34;alg=none:&#34;, err)
+}
+</code></pre><pre class="output" data-run="38-auth/jwt">token:    eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.
+          eyJzdWIiOiJ1XzQyIiwicm9sZSI6ImFkbWluIiwiZXhwIjoxNzcyMzU2NTAwLCJpYXQiOjE3NzIzNTU2MDB9.
+          D79sgXMmdD5QihchcFQnDP-U28Kwh9NbwfqTgIF99cE
+payload: {&#34;sub&#34;:&#34;u_42&#34;,&#34;role&#34;:&#34;admin&#34;,&#34;exp&#34;:1772356500,&#34;iat&#34;:1772355600} (base64, NOT encrypted: anyone can read it)
+valid:    sub=u_42 role=admin err=&lt;nil&gt;
+later:    token expired
+tampered: invalid signature
+alg=none: unexpected signing algorithm</pre></figure>
+  <p>Paste the token into any JWT decoder and you'll see the payload. That's why a JWT must never carry secrets. The tampered and <code>alg: none</code> tokens fail because the server checks the signature over the exact header and payload it received, using the algorithm <em>it</em> expects.</p>
+  <p>Here's the same set of rules with the popular <code>github.com/golang-jwt/jwt/v5</code> library. It isn't in the guide's offline download cache, so this code is shown but not compiled:</p>
+  <figure class="code"><pre><code class="language-go">token, err := jwt.ParseWithClaims(raw, &amp;MyClaims{}, func(t *jwt.Token) (any, error) {
+    return secretKey, nil
+}, jwt.WithValidMethods([]string{"HS256"}), // pin the algorithm
+   jwt.WithExpirationRequired(),
+   jwt.WithIssuer("auth.example.com"))</code></pre></figure>
+
+  <h3>Authentication and role-based permission middleware</h3>
+  <figure class="code" data-src="38-auth/rbac/main.go"><pre><code class="language-go">// Authentication (who are you? → 401) and authorization (are you allowed? →
+// 403) as two middleware, with role-based access control.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;slices&#34;
+	&#34;strings&#34;
+)
+
+type User struct {
+	ID    string
+	Roles []string
+}
+
+type ctxKey struct{}
+
+// tokens stands in for session lookup or JWT verification.
+var tokens = map[string]User{
+	&#34;tok-asha&#34;: {ID: &#34;asha&#34;, Roles: []string{&#34;support&#34;}},
+	&#34;tok-ravi&#34;: {ID: &#34;ravi&#34;, Roles: []string{&#34;support&#34;, &#34;admin&#34;}},
+}
+
+func authenticate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, ok := strings.CutPrefix(r.Header.Get(&#34;Authorization&#34;), &#34;Bearer &#34;)
+		user, found := tokens[raw]
+		if !ok || !found {
+			w.Header().Set(&#34;WWW-Authenticate&#34;, `Bearer realm=&#34;internal&#34;`)
+			http.Error(w, &#34;unauthenticated&#34;, http.StatusUnauthorized) // 401: who are you?
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, user)))
+	})
+}
+
+func requireRole(role string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user := r.Context().Value(ctxKey{}).(User)
+		if !slices.Contains(user.Roles, role) {
+			http.Error(w, &#34;forbidden&#34;, http.StatusForbidden) // 403: known, but not allowed
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc(&#34;GET /tickets&#34;, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, &#34;ticket list&#34;)
+	})
+	mux.Handle(&#34;DELETE /users/{id}&#34;, requireRole(&#34;admin&#34;, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, &#34;deleted &#34;, r.PathValue(&#34;id&#34;))
+	})))
+	app := authenticate(mux) // every route needs a valid token
+
+	for _, tc := range []struct{ method, path, token string }{
+		{&#34;GET&#34;, &#34;/tickets&#34;, &#34;&#34;},
+		{&#34;GET&#34;, &#34;/tickets&#34;, &#34;tok-forged&#34;},
+		{&#34;GET&#34;, &#34;/tickets&#34;, &#34;tok-asha&#34;},
+		{&#34;DELETE&#34;, &#34;/users/9&#34;, &#34;tok-asha&#34;},
+		{&#34;DELETE&#34;, &#34;/users/9&#34;, &#34;tok-ravi&#34;},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		if tc.token != &#34;&#34; {
+			req.Header.Set(&#34;Authorization&#34;, &#34;Bearer &#34;+tc.token)
+		}
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		who := tc.token
+		if who == &#34;&#34; {
+			who = &#34;(no token)&#34;
+		}
+		fmt.Printf(&#34;%-6s %-9s %-11s → %d %s\n&#34;, tc.method, tc.path, who, rec.Code, strings.TrimSpace(rec.Body.String()))
+	}
+}
+</code></pre><pre class="output" data-run="38-auth/rbac">GET    /tickets  (no token)  → 401 unauthenticated
+GET    /tickets  tok-forged  → 401 unauthenticated
+GET    /tickets  tok-asha    → 200 ticket list
+DELETE /users/9  tok-asha    → 403 forbidden
+DELETE /users/9  tok-ravi    → 200 deleted 9</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Fast hashes for passwords</strong><p><code>sha256(password)</code>, even with a salt, can be guessed at billions of tries per second. Use argon2id, bcrypt, or PBKDF2 with many iterations.</p></div>
+  <div class="gotcha"><strong>Trusting the JWT header</strong><p>Checking with whatever <code>alg</code> the token names lets attackers pick <code>none</code>, or HS256 with your <em>public</em> key as the secret. Always fix the algorithm and key you expect.</p></div>
+  <div class="gotcha"><strong>Long-lived JWTs you can't revoke</strong><p>A stolen 30-day token works for 30 days. Use short access tokens plus refresh tokens you can revoke, or use sessions.</p></div>
+  <div class="gotcha"><strong>Revealing which accounts exist</strong><p>Saying "no such user" vs "wrong password" (or answering faster for unknown users) lets attackers work out which emails have accounts. Return one message, and do about the same work either way.</p></div>
+  <div class="gotcha"><strong>Permission checks only in the UI</strong><p>Hiding the delete button doesn't stop <code>curl -X DELETE</code>. Check permissions and ownership on the server for every request, including "can user 7 read order 42?" (IDOR, Topic 44).</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Right now anyone can order as "guest", and anyone could add products. This topic adds accounts: sign up, log in, log out, a session cookie, "my orders", and admin-only endpoints for managing products.</p>
+  <ol class="build-files">
+    <li>Add bcrypt from Go's extended library:
+      <figure class="code"><pre><code class="language-sh">$ go get golang.org/x/crypto@v0.58.0</code></pre></figure>
+      <figure class="code" data-file="shop/part-07/go.mod"><pre><code class="language-text">module github.com/you/dukaan
+
+go 1.27
+
+require (
+	github.com/jackc/pgx/v5 v5.11.0
+	golang.org/x/crypto v0.58.0
+)
+
+require (
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/puddle/v2 v2.2.2 // indirect
+	golang.org/x/sync v0.24.0 // indirect
+	golang.org/x/text v0.43.0 // indirect
+)
+</code></pre></figure></li>
+    <li>Add <code>auth/password.go</code>. bcrypt only reads the first 72 bytes, so longer passwords are refused instead of quietly cut. <code>Cost</code> is a variable so tests can make hashing fast:
+      <figure class="code" data-src="shop/part-07/auth/password.go"><pre><code class="language-go">// Package auth is accounts, passwords and login sessions.
+package auth
+
+import (
+	&#34;errors&#34;
+
+	&#34;golang.org/x/crypto/bcrypt&#34;
+)
+
+// Cost is bcrypt&#39;s work factor: each +1 doubles the time to hash. At 12 a
+// hash takes about a quarter of a second, which a user never notices at
+// login but makes guessing millions of passwords from a stolen database
+// very slow. Tests may lower it; nothing else should.
+var Cost = 12
+
+// ErrBadPassword means a new password is too short or too long.
+var ErrBadPassword = errors.New(&#34;password must be 10 to 72 bytes long&#34;)
+
+// HashPassword returns a bcrypt hash of pw, with a random salt built in.
+// Store the hash, never the password.
+func HashPassword(pw string) (string, error) {
+	if len(pw) &lt; 10 || len(pw) &gt; 72 { // long beats complex; bcrypt only reads 72 bytes
+		return &#34;&#34;, ErrBadPassword
+	}
+	h, err := bcrypt.GenerateFromPassword([]byte(pw), Cost)
+	return string(h), err
+}
+
+// CheckPassword reports whether pw matches the hash. bcrypt compares in
+// constant time, so the answer&#39;s timing gives nothing away.
+func CheckPassword(hash, pw string) bool {
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(pw)) == nil
+}
+</code></pre></figure></li>
+    <li>Add <code>auth/session.go</code>. A session token is 32 random bytes. The store keeps only its SHA-256 hash, so a stolen database copy has no working tokens in it:
+      <figure class="code" data-src="shop/part-07/auth/session.go"><pre><code class="language-go">package auth
+
+import (
+	&#34;context&#34;
+	&#34;crypto/rand&#34;
+	&#34;crypto/sha256&#34;
+	&#34;encoding/base64&#34;
+	&#34;errors&#34;
+	&#34;net/mail&#34;
+	&#34;strings&#34;
+	&#34;time&#34;
+)
+
+// SessionTTL is how long a login lasts.
+const SessionTTL = 7 * 24 * time.Hour
+
+var (
+	ErrNoUser     = errors.New(&#34;auth: no such user&#34;)
+	ErrEmailTaken = errors.New(&#34;auth: email already has an account&#34;)
+	ErrNoSession  = errors.New(&#34;auth: not logged in&#34;) // missing, expired or logged out
+	ErrBadEmail   = errors.New(&#34;auth: not an email address&#34;)
+)
+
+// User is a shop account.
+type User struct {
+	ID           string
+	Email        string // always lowercase (NormalizeEmail)
+	PasswordHash string
+	Admin        bool
+}
+
+// Users stores accounts and sessions. A session is stored by the hash of
+// its token, never the token itself: someone who reads the database
+// still can&#39;t log in as anyone.
+type Users interface {
+	CreateUser(ctx context.Context, u User) error // ErrEmailTaken if the email is used
+	UserByEmail(ctx context.Context, email string) (User, error)
+	CreateSession(ctx context.Context, userID string, tokenHash []byte, expires time.Time) error
+	// SessionUser returns the session&#39;s user, or ErrNoSession if the
+	// session doesn&#39;t exist or has expired by now.
+	SessionUser(ctx context.Context, tokenHash []byte, now time.Time) (User, error)
+	DeleteSession(ctx context.Context, tokenHash []byte) error
+}
+
+// NewToken makes a session token: 32 random bytes, as text for the cookie,
+// and its hash for the store.
+func NewToken() (token string, hash []byte) {
+	b := make([]byte, 32)
+	rand.Read(b)
+	token = base64.RawURLEncoding.EncodeToString(b)
+	return token, HashToken(token)
+}
+
+// HashToken is the SHA-256 of a token. A fast hash is right here (unlike
+// passwords): the token is already 256 random bits, so there&#39;s nothing to
+// guess.
+func HashToken(token string) []byte {
+	h := sha256.Sum256([]byte(token))
+	return h[:]
+}
+
+// NormalizeEmail trims and lowercases an email address, and checks it is
+// one bare address (&#34;asha@example.com&#34;, not &#34;Asha &lt;asha@example.com&gt;&#34;).
+func NormalizeEmail(s string) (string, error) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	a, err := mail.ParseAddress(s)
+	if err != nil || a.Address != s || len(s) &gt; 254 {
+		return &#34;&#34;, ErrBadEmail
+	}
+	return s, nil
+}
+</code></pre></figure></li>
+    <li>Add <code>auth/password_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-07/auth/password_test.go"><pre><code class="language-go">package auth
+
+import (
+	&#34;errors&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+
+	&#34;golang.org/x/crypto/bcrypt&#34;
+)
+
+func TestHashPassword(t *testing.T) {
+	h, err := HashPassword(&#34;correct horse battery&#34;)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(h, &#34;correct horse&#34;) {
+		t.Fatal(&#34;the hash must not contain the password&#34;)
+	}
+	if c, _ := bcrypt.Cost([]byte(h)); c != 12 {
+		t.Errorf(&#34;bcrypt cost = %d, want 12&#34;, c)
+	}
+	if !CheckPassword(h, &#34;correct horse battery&#34;) || CheckPassword(h, &#34;correct horse batterY&#34;) {
+		t.Error(&#34;CheckPassword accepts only the right password&#34;)
+	}
+	h2, _ := HashPassword(&#34;correct horse battery&#34;)
+	if h == h2 {
+		t.Error(&#34;two hashes of one password should differ (random salt)&#34;)
+	}
+}
+
+func TestHashPasswordRules(t *testing.T) {
+	for _, pw := range []string{&#34;&#34;, &#34;short&#34;, &#34;9 chars!!&#34;, strings.Repeat(&#34;x&#34;, 73)} {
+		if _, err := HashPassword(pw); !errors.Is(err, ErrBadPassword) {
+			t.Errorf(&#34;HashPassword(%d chars): err = %v, want ErrBadPassword&#34;, len(pw), err)
+		}
+	}
+}
+
+func TestTokens(t *testing.T) {
+	tok, hash := NewToken()
+	if len(tok) != 43 { // 32 bytes in base64url without padding
+		t.Errorf(&#34;token %q has %d characters, want 43&#34;, tok, len(tok))
+	}
+	if string(HashToken(tok)) != string(hash) || len(hash) != 32 {
+		t.Error(&#34;HashToken(token) must give the stored hash (SHA-256, 32 bytes)&#34;)
+	}
+	if tok2, _ := NewToken(); tok2 == tok {
+		t.Error(&#34;tokens must be random&#34;)
+	}
+}
+
+func TestNormalizeEmail(t *testing.T) {
+	if got, err := NormalizeEmail(&#34;  Asha@Example.COM &#34;); err != nil || got != &#34;asha@example.com&#34; {
+		t.Errorf(&#34;NormalizeEmail = %q, %v&#34;, got, err)
+	}
+	for _, bad := range []string{&#34;&#34;, &#34;asha&#34;, &#34;@example.com&#34;, &#34;asha@&#34;, &#34;a b@example.com&#34;} {
+		if _, err := NormalizeEmail(bad); err == nil {
+			t.Errorf(&#34;NormalizeEmail(%q): want an error&#34;, bad)
+		}
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/auth" data-test-run="TestHashPassword|TestTokens|TestNormalizeEmail">=== RUN   TestHashPassword
+--- PASS: TestHashPassword
+=== RUN   TestTokens
+--- PASS: TestTokens
+=== RUN   TestNormalizeEmail
+--- PASS: TestNormalizeEmail
+PASS
+ok  	github.com/you/dukaan/auth</pre></figure></li>
+    <li>Both stores need users and sessions, so the rules go in the shared suite first. Add <code>internal/storetest/users.go</code>:
+      <figure class="code" data-src="shop/part-07/internal/storetest/users.go"><pre><code class="language-go">package storetest
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/auth&#34;
+)
+
+// RunUsers is the shared test suite for user and session storage.
+func RunUsers(t *testing.T, newUsers func(t *testing.T) auth.Users) {
+	ctx := context.Background()
+	asha := auth.User{ID: &#34;usr_1&#34;, Email: &#34;asha@example.com&#34;, PasswordHash: &#34;$2a$12$hash&#34;}
+	now := time.Date(2026, 3, 7, 10, 0, 0, 0, time.UTC)
+
+	t.Run(&#34;CreateAndFind&#34;, func(t *testing.T) {
+		u := newUsers(t)
+		if err := u.CreateUser(ctx, asha); err != nil {
+			t.Fatal(err)
+		}
+		got, err := u.UserByEmail(ctx, &#34;asha@example.com&#34;)
+		if err != nil || got != asha {
+			t.Errorf(&#34;UserByEmail = %+v, %v; want %+v&#34;, got, err, asha)
+		}
+		if _, err := u.UserByEmail(ctx, &#34;ravi@example.com&#34;); !errors.Is(err, auth.ErrNoUser) {
+			t.Errorf(&#34;unknown email: err = %v, want ErrNoUser&#34;, err)
+		}
+	})
+
+	t.Run(&#34;EmailTaken&#34;, func(t *testing.T) {
+		u := newUsers(t)
+		u.CreateUser(ctx, asha)
+		again := asha
+		again.ID = &#34;usr_2&#34;
+		if err := u.CreateUser(ctx, again); !errors.Is(err, auth.ErrEmailTaken) {
+			t.Errorf(&#34;err = %v, want ErrEmailTaken&#34;, err)
+		}
+	})
+
+	t.Run(&#34;SessionLifecycle&#34;, func(t *testing.T) {
+		u := newUsers(t)
+		u.CreateUser(ctx, asha)
+		_, hash := auth.NewToken()
+		if err := u.CreateSession(ctx, asha.ID, hash, now.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := u.SessionUser(ctx, hash, now); err != nil || got.ID != asha.ID {
+			t.Errorf(&#34;SessionUser = %+v, %v; want asha&#34;, got, err)
+		}
+		if _, err := u.SessionUser(ctx, hash, now.Add(2*time.Hour)); !errors.Is(err, auth.ErrNoSession) {
+			t.Errorf(&#34;expired: err = %v, want ErrNoSession&#34;, err)
+		}
+		if err := u.DeleteSession(ctx, hash); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := u.SessionUser(ctx, hash, now); !errors.Is(err, auth.ErrNoSession) {
+			t.Errorf(&#34;after logout: err = %v, want ErrNoSession&#34;, err)
+		}
+		_, other := auth.NewToken()
+		if _, err := u.SessionUser(ctx, other, now); !errors.Is(err, auth.ErrNoSession) {
+			t.Errorf(&#34;unknown token: err = %v, want ErrNoSession&#34;, err)
+		}
+	})
+}
+</code></pre></figure></li>
+    <li>The memory store's users live in their own file. Add <code>memstore/users.go</code>, then add the <code>u</code> field to <code>Store</code> in <code>memstore/memstore.go</code>:
+      <figure class="code" data-src="shop/part-07/memstore/users.go"><pre><code class="language-go">package memstore
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/auth&#34;
+)
+
+// users holds accounts and sessions, with its own mutex: logging in
+// doesn&#39;t have to wait for a checkout holding the product lock.
+type users struct {
+	mu       sync.Mutex
+	byEmail  map[string]auth.User
+	sessions map[string]session // key: the token hash, as a string
+}
+
+type session struct {
+	userID  string
+	expires time.Time
+}
+
+func (s *Store) CreateUser(ctx context.Context, u auth.User) error {
+	s.u.mu.Lock()
+	defer s.u.mu.Unlock()
+	if s.u.byEmail == nil {
+		s.u.byEmail = map[string]auth.User{}
+	}
+	if _, taken := s.u.byEmail[u.Email]; taken {
+		return fmt.Errorf(&#34;create user: %w&#34;, auth.ErrEmailTaken)
+	}
+	s.u.byEmail[u.Email] = u
+	return nil
+}
+
+func (s *Store) UserByEmail(ctx context.Context, email string) (auth.User, error) {
+	s.u.mu.Lock()
+	defer s.u.mu.Unlock()
+	u, ok := s.u.byEmail[email]
+	if !ok {
+		return auth.User{}, auth.ErrNoUser
+	}
+	return u, nil
+}
+
+func (s *Store) CreateSession(ctx context.Context, userID string, tokenHash []byte, expires time.Time) error {
+	s.u.mu.Lock()
+	defer s.u.mu.Unlock()
+	if s.u.sessions == nil {
+		s.u.sessions = map[string]session{}
+	}
+	s.u.sessions[string(tokenHash)] = session{userID: userID, expires: expires}
+	return nil
+}
+
+func (s *Store) SessionUser(ctx context.Context, tokenHash []byte, now time.Time) (auth.User, error) {
+	s.u.mu.Lock()
+	defer s.u.mu.Unlock()
+	sess, ok := s.u.sessions[string(tokenHash)]
+	if !ok || !now.Before(sess.expires) {
+		return auth.User{}, auth.ErrNoSession
+	}
+	for _, u := range s.u.byEmail {
+		if u.ID == sess.userID {
+			return u, nil
+		}
+	}
+	return auth.User{}, auth.ErrNoSession
+}
+
+func (s *Store) DeleteSession(ctx context.Context, tokenHash []byte) error {
+	s.u.mu.Lock()
+	defer s.u.mu.Unlock()
+	delete(s.u.sessions, string(tokenHash))
+	return nil
+}
+</code></pre></figure>
+      <figure class="code" data-in="shop/part-07/memstore/memstore.go"><pre><code class="language-go">	orders   map[string]order.Order
+	u        users // accounts and sessions (users.go)
+}
+</code></pre></figure></li>
+    <li>Add <code>memstore/users_contract_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-07/memstore/users_contract_test.go"><pre><code class="language-go">package memstore
+
+import (
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/auth&#34;
+	&#34;github.com/you/dukaan/internal/storetest&#34;
+)
+
+func TestUsersContract(t *testing.T) {
+	storetest.RunUsers(t, func(t *testing.T) auth.Users { return New() })
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/memstore" data-test-run="TestUsersContract">=== RUN   TestUsersContract
+=== RUN   TestUsersContract/CreateAndFind
+=== RUN   TestUsersContract/EmailTaken
+=== RUN   TestUsersContract/SessionLifecycle
+--- PASS: TestUsersContract
+    --- PASS: TestUsersContract/CreateAndFind
+    --- PASS: TestUsersContract/EmailTaken
+    --- PASS: TestUsersContract/SessionLifecycle
+PASS
+ok  	github.com/you/dukaan/memstore</pre></figure></li>
+    <li>Now Postgres. Add <code>pgstore/migrations/002_users.sql</code> and <code>pgstore/users.go</code>. A second sign-up with the same email hits the <code>UNIQUE</code> rule, and Postgres reports it as error code 23505:
+      <figure class="code" data-src="shop/part-07/pgstore/migrations/002_users.sql"><pre><code class="language-sql">CREATE TABLE users (
+    id            text PRIMARY KEY,
+    email         text NOT NULL UNIQUE, -- stored lowercase by the app
+    password_hash text NOT NULL,
+    admin         boolean NOT NULL DEFAULT false,
+    created_at    timestamptz NOT NULL DEFAULT now()
+);
+
+-- Only the SHA-256 of each session token is stored.
+CREATE TABLE sessions (
+    token_hash bytea PRIMARY KEY,
+    user_id    text NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    expires_at timestamptz NOT NULL
+);
+
+-- For a cleanup job that deletes expired sessions.
+CREATE INDEX sessions_by_expiry ON sessions (expires_at);
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/pgstore/users.go"><pre><code class="language-go">package pgstore
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;time&#34;
+
+	&#34;github.com/jackc/pgx/v5&#34;
+	&#34;github.com/jackc/pgx/v5/pgconn&#34;
+
+	&#34;github.com/you/dukaan/auth&#34;
+)
+
+// uniqueViolation is Postgres&#39;s error code for a duplicate key.
+const uniqueViolation = &#34;23505&#34;
+
+func (s *Store) CreateUser(ctx context.Context, u auth.User) error {
+	_, err := s.pool.Exec(ctx, &#34;INSERT INTO users (id, email, password_hash, admin) VALUES ($1, $2, $3, $4)&#34;,
+		u.ID, u.Email, u.PasswordHash, u.Admin)
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok &amp;&amp; pgErr.Code == uniqueViolation {
+		return fmt.Errorf(&#34;create user: %w&#34;, auth.ErrEmailTaken)
+	}
+	return err
+}
+
+func (s *Store) UserByEmail(ctx context.Context, email string) (auth.User, error) {
+	var u auth.User
+	err := s.pool.QueryRow(ctx, &#34;SELECT id, email, password_hash, admin FROM users WHERE email = $1&#34;, email).
+		Scan(&amp;u.ID, &amp;u.Email, &amp;u.PasswordHash, &amp;u.Admin)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return u, auth.ErrNoUser
+	}
+	return u, err
+}
+
+func (s *Store) CreateSession(ctx context.Context, userID string, tokenHash []byte, expires time.Time) error {
+	_, err := s.pool.Exec(ctx, &#34;INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)&#34;,
+		tokenHash, userID, expires)
+	return err
+}
+
+func (s *Store) SessionUser(ctx context.Context, tokenHash []byte, now time.Time) (auth.User, error) {
+	var u auth.User
+	err := s.pool.QueryRow(ctx, `SELECT u.id, u.email, u.password_hash, u.admin
+		FROM sessions s JOIN users u ON u.id = s.user_id
+		WHERE s.token_hash = $1 AND s.expires_at &gt; $2`, tokenHash, now).
+		Scan(&amp;u.ID, &amp;u.Email, &amp;u.PasswordHash, &amp;u.Admin)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return u, auth.ErrNoSession
+	}
+	return u, err
+}
+
+func (s *Store) DeleteSession(ctx context.Context, tokenHash []byte) error {
+	_, err := s.pool.Exec(ctx, &#34;DELETE FROM sessions WHERE token_hash = $1&#34;, tokenHash)
+	return err
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/pgstore/users_contract_test.go"><pre><code class="language-go">package pgstore
+
+import (
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/auth&#34;
+	&#34;github.com/you/dukaan/internal/storetest&#34;
+)
+
+func TestUsersContract(t *testing.T) {
+	storetest.RunUsers(t, func(t *testing.T) auth.Users { return New(testPool(t)) })
+}
+</code></pre></figure></li>
+    <li>"My orders" needs one more store method. Add the suite in <code>internal/storetest/orders.go</code>, then <code>ListOrders</code> for each store: at the end of <code>memstore/memstore.go</code>, and in <code>pgstore/orders.go</code>:
+      <figure class="code" data-src="shop/part-07/internal/storetest/orders.go"><pre><code class="language-go">package storetest
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// OrderLister is a store that can also list one customer&#39;s orders.
+type OrderLister interface {
+	checkout.Store
+	ListOrders(ctx context.Context, customerID string, limit int) ([]order.Order, error)
+}
+
+// RunListOrders checks ListOrders: only that customer&#39;s orders, newest
+// first, at most limit of them.
+func RunListOrders(t *testing.T, newStore func(t *testing.T, seed ...catalog.Product) OrderLister) {
+	ctx := context.Background()
+	s := newStore(t, tea)
+	start := time.Date(2026, 3, 7, 10, 0, 0, 0, time.UTC)
+	for i, cust := range []string{&#34;cust_1&#34;, &#34;cust_2&#34;, &#34;cust_1&#34;, &#34;cust_1&#34;} {
+		o := newOrder(fmt.Sprintf(&#34;ord_%d&#34;, i), order.Line{SKU: &#34;TEA-01&#34;, Qty: 1, Price: 25000})
+		o.CustomerID = cust
+		o.Touch(start.Add(time.Duration(i) * time.Minute))
+		if err := s.PlaceOrder(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.ListOrders(ctx, &#34;cust_1&#34;, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != &#34;ord_3&#34; || got[1].ID != &#34;ord_2&#34; || len(got[0].Lines) != 1 {
+		t.Errorf(&#34;ListOrders = %+v, want ord_3 then ord_2, with their lines&#34;, got)
+	}
+	if none, _ := s.ListOrders(ctx, &#34;cust_9&#34;, 10); len(none) != 0 {
+		t.Errorf(&#34;unknown customer: got %d orders&#34;, len(none))
+	}
+}
+</code></pre></figure>
+      <figure class="code" data-in="shop/part-07/memstore/memstore.go"><pre><code class="language-go">func (s *Store) All() iter.Seq[catalog.Product] {
+// ...
+// ListOrders returns the customer&#x27;s newest orders first, at most limit.
+func (s *Store) ListOrders(ctx context.Context, customerID string, limit int) ([]order.Order, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []order.Order
+	for _, o := range s.orders {
+		if o.CustomerID == customerID {
+			out = append(out, o)
+		}
+	}
+	slices.SortFunc(out, func(a, b order.Order) int { return b.CreatedAt.Compare(a.CreatedAt) })
+	return out[:min(limit, len(out))], nil
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/pgstore/orders.go"><pre><code class="language-go">package pgstore
+
+import (
+	&#34;context&#34;
+
+	&#34;github.com/jackc/pgx/v5&#34;
+
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// ListOrders returns the customer&#39;s newest orders first, at most limit.
+// The orders_by_customer index makes this fast however many orders
+// the shop has.
+func (s *Store) ListOrders(ctx context.Context, customerID string, limit int) ([]order.Order, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id FROM orders WHERE customer_id = $1
+		ORDER BY created_at DESC LIMIT $2`, customerID, limit)
+	if err != nil {
+		return nil, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	out := make([]order.Order, 0, len(ids))
+	for _, id := range ids { // a few queries per page of orders is fine at this size
+		o, err := s.GetOrder(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, nil
+}
+</code></pre></figure></li>
+    <li>Run the new suite on both stores. Add the test to the end of <code>memstore/contract_test.go</code>, and replace <code>pgstore/contract_test.go</code> with this version, which adds the same test:
+      <figure class="code" data-in="shop/part-07/memstore/contract_test.go"><pre><code class="language-go">func TestContract(t *testing.T) {
+// ...
+func TestListOrdersContract(t *testing.T) {
+	storetest.RunListOrders(t, func(t *testing.T, seed ...catalog.Product) storetest.OrderLister {
+		return New(seed...)
+	})
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/pgstore/contract_test.go"><pre><code class="language-go">package pgstore
+
+import (
+	&#34;context&#34;
+	&#34;crypto/rand&#34;
+	&#34;encoding/hex&#34;
+	&#34;os&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/jackc/pgx/v5/pgxpool&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/internal/storetest&#34;
+)
+
+// testPool connects to the test database and gives this test its own
+// empty schema, dropped afterwards, so tests never see each other&#39;s rows.
+// Without DUKAAN_TEST_POSTGRES the test is skipped: `go test ./...` works
+// on any laptop, and `./check.sh --db` runs these against a real Postgres.
+func testPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	url := os.Getenv(&#34;DUKAAN_TEST_POSTGRES&#34;)
+	if url == &#34;&#34; {
+		t.Skip(&#34;DUKAAN_TEST_POSTGRES not set&#34;)
+	}
+	ctx := context.Background()
+	b := make([]byte, 6)
+	rand.Read(b)
+	schema := &#34;test_&#34; + hex.EncodeToString(b)
+
+	admin, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(admin.Close)
+	if _, err := admin.Exec(ctx, &#34;CREATE SCHEMA &#34;+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.Exec(context.Background(), &#34;DROP SCHEMA &#34;+schema+&#34; CASCADE&#34;) })
+
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams[&#34;search_path&#34;] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close) // runs before the DROP above: cleanups run last-in, first-out
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+
+// The Postgres store must pass exactly the tests the memory store passes.
+func TestContract(t *testing.T) {
+	storetest.Run(t, func(t *testing.T, seed ...catalog.Product) checkout.Store {
+		s := New(testPool(t))
+		for _, p := range seed {
+			if err := s.UpsertProduct(context.Background(), p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return s
+	})
+}
+
+func TestMigrateTwiceIsSafe(t *testing.T) {
+	pool := testPool(t)
+	if err := Migrate(context.Background(), pool); err != nil {
+		t.Errorf(&#34;second Migrate: %v&#34;, err)
+	}
+}
+
+func TestListOrdersContract(t *testing.T) {
+	storetest.RunListOrders(t, func(t *testing.T, seed ...catalog.Product) storetest.OrderLister {
+		s := New(testPool(t))
+		for _, p := range seed {
+			if err := s.UpsertProduct(context.Background(), p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return s
+	})
+}
+</code></pre></figure></li>
+    <li>Admins add products and change prices, so the memory store needs <code>UpsertProduct</code> (the Postgres store has had it since Topic 37). Add <code>memstore/admin.go</code>:
+      <figure class="code" data-src="shop/part-07/memstore/admin.go"><pre><code class="language-go">package memstore
+
+import (
+	&#34;context&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+)
+
+// UpsertProduct adds a product, or replaces the one with the same SKU.
+func (s *Store) UpsertProduct(ctx context.Context, p catalog.Product) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.products[p.SKU] = p
+	return nil
+}
+</code></pre></figure></li>
+    <li>In <code>httpapi/server.go</code>, the API's <code>Store</code> grows, the order routes now need a logged-in user, and the new routes go after them:
+      <figure class="code" data-in="shop/part-07/httpapi/server.go"><pre><code class="language-go">&quot;context&quot;
+&quot;github.com/you/dukaan/auth&quot;
+&quot;github.com/you/dukaan/catalog&quot;
+&quot;github.com/you/dukaan/order&quot;
+// ...
+type Store interface {
+	checkout.Store
+	auth.Users
+	UpsertProduct(ctx context.Context, p catalog.Product) error
+	ListOrders(ctx context.Context, customerID string, limit int) ([]order.Order, error)
+}
+// ...
+	mux.HandleFunc(&quot;POST /v1/orders&quot;, a.requireUser(a.createOrder))
+	mux.HandleFunc(&quot;GET /v1/orders/{id}&quot;, a.requireUser(a.getOrder))
+	mux.HandleFunc(&quot;POST /v1/signup&quot;, a.signup)
+	mux.HandleFunc(&quot;POST /v1/login&quot;, a.login)
+	mux.HandleFunc(&quot;POST /v1/logout&quot;, a.logout)
+	mux.HandleFunc(&quot;GET /v1/orders&quot;, a.requireUser(a.listOrders))
+	mux.HandleFunc(&quot;POST /v1/admin/products&quot;, a.requireAdmin(a.createProduct))
+	mux.HandleFunc(&quot;PATCH /v1/admin/products/{sku}&quot;, a.requireAdmin(a.patchProduct))
+</code></pre></figure></li>
+    <li>Add <code>httpapi/auth.go</code>. Login gives the same answer for "no such email" and "wrong password", and takes the same time for both (it checks a dummy hash when the email is unknown), so nobody can find out which emails have accounts:
+      <figure class="code" data-src="shop/part-07/httpapi/auth.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;context&#34;
+	&#34;crypto/rand&#34;
+	&#34;encoding/hex&#34;
+	&#34;errors&#34;
+	&#34;net/http&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/auth&#34;
+)
+
+const sessionCookie = &#34;dukaan_session&#34;
+
+const userKey ctxKey = iota + 100
+
+// userFrom returns the logged-in user that requireUser put in the context.
+func userFrom(ctx context.Context) auth.User {
+	u, _ := ctx.Value(userKey).(auth.User)
+	return u
+}
+
+type credentialsJSON struct {
+	Email    string `json:&#34;email&#34;`
+	Password string `json:&#34;password&#34;`
+}
+
+// POST /v1/signup makes an account. It doesn&#39;t log in: that&#39;s /v1/login.
+func (a *api) signup(w http.ResponseWriter, r *http.Request) {
+	var in credentialsJSON
+	if !decodeJSON(w, r, &amp;in) {
+		return
+	}
+	email, err := auth.NormalizeEmail(in.Email)
+	if err != nil {
+		writeProblem(w, http.StatusBadRequest, &#34;that isn&#39;t an email address&#34;)
+		return
+	}
+	hash, err := auth.HashPassword(in.Password)
+	if errors.Is(err, auth.ErrBadPassword) {
+		writeProblem(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	b := make([]byte, 8)
+	rand.Read(b)
+	u := auth.User{ID: &#34;usr_&#34; + hex.EncodeToString(b), Email: email, PasswordHash: hash}
+	if err := a.store.CreateUser(r.Context(), u); errors.Is(err, auth.ErrEmailTaken) {
+		writeProblem(w, http.StatusConflict, &#34;that email already has an account&#34;)
+		return
+	} else if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{&#34;id&#34;: u.ID, &#34;email&#34;: u.Email})
+}
+
+// dummyHash is checked when the email has no account, so a wrong email
+// takes as long as a wrong password and the timing gives nothing away.
+var dummyHash = sync.OnceValue(func() string {
+	h, _ := auth.HashPassword(&#34;no such user, but take the time anyway&#34;)
+	return h
+})
+
+// POST /v1/login checks the password and sets the session cookie.
+func (a *api) login(w http.ResponseWriter, r *http.Request) {
+	var in credentialsJSON
+	if !decodeJSON(w, r, &amp;in) {
+		return
+	}
+	email, _ := auth.NormalizeEmail(in.Email)
+	u, err := a.store.UserByEmail(r.Context(), email)
+	if err != nil &amp;&amp; !errors.Is(err, auth.ErrNoUser) {
+		a.fail(w, r, err)
+		return
+	}
+	hash := u.PasswordHash
+	if err != nil {
+		hash = dummyHash()
+	}
+	if !auth.CheckPassword(hash, in.Password) || err != nil {
+		// One message for both cases: never tell a stranger which emails exist.
+		writeProblem(w, http.StatusUnauthorized, &#34;email or password is wrong&#34;)
+		return
+	}
+	token, tokenHash := auth.NewToken()
+	expires := time.Now().Add(auth.SessionTTL)
+	if err := a.store.CreateSession(r.Context(), u.ID, tokenHash, expires); err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	http.SetCookie(w, &amp;http.Cookie{
+		Name:     sessionCookie,
+		Value:    token,
+		Path:     &#34;/&#34;,
+		Expires:  expires,
+		HttpOnly: true,                 // page JavaScript can&#39;t read it, so an XSS bug can&#39;t steal it
+		Secure:   true,                 // only sent over HTTPS (browsers allow http://localhost too)
+		SameSite: http.SameSiteLaxMode, // not sent on cross-site form posts
+	})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// POST /v1/logout ends the session in the store, not just in the browser.
+func (a *api) logout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		if err := a.store.DeleteSession(r.Context(), auth.HashToken(c.Value)); err != nil {
+			a.fail(w, r, err)
+			return
+		}
+	}
+	http.SetCookie(w, &amp;http.Cookie{Name: sessionCookie, Value: &#34;&#34;, Path: &#34;/&#34;, MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// requireUser lets a request through only with a live session, and puts
+// the user in its context.
+func (a *api) requireUser(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		c, err := r.Cookie(sessionCookie)
+		if err != nil {
+			writeProblem(w, http.StatusUnauthorized, &#34;log in first&#34;)
+			return
+		}
+		u, err := a.store.SessionUser(r.Context(), auth.HashToken(c.Value), time.Now())
+		if errors.Is(err, auth.ErrNoSession) {
+			writeProblem(w, http.StatusUnauthorized, &#34;log in first&#34;)
+			return
+		}
+		if err != nil {
+			a.fail(w, r, err)
+			return
+		}
+		next(w, r.WithContext(context.WithValue(r.Context(), userKey, u)))
+	}
+}
+
+// requireAdmin is requireUser plus an admin check. Logged in but not an
+// admin is 403 Forbidden: we know who you are, and the answer is no.
+func (a *api) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return a.requireUser(func(w http.ResponseWriter, r *http.Request) {
+		if !userFrom(r.Context()).Admin {
+			writeProblem(w, http.StatusForbidden, &#34;admins only&#34;)
+			return
+		}
+		next(w, r)
+	})
+}
+</code></pre></figure></li>
+    <li>Add <code>httpapi/admin.go</code>. <code>PATCH</code> uses pointer fields, so "price not sent" and "price 0" are different things:
+      <figure class="code" data-src="shop/part-07/httpapi/admin.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;errors&#34;
+	&#34;net/http&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/internal/sku&#34;
+	&#34;github.com/you/dukaan/money&#34;
+)
+
+type newProductJSON struct {
+	SKU      string      `json:&#34;sku&#34;`
+	Name     string      `json:&#34;name&#34;`
+	Category string      `json:&#34;category&#34;`
+	Price    money.Paise `json:&#34;price&#34;`
+	Stock    int         `json:&#34;stock&#34;`
+}
+
+// POST /v1/admin/products adds a new product.
+func (a *api) createProduct(w http.ResponseWriter, r *http.Request) {
+	var in newProductJSON
+	if !decodeJSON(w, r, &amp;in) {
+		return
+	}
+	code, err := sku.Normalize(in.SKU)
+	if err != nil {
+		writeProblem(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	p := catalog.Product{SKU: code, Name: in.Name, Category: in.Category, Price: in.Price, Stock: in.Stock}
+	if msg := checkProduct(p); msg != &#34;&#34; {
+		writeProblem(w, http.StatusBadRequest, msg)
+		return
+	}
+	if _, err := a.store.GetProduct(r.Context(), code); err == nil {
+		writeProblem(w, http.StatusConflict, &#34;a product with that SKU already exists; PATCH it instead&#34;)
+		return
+	} else if !errors.Is(err, catalog.ErrNotFound) {
+		a.fail(w, r, err)
+		return
+	}
+	if err := a.store.UpsertProduct(r.Context(), p); err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	w.Header().Set(&#34;Location&#34;, &#34;/v1/products/&#34;+code)
+	writeJSON(w, http.StatusCreated, toProductJSON(p))
+}
+
+// patchProductJSON has pointer fields: nil means &#34;not sent, leave it&#34;.
+// A plain int can&#39;t tell &#34;stock: 0&#34; apart from &#34;no stock field&#34;.
+type patchProductJSON struct {
+	Name     *string      `json:&#34;name&#34;`
+	Category *string      `json:&#34;category&#34;`
+	Price    *money.Paise `json:&#34;price&#34;`
+	Stock    *int         `json:&#34;stock&#34;`
+}
+
+// PATCH /v1/admin/products/{sku} changes only the fields sent.
+func (a *api) patchProduct(w http.ResponseWriter, r *http.Request) {
+	code, err := sku.Normalize(r.PathValue(&#34;sku&#34;))
+	if err != nil {
+		writeProblem(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var in patchProductJSON
+	if !decodeJSON(w, r, &amp;in) {
+		return
+	}
+	p, err := a.store.GetProduct(r.Context(), code)
+	if errors.Is(err, catalog.ErrNotFound) {
+		writeProblem(w, http.StatusNotFound, &#34;no product with that SKU&#34;)
+		return
+	}
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	if in.Name != nil {
+		p.Name = *in.Name
+	}
+	if in.Category != nil {
+		p.Category = *in.Category
+	}
+	if in.Price != nil {
+		p.Price = *in.Price
+	}
+	if in.Stock != nil {
+		p.Stock = *in.Stock
+	}
+	if msg := checkProduct(p); msg != &#34;&#34; {
+		writeProblem(w, http.StatusBadRequest, msg)
+		return
+	}
+	if err := a.store.UpsertProduct(r.Context(), p); err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toProductJSON(p))
+}
+
+// checkProduct returns what&#39;s wrong with p, or &#34;&#34; if nothing is.
+func checkProduct(p catalog.Product) string {
+	switch {
+	case p.Name == &#34;&#34;:
+		return &#34;name is required&#34;
+	case p.Price &lt; 0:
+		return &#34;price can&#39;t be negative&#34;
+	case p.Stock &lt; 0:
+		return &#34;stock can&#39;t be negative&#34;
+	}
+	return &#34;&#34;
+}
+</code></pre></figure></li>
+    <li>In <code>httpapi/orders.go</code>, replace the "guest" <code>customerID</code> with the logged-in user, and add <code>listOrders</code> at the end:
+      <figure class="code" data-in="shop/part-07/httpapi/orders.go"><pre><code class="language-go">// customerID says who is buying: the logged-in user that requireUser found.
+func customerID(r *http.Request) string { return userFrom(r.Context()).ID }
+// ...
+// GET /v1/orders lists the customer&#x27;s own orders, newest first.
+func (a *api) listOrders(w http.ResponseWriter, r *http.Request) {
+	orders, err := a.store.ListOrders(r.Context(), customerID(r), 50)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	items := make([]orderJSON, len(orders))
+	for i, o := range orders {
+		items[i] = toOrderJSON(o)
+	}
+	writeJSON(w, http.StatusOK, map[string][]orderJSON{&quot;items&quot;: items})
+}
+</code></pre></figure></li>
+    <li>The existing order tests now need a logged-in customer. In <code>httpapi/helpers_test.go</code>, <code>newShop</code> signs one up and logs in, and <code>do</code> sends the cookie:
+      <figure class="code" data-in="shop/part-07/httpapi/helpers_test.go"><pre><code class="language-go">	pay    *payment.Fake
+	cookie *http.Cookie // set once the test client has logged in (Topic 38)
+}
+// ...
+	s := &amp;testShop{h: New(svc, store, slog.New(slog.DiscardHandler)), store: store, pay: pay}
+	// Topic 38: orders need a logged-in customer, so the client signs up and logs in.
+	s.cookie = s.login(t, &quot;test@example.com&quot;, &quot;test password 1&quot;)
+	return s
+// ...
+	for i := 0; i+1 &lt; len(hdr); i += 2 {
+		req.Header.Set(hdr[i], hdr[i+1])
+	}
+	if s.cookie != nil {
+		req.AddCookie(s.cookie)
+	}
+	w := httptest.NewRecorder()
+</code></pre></figure></li>
+    <li>Add <code>httpapi/auth_test.go</code> and run the whole package. Every earlier test still passes, now as a logged-in customer:
+      <figure class="code" data-src="shop/part-07/httpapi/auth_test.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;context&#34;
+	&#34;encoding/json&#34;
+	&#34;net/http&#34;
+	&#34;os&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+
+	&#34;golang.org/x/crypto/bcrypt&#34;
+
+	&#34;github.com/you/dukaan/auth&#34;
+)
+
+// Real password hashing is slow on purpose. These tests hash many
+// passwords, so they use the lowest cost; auth&#39;s own test checks the
+// real cost is 12.
+func TestMain(m *testing.M) {
+	auth.Cost = bcrypt.MinCost
+	os.Exit(m.Run())
+}
+
+// login signs a new customer up and logs them in. It returns the cookie.
+func (s *testShop) login(t *testing.T, email, pw string) *http.Cookie {
+	t.Helper()
+	saved := s.cookie
+	s.cookie = nil
+	defer func() { s.cookie = saved }()
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/signup&#34;, `{&#34;email&#34;:&#34;`+email+`&#34;,&#34;password&#34;:&#34;`+pw+`&#34;}`); w.Code != http.StatusCreated {
+		t.Fatalf(&#34;signup = %d %s&#34;, w.Code, w.Body)
+	}
+	w := s.do(t, &#34;POST&#34;, &#34;/v1/login&#34;, `{&#34;email&#34;:&#34;`+email+`&#34;,&#34;password&#34;:&#34;`+pw+`&#34;}`)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf(&#34;login = %d %s&#34;, w.Code, w.Body)
+	}
+	for _, c := range w.Result().Cookies() {
+		if c.Name == &#34;dukaan_session&#34; {
+			if !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode {
+				t.Errorf(&#34;cookie must be HttpOnly, Secure and SameSite=Lax: %+v&#34;, c)
+			}
+			return c
+		}
+	}
+	t.Fatal(&#34;login set no dukaan_session cookie&#34;)
+	return nil
+}
+
+func TestOrdersNeedLogin(t *testing.T) {
+	s := newShop(t)
+	s.cookie = nil
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;TEA-01&#34;,&#34;qty&#34;:1}]}`); w.Code != http.StatusUnauthorized {
+		t.Errorf(&#34;POST /v1/orders without login = %d, want 401&#34;, w.Code)
+	}
+	if w := s.do(t, &#34;GET&#34;, &#34;/v1/products/TEA-01&#34;, &#34;&#34;); w.Code != http.StatusOK {
+		t.Errorf(&#34;browsing products must not need login: %d&#34;, w.Code)
+	}
+}
+
+func TestAdminNeedsAdmin(t *testing.T) {
+	s := newShop(t)
+	if w := s.do(t, &#34;PATCH&#34;, &#34;/v1/admin/products/TEA-01&#34;, `{&#34;price&#34;:26000}`); w.Code != http.StatusForbidden {
+		t.Errorf(&#34;customer: PATCH admin = %d, want 403&#34;, w.Code)
+	}
+	// Make an admin straight in the store (Part 9&#39;s dukaanctl does this for real).
+	h, _ := auth.HashPassword(&#34;admin password 1&#34;)
+	s.store.CreateUser(context.Background(), auth.User{ID: &#34;usr_admin&#34;, Email: &#34;boss@example.com&#34;, PasswordHash: h, Admin: true})
+	s.cookie = s.loginExisting(t, &#34;boss@example.com&#34;, &#34;admin password 1&#34;)
+	// PATCH changes only the fields sent: the name and stock stay.
+	w := s.do(t, &#34;PATCH&#34;, &#34;/v1/admin/products/tea-01&#34;, `{&#34;price&#34;:26000}`)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `&#34;price&#34;:26000`) || !strings.Contains(w.Body.String(), `&#34;name&#34;:&#34;Assam tea&#34;`) {
+		t.Fatalf(&#34;admin: PATCH = %d %s&#34;, w.Code, w.Body)
+	}
+	if g := s.do(t, &#34;GET&#34;, &#34;/v1/products/TEA-01&#34;, &#34;&#34;); !strings.Contains(g.Body.String(), `&#34;price&#34;:26000`) {
+		t.Errorf(&#34;new price not served: %s&#34;, g.Body)
+	}
+	if w := s.do(t, &#34;PATCH&#34;, &#34;/v1/admin/products/TEA-01&#34;, `{&#34;price&#34;:-1}`); w.Code != http.StatusBadRequest {
+		t.Errorf(&#34;negative price = %d, want 400&#34;, w.Code)
+	}
+	if w := s.do(t, &#34;PATCH&#34;, &#34;/v1/admin/products/NOPE-9&#34;, `{&#34;price&#34;:100}`); w.Code != http.StatusNotFound {
+		t.Errorf(&#34;PATCH missing product = %d, want 404&#34;, w.Code)
+	}
+	// POST adds a new product, and refuses an SKU that exists.
+	newProduct := `{&#34;sku&#34;:&#34;rice-04&#34;,&#34;name&#34;:&#34;Basmati rice 1kg&#34;,&#34;category&#34;:&#34;Groceries&#34;,&#34;price&#34;:14550,&#34;stock&#34;:60}`
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/admin/products&#34;, newProduct); w.Code != http.StatusCreated || w.Header().Get(&#34;Location&#34;) != &#34;/v1/products/RICE-04&#34; {
+		t.Errorf(&#34;POST product = %d %s (Location %q)&#34;, w.Code, w.Body, w.Header().Get(&#34;Location&#34;))
+	}
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/admin/products&#34;, newProduct); w.Code != http.StatusConflict {
+		t.Errorf(&#34;POST same SKU again = %d, want 409&#34;, w.Code)
+	}
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/admin/products&#34;, `{&#34;sku&#34;:&#34;X-1&#34;,&#34;name&#34;:&#34;&#34;,&#34;price&#34;:1,&#34;stock&#34;:1}`); w.Code != http.StatusBadRequest {
+		t.Errorf(&#34;POST without a name = %d, want 400&#34;, w.Code)
+	}
+}
+
+// loginExisting logs in a user that already exists.
+func (s *testShop) loginExisting(t *testing.T, email, pw string) *http.Cookie {
+	t.Helper()
+	s.cookie = nil
+	w := s.do(t, &#34;POST&#34;, &#34;/v1/login&#34;, `{&#34;email&#34;:&#34;`+email+`&#34;,&#34;password&#34;:&#34;`+pw+`&#34;}`)
+	for _, c := range w.Result().Cookies() {
+		if c.Name == &#34;dukaan_session&#34; {
+			return c
+		}
+	}
+	t.Fatalf(&#34;login = %d %s&#34;, w.Code, w.Body)
+	return nil
+}
+
+func TestSessionExpiredAndLoggedOut(t *testing.T) {
+	s := newShop(t)
+	order := `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;JAR-03&#34;,&#34;qty&#34;:1}]}`
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, order); w.Code != http.StatusCreated {
+		t.Fatalf(&#34;logged in: %d&#34;, w.Code)
+	}
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/logout&#34;, &#34;&#34;); w.Code != http.StatusNoContent {
+		t.Fatalf(&#34;logout = %d&#34;, w.Code)
+	}
+	// The browser may still send the old cookie: it must no longer work.
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, order); w.Code != http.StatusUnauthorized {
+		t.Errorf(&#34;after logout = %d, want 401&#34;, w.Code)
+	}
+
+	// An expired session, put straight into the store.
+	u, _ := s.store.UserByEmail(context.Background(), &#34;test@example.com&#34;)
+	tok, hash := auth.NewToken()
+	s.store.CreateSession(context.Background(), u.ID, hash, time.Now().Add(-time.Minute))
+	s.cookie = &amp;http.Cookie{Name: &#34;dukaan_session&#34;, Value: tok}
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, order); w.Code != http.StatusUnauthorized {
+		t.Errorf(&#34;expired session = %d, want 401&#34;, w.Code)
+	}
+	s.cookie = &amp;http.Cookie{Name: &#34;dukaan_session&#34;, Value: &#34;made-up&#34;}
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, order); w.Code != http.StatusUnauthorized {
+		t.Errorf(&#34;made-up token = %d, want 401&#34;, w.Code)
+	}
+}
+
+func TestLoginWrongPasswordSameError(t *testing.T) {
+	s := newShop(t)
+	s.cookie = nil
+	wrongPw := s.do(t, &#34;POST&#34;, &#34;/v1/login&#34;, `{&#34;email&#34;:&#34;test@example.com&#34;,&#34;password&#34;:&#34;not the password&#34;}`)
+	noUser := s.do(t, &#34;POST&#34;, &#34;/v1/login&#34;, `{&#34;email&#34;:&#34;nobody@example.com&#34;,&#34;password&#34;:&#34;not the password&#34;}`)
+	// The same answer both ways, so nobody can find out which emails have accounts.
+	if wrongPw.Code != http.StatusUnauthorized || noUser.Code != wrongPw.Code || noUser.Body.String() != wrongPw.Body.String() {
+		t.Errorf(&#34;wrong password: %d %s; unknown email: %d %s&#34;, wrongPw.Code, wrongPw.Body, noUser.Code, noUser.Body)
+	}
+}
+
+func TestSignupRules(t *testing.T) {
+	s := newShop(t)
+	s.cookie = nil
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/signup&#34;, `{&#34;email&#34;:&#34;TEST@example.com&#34;,&#34;password&#34;:&#34;another password&#34;}`); w.Code != http.StatusConflict {
+		t.Errorf(&#34;same email, other case = %d, want 409&#34;, w.Code)
+	}
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/signup&#34;, `{&#34;email&#34;:&#34;new@example.com&#34;,&#34;password&#34;:&#34;9 chars!!&#34;}`); w.Code != http.StatusBadRequest {
+		t.Errorf(&#34;9-character password = %d, want 400&#34;, w.Code)
+	}
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/signup&#34;, `{&#34;email&#34;:&#34;not-an-email&#34;,&#34;password&#34;:&#34;long enough pw&#34;}`); w.Code != http.StatusBadRequest {
+		t.Errorf(&#34;bad email = %d, want 400&#34;, w.Code)
+	}
+}
+
+func TestOtherCustomersOrderIs404(t *testing.T) {
+	s := newShop(t)
+	w := s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;JAR-03&#34;,&#34;qty&#34;:1}]}`)
+	loc := w.Header().Get(&#34;Location&#34;)
+	s.cookie = s.login(t, &#34;ravi@example.com&#34;, &#34;ravi&#39;s password&#34;)
+	if g := s.do(t, &#34;GET&#34;, loc, &#34;&#34;); g.Code != http.StatusNotFound {
+		t.Errorf(&#34;another customer&#39;s order = %d, want 404&#34;, g.Code)
+	}
+}
+
+func TestListMyOrders(t *testing.T) {
+	s := newShop(t)
+	s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;JAR-03&#34;,&#34;qty&#34;:1}]}`)
+	s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;TEA-01&#34;,&#34;qty&#34;:1}]}`)
+	mine := s.cookie
+	s.cookie = s.login(t, &#34;ravi@example.com&#34;, &#34;ravi&#39;s password&#34;)
+	s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;MUG-02&#34;,&#34;qty&#34;:1}]}`)
+
+	s.cookie = mine
+	w := s.do(t, &#34;GET&#34;, &#34;/v1/orders&#34;, &#34;&#34;)
+	var got struct{ Items []map[string]any }
+	if err := json.Unmarshal(w.Body.Bytes(), &amp;got); err != nil {
+		t.Fatalf(&#34;%d %s&#34;, w.Code, w.Body)
+	}
+	if len(got.Items) != 2 || got.Items[0][&#34;total&#34;] != 25000.0 || got.Items[1][&#34;total&#34;] != 1250.0 {
+		t.Errorf(&#34;my orders = %v, want my 2 orders, newest (tea) first&#34;, got.Items)
+	}
+	s.cookie = nil
+	if w := s.do(t, &#34;GET&#34;, &#34;/v1/orders&#34;, &#34;&#34;); w.Code != http.StatusUnauthorized {
+		t.Errorf(&#34;without login = %d, want 401&#34;, w.Code)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/httpapi" data-test-run="TestOrdersNeedLogin|TestAdminNeedsAdmin|TestSessionExpiredAndLoggedOut|TestLoginWrongPasswordSameError|TestSignupRules|TestOtherCustomersOrderIs404|TestListMyOrders">=== RUN   TestOrdersNeedLogin
+--- PASS: TestOrdersNeedLogin
+=== RUN   TestAdminNeedsAdmin
+--- PASS: TestAdminNeedsAdmin
+=== RUN   TestSessionExpiredAndLoggedOut
+--- PASS: TestSessionExpiredAndLoggedOut
+=== RUN   TestLoginWrongPasswordSameError
+--- PASS: TestLoginWrongPasswordSameError
+=== RUN   TestSignupRules
+--- PASS: TestSignupRules
+=== RUN   TestOtherCustomersOrderIs404
+--- PASS: TestOtherCustomersOrderIs404
+=== RUN   TestListMyOrders
+--- PASS: TestListMyOrders
+PASS
+ok  	github.com/you/dukaan/httpapi</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-07</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What's the difference between authentication and authorization?</summary><div class="answer">
+    <p><b>Short answer:</b> authentication checks who you are (failing gives 401); authorization checks what you're allowed to do (failing gives 403).</p>
+    <p>Authentication verifies identity ("this is Asha", via password, token or certificate). Authorization decides what that identity may do ("Asha may read tickets but not delete users"). Authentication comes first. Failing it returns <b>401 Unauthorized</b> (misnamed, it means unauthenticated), and failing authorization returns <b>403 Forbidden</b>.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How should passwords be stored?</summary><div class="answer">
+    <p><b>Short answer:</b> as hashes from a slow, salted algorithm like argon2id or bcrypt, never as plain text, encryption or a fast hash.</p>
+    <p>As hashes from a slow, salted, adaptive password-hashing function: argon2id (recommended), bcrypt or PBKDF2 with high iterations. Never plaintext, never encrypted, never a fast hash like MD5 or SHA-256. Each password gets a random salt, stored with the hash along with the algorithm parameters, so you can raise the cost later and rehash on the next login.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is a JWT, and what are its three parts?</summary><div class="answer">
+    <p><b>Short answer:</b> a signed token with three base64 parts separated by dots: a header, a payload of claims, and a signature.</p>
+    <p>A JSON Web Token is <code>base64url(header).base64url(payload).base64url(signature)</code>. The header names the algorithm. The payload holds claims (<code>sub</code>, <code>exp</code>, <code>iat</code>, <code>iss</code>, <code>aud</code>, custom roles). The signature is an HMAC or a public-key signature over the first two parts. Anyone can read the payload, which is encoded, not encrypted, but nobody can change it without invalidating the signature.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What do the HttpOnly, Secure and SameSite cookie flags do?</summary><div class="answer">
+    <p><b>Short answer:</b> HttpOnly hides the cookie from JavaScript, Secure sends it only over HTTPS, and SameSite stops it being sent on requests from other sites.</p>
+    <p><code>HttpOnly</code> hides the cookie from JavaScript, so an XSS bug can't read the session. <code>Secure</code> sends it only over HTTPS. <code>SameSite=Lax</code> (or <code>Strict</code>) stops the browser sending it on cross-site requests like a malicious site's form POST, which mitigates CSRF. Set all three on session cookies, plus a sensible <code>Path</code> and expiry.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Sessions or JWTs: which would you choose and why?</summary><div class="answer">
+    <p><b>Short answer:</b> sessions for browser apps, because you can revoke them instantly; short-lived JWTs for APIs and calls between services.</p>
+    <p>For a first-party browser app, sessions: an opaque random ID in a secure cookie, data server-side in Redis or a DB, instant logout and revocation, and small cookies. JWTs suit stateless verification across services, mobile or third-party API clients, and short-lived access tokens issued by an identity provider. Their weakness is revocation, so keep them short-lived and pair them with refresh tokens stored server-side. Many systems use both: a session at the edge, short JWTs between internal services.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>HS256 vs RS256: what's the difference?</summary><div class="answer">
+    <p><b>Short answer:</b> HS256 signs and checks with one shared secret; RS256 signs with a private key, and anyone with the public key can check.</p>
+    <p>HS256 is HMAC-SHA256 with one shared secret: whoever can verify can also sign, so every verifying service holds a signing-capable key. RS256 (RSA) or EdDSA sign with a private key held only by the auth service, and verifiers use the public key, often fetched from a JWKS endpoint with key IDs (<code>kid</code>) for rotation. Use asymmetric algorithms when multiple services verify tokens. Either way, pin the algorithm on verification.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do refresh tokens work?</summary><div class="answer">
+    <p><b>Short answer:</b> a short-lived access token is used on each request, and a long-lived refresh token, stored and replaced on the server, gets new access tokens.</p>
+    <p>Login returns a short-lived access token (for example 15 minutes) and a long-lived refresh token (days). The client uses the access token for API calls, and when it expires it calls a refresh endpoint with the refresh token to get a new pair. Refresh tokens are random, stored hashed server-side, bound to a user and device, <b>rotated</b> on every use (and reuse of an old one revokes the whole family, which detects theft), and revocable on logout or password change.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why compare secrets in constant time?</summary><div class="answer">
+    <p><b>Short answer:</b> because a normal comparison stops at the first difference, and the timing can let an attacker guess a secret one byte at a time.</p>
+    <p><code>==</code> and <code>bytes.Equal</code> stop at the first differing byte, so a comparison that fails later takes slightly longer. With enough measurements an attacker can guess a token or HMAC byte by byte (a timing attack). <code>crypto/subtle.ConstantTimeCompare</code> and <code>hmac.Equal</code> take time that depends only on length. Password libraries like bcrypt and argon2 verification code already compare this way.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How would you implement role-based access control in a Go API?</summary><div class="answer">
+    <p><b>Short answer:</b> authentication middleware puts the user and their roles in the context, then a <code>requireRole</code> middleware or per-resource check decides access.</p>
+    <p>An authentication middleware verifies the session or token and puts a user (ID, roles or permissions) in the request context. Authorization middleware such as <code>requireRole("admin", h)</code> or <code>requirePermission("refunds:create", h)</code> wraps specific routes and returns 403 when the check fails. Resource-level checks (does this user own order 42?) go in the handler or service layer. Default to deny, keep the role-to-permission mapping in one place, and test that protected routes reject unauthorized users.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What attacks target JWT verification, and how do you prevent them?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>alg: none</code>, swapping RS256 for HS256, missing expiry or audience checks, and weak secrets; fix the algorithm and key, and check every claim.</p>
+    <p><b>alg:none</b> (unsigned token accepted) and <b>algorithm confusion</b> (an RS256 public key used as an HS256 secret): prevent both by pinning the expected algorithm and key type. Also missing <code>exp</code>/<code>nbf</code> checks, missing <code>iss</code>/<code>aud</code> validation (a token for service A accepted by B), weak HS256 secrets brute-forced offline, <code>kid</code> header injection (path traversal or SQL in the key lookup), and leaked tokens in logs or URLs. Use a maintained library with explicit options, short lifetimes and key rotation.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you revoke JWTs before they expire?</summary><div class="answer">
+    <p><b>Short answer:</b> keep tokens short-lived, keep a block list of token IDs until they expire, or bump a per-user version so older tokens are refused.</p>
+    <p>Options: keep access tokens short (5–15 minutes) so revocation means refusing the refresh. Keep a denylist of revoked token IDs (<code>jti</code>) in Redis until each token's expiry. Store a per-user "tokens valid after" timestamp or version and compare <code>iat</code> or a version claim on each request, which revokes all of a user's tokens at once. Or switch to opaque tokens with introspection. Every option reintroduces some state, and that's the honest tradeoff of JWTs.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Explain the OAuth 2.0 authorization code flow with PKCE.</summary><div class="answer">
+    <p><b>Short answer:</b> the app sends the user to the provider with a PKCE challenge, gets a code back, and swaps the code plus the secret verifier for tokens on the server.</p>
+    <p>The client generates a random <code>code_verifier</code> and sends its hash (<code>code_challenge</code>) when redirecting the user to the authorization server. The user logs in and consents. The server redirects back with a short-lived <code>code</code> (and the <code>state</code> you sent, which you check to stop CSRF). The client exchanges the code plus the original verifier for tokens over a back channel. The server checks the verifier matches the challenge, so a stolen code is useless. With OIDC you also get an ID token, whose signature, <code>iss</code>, <code>aud</code>, <code>exp</code> and <code>nonce</code> you verify before creating your own session.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>401 means "who are you?" and 403 means "not allowed". Authenticate in middleware, and check permissions per route and per resource.</li>
+    <li>Passwords: argon2id or bcrypt (or PBKDF2), with a salt and a tunable cost. Compare in constant time.</li>
+    <li>Sessions for browser apps (instant revoking). JWTs for short-lived access between services, with no server lookup.</li>
+    <li>JWTs: fix the algorithm, check <code>exp</code>/<code>iss</code>/<code>aud</code>, keep secrets out of the payload, and replace refresh tokens on use.</li>
+    <li>Cookies: <code>HttpOnly; Secure; SameSite</code>. Tokens from <code>crypto/rand</code> (<code>rand.Text</code> since 1.24).</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

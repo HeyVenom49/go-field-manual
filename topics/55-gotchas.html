@@ -1,0 +1,1110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go Gotchas &amp; Trick Questions · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/gotcha-nil-interface.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="55-gotchas">
+<main class="topic">
+<header>
+  <p class="kicker">Part 10, topic 55</p>
+  <h1>Go Gotchas &amp; Trick Questions</h1>
+  <p class="lede">Read this page the night before an interview. These are the questions interviewers love, because they separate people who've written Go from people who've only read about it. Each gotcha has a demo you can run, with its real output, and a link back to the topic that explains it in depth.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>The list</h3>
+  <table>
+    <tr><th>Gotcha</th><th>One-line answer</th><th>Deep dive</th></tr>
+    <tr><td>Nil interface vs nil pointer</td><td>An interface is nil only if its type <em>and</em> its value are both nil. An interface holding a nil pointer of some type is not nil.</td><td>Topic 14, 19</td></tr>
+    <tr><td>Slices sharing memory after append</td><td>Slices can share one underlying array, and append may write into it in place. Use <code>s[:len:len]</code> or <code>slices.Clone</code>.</td><td>Topic 9</td></tr>
+    <tr><td><code>range</code> copies</td><td>The loop variable is a copy. Use <code>s[i]</code> to change the real item. Map values can't be changed in place.</td><td>Topic 9, 10</td></tr>
+    <tr><td>Closures capturing the loop variable</td><td>Since Go 1.22, each loop round gets its own variable, so closures and goroutines capture different values.</td><td>Topic 6</td></tr>
+    <tr><td><code>defer</code> arguments</td><td>Arguments are worked out when the defer line runs. The call happens at return, last-in first-out. Closures see later changes.</td><td>Topic 8</td></tr>
+    <tr><td><code>recover</code></td><td>Works only when called directly inside a deferred function, in the goroutine that's panicking.</td><td>Topic 20</td></tr>
+    <tr><td>Map order and writes from many goroutines</td><td>The loop order is random. Writing a map from several goroutines at once is a fatal error (it can't be recovered).</td><td>Topic 10, 27</td></tr>
+    <tr><td>Shadowed <code>err</code></td><td><code>:=</code> inside an inner block makes a new variable, so the outer one is never set.</td><td>Topic 3</td></tr>
+    <tr><td><code>break</code> in <code>select</code> or <code>switch</code></td><td>It leaves only the select or switch. Use a labeled break to leave the loop.</td><td>Topic 23</td></tr>
+    <tr><td>Closed vs nil channels</td><td>Receiving from a closed channel gives the zero value and false right away. A nil channel waits forever. Sending on a closed channel panics.</td><td>Topic 22</td></tr>
+    <tr><td>Bytes vs runes</td><td><code>len</code> and <code>s[i]</code> work in bytes, while <code>range</code> gives runes. <code>string(65)</code> is "A".</td><td>Topic 11</td></tr>
+    <tr><td>Lowercase JSON fields</td><td>Quietly skipped. Numbers decoded into <code>any</code> become float64.</td><td>Topic 35</td></tr>
+    <tr><td><code>time.Time</code> with <code>==</code></td><td>Also compares the location and the monotonic clock reading. Use <code>Equal</code>.</td><td>Below</td></tr>
+    <tr><td>Copying a <code>sync.Mutex</code></td><td>Copies its locked/unlocked state too. Pass structs with locks by pointer. <code>go vet</code> catches it.</td><td>Topic 24</td></tr>
+    <tr><td>Integer overflow and division</td><td>Overflow wraps around without warning. <code>/</code> cuts off toward zero, and <code>%</code> takes the sign of the left number.</td><td>Topic 4, 5</td></tr>
+    <tr><td>Method sets</td><td><code>T</code> has the value-receiver methods, <code>*T</code> has all of them. So a <code>T</code> can't satisfy an interface that needs pointer methods.</td><td>Topic 13, 14</td></tr>
+    <tr><td>Goroutine leaks</td><td>A goroutine stuck forever on a channel is never cleaned up. Always give it a way out (a context, a close).</td><td>Topic 27</td></tr>
+  </table>
+  <aside class="hook"><p>A nil pointer in an interface is an empty box with a label on it. The box isn't nothing: it has a label (the type). So <code>err != nil</code> is true even though there's nothing inside.</p><p><b>Remember:</b> An interface is nil only when its type and value are both nil.</p></aside>
+
+  <h3>How to answer trick questions</h3>
+  <p>Say what the code prints, then <em>why</em>, using how Go works underneath: interface pairs, slice headers, values being copied, the scheduler. Then give the fix. If you're unsure, reason out loud from how it works instead of guessing, because interviewers mark the reasoning.</p>
+  <aside class="hook"><p>Gotcha questions are magic tricks. Don't guess the card; explain the sleight of hand: what's really in the interface, which array the slice points at, when the deferred argument was read.</p><p><b>Remember:</b> Answer with the mechanism, not a memorized output.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> Some of these have JS cousins: <code>var</code> capture in loops (fixed by <code>let</code>, like Go 1.22's fresh variable per loop round), <code>null</code> versus <code>undefined</code> (Go's typed nil is trickier), and string length in UTF-16 units. Others are pure Go: JS has nothing like slices sharing an underlying array, structs being copied by value, or method sets. Expect Go interviewers to dig into exactly those.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: why a nil pointer makes a non-nil error</h2>
+  <div class="anim" data-anim="gotcha-nil-interface" aria-label="Animation of an interface's type and value halves, showing how returning a nil pointer as an error makes err != nil"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Three production bugs, three gotchas</h3>
+    <ul>
+      <li><strong>The handler that always failed:</strong> a validation helper declared <code>var verr *ValidationError</code> and returned it. Every request got "400 Bad Request" with an empty message. The fix was <code>return nil</code>, plus staticcheck in CI, which flags <code>err != nil</code> checks that can never be false.</li>
+      <li><strong>Batches that overwrote each other:</strong> a function built a batch per user with <code>append(prefix, item)</code>, from a shared prefix slice with spare room. Users sometimes got each other's notifications. The fix was <code>slices.Clone(prefix)</code>, and a test now checks the batches don't affect each other.</li>
+      <li><strong>The counter that never counted:</strong> a stats struct with a mutex had value-receiver methods, so every call locked and added to a copy, and the dashboard showed zero. <code>go vet</code> would have flagged it, but vet wasn't in CI. Now it is (Topic 48).</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Nil interface vs nil pointer</h3>
+  <figure class="code" data-src="55-gotchas/nilinterface/main.go"><pre><code class="language-go">// The nil interface trap: an interface holds (type, value). It is nil only
+// when BOTH are nil. A nil *MyErr stored in an error has a type, so the
+// error is not nil.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+)
+
+type MyErr struct{ Code int }
+
+func (e *MyErr) Error() string { return fmt.Sprintf(&#34;code %d&#34;, e.Code) }
+
+// validate is buggy: it returns a typed nil pointer as an error.
+func validate(ok bool) error {
+	var e *MyErr // nil pointer
+	if !ok {
+		e = &amp;MyErr{Code: 400}
+	}
+	return e // (type=*MyErr, value=nil) when ok: NOT a nil error
+}
+
+// validateFixed returns a literal nil when there&#39;s no error.
+func validateFixed(ok bool) error {
+	if !ok {
+		return &amp;MyErr{Code: 400}
+	}
+	return nil
+}
+
+func main() {
+	err := validate(true)
+	fmt.Printf(&#34;buggy:  err == nil? %v  (dynamic type %T, holds a nil *MyErr: %v)\n&#34;, err == nil, err, err == (*MyErr)(nil))
+
+	err = validateFixed(true)
+	fmt.Printf(&#34;fixed:  err == nil? %v  (dynamic type %T)\n&#34;, err == nil, err)
+
+	// The same trap with any:
+	var p *int
+	var x any = p
+	fmt.Println(&#34;any holding a nil *int == nil?&#34;, x == nil)
+
+	// errors.As still finds the concrete type through wrapping:
+	err = fmt.Errorf(&#34;handler: %w&#34;, validateFixed(false))
+	var me *MyErr
+	fmt.Println(&#34;errors.As finds *MyErr:&#34;, errors.As(err, &amp;me), me.Code)
+}
+</code></pre><pre class="output" data-run="55-gotchas/nilinterface">buggy:  err == nil? false  (dynamic type *main.MyErr, holds a nil *MyErr: true)
+fixed:  err == nil? true  (dynamic type &lt;nil&gt;)
+any holding a nil *int == nil? false
+errors.As finds *MyErr: true 400</pre></figure>
+  <h3>Slices sharing memory after append</h3>
+  <figure class="code" data-src="55-gotchas/sliceappend/main.go"><pre><code class="language-go">// Slices share backing arrays. append writes into spare capacity when it
+// can, so two slices from the same array can overwrite each other.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;slices&#34;
+)
+
+func main() {
+	base := make([]int, 3, 10) // len 3, cap 10: room to grow in place
+	copy(base, []int{1, 2, 3})
+
+	a := append(base, 4) // writes into base&#39;s array at index 3
+	b := append(base, 5) // ...and so does this: same index 3!
+	fmt.Println(&#34;a:&#34;, a, &#34;b:&#34;, b, &#34;(a changed too: they share one array)&#34;)
+
+	// Fix 1: limit capacity with a full slice expression, forcing a copy.
+	c := append(base[:3:3], 4)
+	d := append(base[:3:3], 5)
+	fmt.Println(&#34;c:&#34;, c, &#34;d:&#34;, d, &#34;(independent)&#34;)
+
+	// Fix 2: clone when you need an independent copy.
+	e := append(slices.Clone(base), 6)
+	fmt.Println(&#34;e:&#34;, e, &#34;base:&#34;, base)
+
+	// A function that appends must return the slice: the caller&#39;s header
+	// (len) doesn&#39;t change.
+	grow := func(s []int) { s = append(s, 99) }
+	s := []int{1}
+	grow(s)
+	fmt.Println(&#34;after grow(s):&#34;, s, &#34;(append inside didn&#39;t reach the caller)&#34;)
+
+	// Subslicing keeps the whole array alive.
+	big := make([]byte, 10&lt;&lt;20)
+	small := big[:16]           // pins 10 MB
+	kept := slices.Clone(small) // 16 bytes, big can be collected
+	fmt.Println(&#34;small cap:&#34;, cap(small), &#34;cloned cap:&#34;, cap(kept))
+}
+</code></pre><pre class="output" data-run="55-gotchas/sliceappend">a: [1 2 3 5] b: [1 2 3 5] (a changed too: they share one array)
+c: [1 2 3 4] d: [1 2 3 5] (independent)
+e: [1 2 3 6] base: [1 2 3]
+after grow(s): [1] (append inside didn&#39;t reach the caller)
+small cap: 10485760 cloned cap: 16</pre></figure>
+  <h3>range copies and loop variables</h3>
+  <figure class="code" data-src="55-gotchas/rangecopy/main.go"><pre><code class="language-go">// range gives you copies. Modifying the loop variable doesn&#39;t change the
+// slice; index into the slice (or use pointers) to change elements.
+// And since Go 1.22, each iteration has its own loop variable.
+package main
+
+import &#34;fmt&#34;
+
+type Account struct {
+	Name    string
+	Balance int
+}
+
+func main() {
+	accts := []Account{{&#34;asha&#34;, 100}, {&#34;ravi&#34;, 50}}
+
+	for _, a := range accts {
+		a.Balance += 10 // changes a copy
+	}
+	fmt.Println(&#34;after range-by-value:&#34;, accts)
+
+	for i := range accts {
+		accts[i].Balance += 10 // changes the element
+	}
+	fmt.Println(&#34;after range-by-index:&#34;, accts)
+
+	// Maps: values aren&#39;t addressable. m[&#34;k&#34;].Balance = 1 doesn&#39;t compile.
+	m := map[string]Account{&#34;asha&#34;: {&#34;asha&#34;, 1}}
+	acc := m[&#34;asha&#34;]
+	acc.Balance = 999
+	m[&#34;asha&#34;] = acc // read, modify, write back (or store pointers)
+	fmt.Println(&#34;map after write-back:&#34;, m[&#34;asha&#34;].Balance)
+
+	// Go 1.22+: a fresh variable per iteration, so closures capture
+	// different values. (Before 1.22 all three printed 3.)
+	var fns []func() int
+	for i := range 3 {
+		fns = append(fns, func() int { return i })
+	}
+	fmt.Println(&#34;closures:&#34;, fns[0](), fns[1](), fns[2]())
+
+	// range over an array (not a slice) copies the whole array first.
+	arr := [3]int{1, 2, 3}
+	for i, v := range arr {
+		arr[2] = 100 // too late: range is iterating a copy
+		if i == 2 {
+			fmt.Println(&#34;array range saw&#34;, v, &#34;(the copy), array now has&#34;, arr[2])
+		}
+	}
+}
+</code></pre><pre class="output" data-run="55-gotchas/rangecopy">after range-by-value: [{asha 100} {ravi 50}]
+after range-by-index: [{asha 110} {ravi 60}]
+map after write-back: 999
+closures: 0 1 2
+array range saw 3 (the copy), array now has 100</pre></figure>
+  <h3>defer, named results and recover</h3>
+  <figure class="code" data-src="55-gotchas/deferargs/main.go"><pre><code class="language-go">// defer evaluates its arguments immediately but runs the call at return,
+// in reverse order. Deferred closures see later changes; deferred calls
+// with arguments don&#39;t. And recover works only inside a deferred function.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+)
+
+func order() {
+	for i := range 3 {
+		defer fmt.Print(i, &#34; &#34;) // LIFO: prints 2 1 0
+	}
+}
+
+func args() {
+	x := 1
+	defer fmt.Println(&#34;defer with argument sees x =&#34;, x) // x evaluated now
+	defer func() { fmt.Println(&#34;defer closure sees x =&#34;, x) }()
+	x = 2
+}
+
+// Named results can be changed by a deferred function after return.
+func safeDivide(a, b int) (q int, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf(&#34;recovered: %v&#34;, r)
+		}
+	}()
+	return a / b, nil
+}
+
+func closeAndReport() (err error) {
+	defer func() {
+		// The common pattern for keeping a Close error from a file you wrote.
+		err = errors.Join(err, errors.New(&#34;close failed&#34;))
+	}()
+	return nil
+}
+
+func main() {
+	order()
+	fmt.Println()
+	args()
+	fmt.Println(safeDivide(10, 2))
+	fmt.Println(safeDivide(1, 0))
+	fmt.Println(&#34;closeAndReport:&#34;, closeAndReport())
+
+	// recover outside a deferred call does nothing:
+	fmt.Println(&#34;recover() in normal code returns&#34;, recover())
+}
+</code></pre><pre class="output" data-run="55-gotchas/deferargs">2 1 0 
+defer closure sees x = 2
+defer with argument sees x = 1
+5 &lt;nil&gt;
+0 recovered: runtime error: integer divide by zero
+closeAndReport: close failed
+recover() in normal code returns &lt;nil&gt;</pre></figure>
+  <h3>Shadowed variables</h3>
+  <figure class="code" data-src="55-gotchas/shadow/main.go"><pre><code class="language-go">// := declares new variables in the current scope. Inside an if/for block it
+// can silently create a second `err` (or any name) that shadows the outer
+// one, so the outer variable never gets set.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;strconv&#34;
+)
+
+func parseAll(inputs []string) (total int, err error) {
+	for _, s := range inputs {
+		n, err := strconv.Atoi(s) // new err shadows the named result!
+		if err != nil {
+			break // leaves the loop... and the outer err is still nil
+		}
+		total += n
+	}
+	return total, err
+}
+
+func parseAllFixed(inputs []string) (total int, err error) {
+	for _, s := range inputs {
+		var n int
+		n, err = strconv.Atoi(s) // assigns the outer err
+		if err != nil {
+			return total, fmt.Errorf(&#34;parse %q: %w&#34;, s, err)
+		}
+		total += n
+	}
+	return total, nil
+}
+
+var errNotFound = errors.New(&#34;not found&#34;)
+
+func find(ok bool) (string, error) {
+	if !ok {
+		return &#34;&#34;, errNotFound
+	}
+	return &#34;value&#34;, nil
+}
+
+func main() {
+	fmt.Println(parseAll([]string{&#34;1&#34;, &#34;2&#34;, &#34;x&#34;, &#34;4&#34;}))
+	fmt.Println(parseAllFixed([]string{&#34;1&#34;, &#34;2&#34;, &#34;x&#34;, &#34;4&#34;}))
+
+	// Shadowing in if-else chains:
+	v := &#34;default&#34;
+	if ok := true; ok {
+		v, err := find(false) // new v and err, only inside this block
+		_ = v
+		fmt.Println(&#34;inner err:&#34;, err)
+	}
+	fmt.Println(&#34;outer v unchanged:&#34;, v)
+}
+</code></pre><pre class="output" data-run="55-gotchas/shadow">3 &lt;nil&gt;
+3 parse &#34;x&#34;: strconv.Atoi: parsing &#34;x&#34;: invalid syntax
+inner err: not found
+outer v unchanged: default</pre></figure>
+  <p>The buggy version returned <code>3 &lt;nil&gt;</code>: half a result, with no error. Plain <code>go vet</code> doesn't flag shadowing. The separate <code>shadow</code> checker (in <code>golang.org/x/tools</code>, and in golangci-lint) does.</p>
+  <h3>Channels: closed, nil, and break in select</h3>
+  <figure class="code" data-src="55-gotchas/channels/main.go"><pre><code class="language-go">// Channel rules worth memorizing: receiving from a closed channel returns
+// the zero value immediately; a nil channel blocks forever (useful in
+// select); and `break` inside select only exits the select.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+func main() {
+	ch := make(chan int, 2)
+	ch &lt;- 1
+	close(ch)
+	v, ok := &lt;-ch
+	fmt.Println(&#34;buffered value after close:&#34;, v, ok)
+	v, ok = &lt;-ch
+	fmt.Println(&#34;then the zero value:&#34;, v, ok, &#34;(ok=false means closed and drained)&#34;)
+
+	// Sending on a closed channel panics; closing twice panics too.
+	func() {
+		defer func() { fmt.Println(&#34;send on closed channel:&#34;, recover()) }()
+		ch &lt;- 2
+	}()
+
+	// A nil channel in select is never ready: a way to disable a case.
+	var disabled chan int
+	select {
+	case &lt;-disabled:
+		fmt.Println(&#34;never&#34;)
+	case &lt;-time.After(10 * time.Millisecond):
+		fmt.Println(&#34;nil channel case was skipped&#34;)
+	}
+
+	// break in select exits the select, not the for loop. Use a label.
+	data := make(chan int)
+	go func() {
+		for i := range 3 {
+			data &lt;- i
+		}
+		close(data)
+	}()
+	count := 0
+loop:
+	for {
+		select {
+		case _, ok := &lt;-data:
+			if !ok {
+				break loop // without the label, this would spin forever
+			}
+			count++
+		}
+	}
+	fmt.Println(&#34;received&#34;, count, &#34;values, then stopped&#34;)
+}
+</code></pre><pre class="output" data-run="55-gotchas/channels">buffered value after close: 1 true
+then the zero value: 0 false (ok=false means closed and drained)
+send on closed channel: send on closed channel
+nil channel case was skipped
+received 3 values, then stopped</pre></figure>
+  <h3>Bytes and runes</h3>
+  <figure class="code" data-src="55-gotchas/runes/main.go"><pre><code class="language-go">// Strings are UTF-8 bytes. len counts bytes, s[i] is a byte, and range
+// decodes runes (Unicode code points) with byte offsets.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+	&#34;unicode/utf8&#34;
+)
+
+func main() {
+	s := &#34;héllo, 世界&#34;
+	fmt.Println(&#34;len (bytes):&#34;, len(s), &#34; runes:&#34;, utf8.RuneCountInString(s))
+	fmt.Printf(&#34;s[1] is a byte: %d (%q), not &#39;é&#39;\n&#34;, s[1], s[1])
+
+	for i, r := range s {
+		if r &gt; 127 {
+			fmt.Printf(&#34;  byte offset %d: %q (%d bytes)\n&#34;, i, r, utf8.RuneLen(r))
+		}
+	}
+
+	// Reversing by bytes corrupts multi-byte characters; reverse runes.
+	b := []byte(&#34;añb&#34;)
+	for i, j := 0, len(b)-1; i &lt; j; i, j = i+1, j-1 {
+		b[i], b[j] = b[j], b[i]
+	}
+	r := []rune(&#34;añb&#34;)
+	for i, j := 0, len(r)-1; i &lt; j; i, j = i+1, j-1 {
+		r[i], r[j] = r[j], r[i]
+	}
+	fmt.Printf(&#34;byte reverse: %q (valid UTF-8: %v); rune reverse: %q\n&#34;, b, utf8.Valid(b), string(r))
+
+	// Converting an int to string gives a character, not digits (vet warns).
+	n := 65
+	fmt.Println(&#34;string(rune(65)) =&#34;, string(rune(n)), &#34;; strconv-style =&#34;, fmt.Sprint(n))
+
+	// Strings are immutable; build with strings.Builder.
+	var sb strings.Builder
+	for range 3 {
+		sb.WriteString(&#34;go&#34;)
+	}
+	fmt.Println(sb.String(), strings.EqualFold(&#34;Go&#34;, &#34;GO&#34;))
+}
+</code></pre><pre class="output" data-run="55-gotchas/runes">len (bytes): 14  runes: 9
+s[1] is a byte: 195 (&#39;Ã&#39;), not &#39;é&#39;
+  byte offset 1: &#39;é&#39; (2 bytes)
+  byte offset 8: &#39;世&#39; (3 bytes)
+  byte offset 11: &#39;界&#39; (3 bytes)
+byte reverse: &#34;b\xb1\xc3a&#34; (valid UTF-8: false); rune reverse: &#34;bña&#34;
+string(rune(65)) = A ; strconv-style = 65
+gogogo true</pre></figure>
+  <h3>JSON fields, numbers in any, and comparing times</h3>
+  <figure class="code" data-src="55-gotchas/jsonfields/main.go"><pre><code class="language-go">// encoding/json only sees exported (capitalized) fields. Unexported fields
+// are silently skipped in both directions, with no error.
+package main
+
+import (
+	&#34;encoding/json&#34;
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+type User struct {
+	Name     string `json:&#34;name&#34;`
+	email    string // unexported: invisible to json
+	Password string `json:&#34;-&#34;`              // exported but explicitly excluded
+	Nick     string `json:&#34;nick,omitempty&#34;` // left out when empty
+	Age      int    `json:&#34;age,string&#34;`     // encoded as a JSON string
+}
+
+func main() {
+	u := User{Name: &#34;Asha&#34;, email: &#34;a@example.com&#34;, Password: &#34;secret&#34;, Age: 30}
+	b, _ := json.Marshal(u)
+	fmt.Println(&#34;marshal:  &#34;, string(b))
+
+	var back User
+	err := json.Unmarshal([]byte(`{&#34;name&#34;:&#34;Ravi&#34;,&#34;email&#34;:&#34;r@example.com&#34;,&#34;age&#34;:&#34;41&#34;,&#34;extra&#34;:1}`), &amp;back)
+	fmt.Printf(&#34;unmarshal: %+v err=%v\n&#34;, back, err)
+	fmt.Println(&#34;(email and the unknown field were ignored silently; use a Decoder with DisallowUnknownFields to reject unknown ones)&#34;)
+
+	// Numbers in interface{} become float64.
+	var anyv map[string]any
+	json.Unmarshal([]byte(`{&#34;id&#34;: 12345678901234567}`), &amp;anyv)
+	fmt.Printf(&#34;id as any: %T %v (precision lost past 2^53)\n&#34;, anyv[&#34;id&#34;], anyv[&#34;id&#34;])
+
+	// time.Time compares with ==, including location and monotonic clock:
+	// use Equal.
+	t1 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	t2 := t1.In(time.FixedZone(&#34;IST&#34;, 5*3600+1800))
+	fmt.Println(&#34;same instant: == &#34;, t1 == t2, &#34; Equal:&#34;, t1.Equal(t2))
+}
+</code></pre><pre class="output" data-run="55-gotchas/jsonfields">marshal:   {&#34;name&#34;:&#34;Asha&#34;,&#34;age&#34;:&#34;30&#34;}
+unmarshal: {Name:Ravi email: Password: Nick: Age:41} err=&lt;nil&gt;
+(email and the unknown field were ignored silently; use a Decoder with DisallowUnknownFields to reject unknown ones)
+id as any: float64 1.2345678901234568e+16 (precision lost past 2^53)
+same instant: ==  false  Equal: true</pre></figure>
+  <h3>Method sets, overflow and division</h3>
+  <figure class="code" data-src="55-gotchas/methodsets/main.go"><pre><code class="language-go">// Method sets: a value of type T has only the value-receiver methods; *T
+// has both. So a T value can&#39;t satisfy an interface whose methods have
+// pointer receivers. Also: integer overflow wraps silently.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;math&#34;
+)
+
+type Counter struct{ n int }
+
+func (c *Counter) Inc()      { c.n++ } // pointer receiver: modifies
+func (c Counter) Value() int { return c.n }
+func (c Counter) IncCopy()   { c.n++ } // value receiver: modifies a copy
+
+type Incrementer interface{ Inc() }
+
+func main() {
+	var c Counter
+	c.Inc() // fine: Go takes &amp;c automatically for addressable values
+	c.IncCopy()
+	fmt.Println(&#34;after Inc and IncCopy:&#34;, c.Value())
+
+	var i Incrementer = &amp;c // *Counter has Inc
+	// var j Incrementer = c // compile error: Counter does not implement
+	//                       // Incrementer (method Inc has pointer receiver)
+	i.Inc()
+	fmt.Println(&#34;through the interface:&#34;, c.Value())
+
+	// Map elements aren&#39;t addressable, so pointer methods can&#39;t be called:
+	// m := map[string]Counter{}; m[&#34;a&#34;].Inc() // compile error
+
+	// Integer overflow wraps around silently, no panic.
+	var x int8 = math.MaxInt8
+	x++
+	fmt.Println(&#34;int8 127 + 1 =&#34;, x)
+	var u uint = 0
+	u--
+	fmt.Println(&#34;uint 0 - 1 =&#34;, u == math.MaxUint)
+
+	// Integer division truncates toward zero; % keeps the dividend&#39;s sign.
+	fmt.Println(&#34;-7/2 =&#34;, -7/2, &#34; -7%2 =&#34;, -7%2, &#34; 7.0/2 =&#34;, 7.0/2)
+}
+</code></pre><pre class="output" data-run="55-gotchas/methodsets">after Inc and IncCopy: 1
+through the interface: 2
+int8 127 + 1 = -128
+uint 0 - 1 = true
+-7/2 = -3  -7%2 = -1  7.0/2 = 3.5</pre></figure>
+
+  <h3>Copying a mutex: what go vet says</h3>
+  <figure class="code" data-src="55-gotchas/testdata/copylock/main.go"><pre><code class="language-go">// Copying a sync.Mutex (here by passing a struct by value) copies its
+// locked/unlocked state and breaks mutual exclusion. go vet catches it.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+)
+
+type Stats struct {
+	mu   sync.Mutex
+	hits int
+}
+
+func (s Stats) Hit() { // value receiver: copies the mutex
+	s.mu.Lock()
+	s.hits++
+	s.mu.Unlock()
+}
+
+func report(s Stats) { fmt.Println(s.hits) } // passes a copy
+
+func main() {
+	var s Stats
+	s.Hit()
+	report(s)
+}
+</code></pre></figure>
+  <figure class="code"><pre class="output">$ cd 55-gotchas/testdata/copylock &amp;&amp; go vet .
+main.go:15:9: Hit passes lock by value: goguide/55-gotchas/testdata/copylock.Stats contains sync.Mutex
+main.go:21:15: report passes lock by value: goguide/55-gotchas/testdata/copylock.Stats contains sync.Mutex
+main.go:26:9: call of report copies lock value: goguide/55-gotchas/testdata/copylock.Stats contains sync.Mutex</pre></figure>
+  <p>That's real <code>go vet</code> output, captured as shown. The file lives in <code>testdata/</code>, so the guide's normal vet run (which must stay clean) skips it. All three copies are caught: the value receiver, the value parameter, and the call.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Using a map from many goroutines</strong><p>Reading and writing a map from several goroutines without a lock crashes with "fatal error: concurrent map writes", and <code>recover</code> can't catch it. Use a mutex or <code>sync.Map</code>, and test with <code>-race</code>.</p></div>
+  <div class="gotcha"><strong>Goroutine leaks</strong><p>A goroutine waiting on a channel nobody will ever send to lives forever, along with everything it points to. Every goroutine needs a way out (context cancellation, a closed channel). Watch the goroutine count metric.</p></div>
+  <div class="gotcha"><strong>Writing to a nil map</strong><p><code>var m map[string]int; m["a"] = 1</code> panics. Reading a nil map is fine, and gives zero values. Create it with <code>make</code> or a literal first.</p></div>
+  <div class="gotcha"><strong>Comparing interfaces that hold types you can't compare</strong><p><code>any([]int{1}) == any([]int{1})</code> compiles, but panics when it runs: "comparing uncomparable type []int". The same goes for map keys of interface type.</p></div>
+  <div class="gotcha"><strong>WaitGroup.Add inside the goroutine</strong><p><code>go func() { wg.Add(1); … }()</code> races with <code>wg.Wait()</code>. Call <code>Add</code> before starting the goroutine, or use <code>wg.Go</code> (Go 1.25).</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Two last things. A test for the trap in this page's first row, and the files that make the project readable to someone who has never seen the guide: a README, an API reference, a diagram, and a write-up for interviews.</p>
+  <ol class="build-files">
+    <li>Add <code>checkout/gotchas_test.go</code>. It checks that every success path returns a true <code>nil</code>. When I planted <code>var none *checkout.OutOfStockError; return none</code> at the end of the memory store's <code>PlaceOrder</code>, it failed with <code>err = &amp;fmt.wrapError{msg:"checkout: &lt;nil&gt;", …}</code>, which is exactly the trap:
+      <figure class="code" data-src="shop/part-10/checkout/gotchas_test.go"><pre><code class="language-go">package checkout_test
+
+import (
+	&#34;context&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/order&#34;
+	&#34;github.com/you/dukaan/payment&#34;
+)
+
+// TestNoTypedNilError guards Topic 55&#39;s most famous trap. An error is an
+// interface: a (type, value) pair. A function that returns a nil
+// *OutOfStockError as its error returns (type *OutOfStockError, value
+// nil), and that pair is not == nil. Every caller would see a failure on
+// success. So on every success path, err must be a true nil.
+func TestNoTypedNilError(t *testing.T) {
+	ctx := context.Background()
+	svc, store := newService(&amp;payment.Fake{})
+	svc.Keys = store // the idempotent path too (Topic 43)
+
+	o, err := svc.Checkout(ctx, &#34;cust_1&#34;, []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 1}}, &#34;key-1&#34;)
+	if err != nil {
+		t.Fatalf(&#34;Checkout succeeded but err = %#v (%T), want a true nil&#34;, err, err)
+	}
+	if _, err := svc.Checkout(ctx, &#34;cust_1&#34;, []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 1}}, &#34;key-1&#34;); err != nil {
+		t.Errorf(&#34;the same key again: err = %#v (%T), want nil&#34;, err, err)
+	}
+	if err := store.PlaceOrder(ctx, order.Order{ID: &#34;ord_x&#34;, CustomerID: &#34;cust_1&#34;, Status: order.Pending,
+		Lines: []order.Line{{SKU: &#34;MUG-02&#34;, Qty: 1, Price: 19900}}, Total: 19900, CreatedAt: o.CreatedAt}); err != nil {
+		t.Errorf(&#34;PlaceOrder succeeded but err = %#v (%T)&#34;, err, err)
+	}
+	if _, err := checkout.Quote(ctx, store, []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 1}}); err != nil {
+		t.Errorf(&#34;Quote succeeded but err = %#v (%T)&#34;, err, err)
+	}
+	var _ error = (*checkout.OutOfStockError)(nil) // the type that could sneak through
+}
+</code></pre>
+<pre class="output" data-test="shop/part-10/checkout" data-test-run="TestNoTypedNilError">=== RUN   TestNoTypedNilError
+--- PASS: TestNoTypedNilError
+PASS
+ok  	github.com/you/dukaan/checkout</pre></figure></li>
+    <li>Add <code>docs/gotchas.md</code>: this page's list, with the place in the shop where each one could have bitten and what the code does about it. It's a strong answer to "what Go pitfalls have you run into?"
+      <figure class="code" data-src="shop/part-10/docs/gotchas.md"><pre><code class="language-markdown"># Go gotchas, and where dukaan handles each one
+
+The list is Topic 55&#39;s. Each row points to the place in this code where
+the gotcha could have bitten, and what the code does about it.
+
+| Gotcha | Where in dukaan | What the code does |
+|---|---|---|
+| Nil interface vs nil pointer | `checkout/gotchas_test.go` | `TestNoTypedNilError` checks every success path returns a true `nil`. Planting a nil `*OutOfStockError` makes it fail with &#34;checkout: &lt;nil&gt;&#34;. |
+| Slices sharing memory after append | `memstore/memstore.go`, `PlaceOrder` | `o.Lines = slices.Clone(o.Lines)`: the store keeps its own copy, so the caller can&#39;t change a saved order through its slice. |
+| `range` copies | `memstore/memstore.go`, `PlaceOrder` | Takes the product out of the map, changes it, and writes it back (`s.products[sku] = p`): map values are copies. |
+| Closures capturing the loop variable | `checkout/quote.go` | `wg.Go(func() { … l … })` inside `for i, l := range lines` is safe since Go 1.22: each round has its own `l`. |
+| `defer` arguments | `cmd/dukaan/e2e_test.go` | `defer func(c int) { auth.Cost = c }(auth.Cost)`: the argument is read when the `defer` line runs, so the old cost comes back. |
+| `recover` | `internal/safe/safe.go`, `httpapi/middleware.go` | `recover()` is called directly in a deferred function, in the goroutine that might panic. A panic in a handler becomes a 500, not a crash. |
+| Map order, and writes from many goroutines | `memstore/memstore.go` | One mutex guards the maps; listings use the sorted SKU index, never map order. `go test -race` runs in `make check` and CI. |
+| Shadowed `err` | `catalog/csvio.go`, `ExportFile` | The deferred cleanup reads the *named* result `err`. Every `return err` inside an `if err := …` sets it, so the cleanup sees failures. |
+| `break` in `select` | `receipt/outbox.go`, `Worker.Run` | Leaves the loop with `return` inside the `select`, not `break`, which would only leave the `select`. |
+| Closed vs nil channels | `receipt/pool.go` | Only the sender closes `jobs`; each worker&#39;s `for j := range p.jobs` ends when it&#39;s closed. |
+| Bytes vs runes | `receipt/receipt.go` | Padding counts with `utf8.RuneCountInString`: &#34;₹&#34; is 3 bytes but 1 character. |
+| Lowercase or missing JSON tags | `httpapi/products.go` | `page.Page` has no JSON tags, so the API has `productPageJSON`. (The first version sent `&#34;Items&#34;`; a curl run found it, and `TestListPaging` now checks exact keys.) |
+| `time.Time` with `==` | `memstore/users.go` | Compares with `now.Before(expires)`. A time read back from Postgres has a different location and no monotonic reading, so `==` against the original fails. |
+| Copying a `sync.Mutex` | `memstore/memstore.go` | Every method has a pointer receiver; `go vet` (copylocks) runs in `make check`. |
+| Integer overflow and division | `money/money.go` | Money is whole paise in an `int64`; `divRound` rounds half away from zero instead of trusting `/`. |
+| Method sets | `memstore`, `pgstore` | Methods are on `*Store`, so it&#39;s `New()` (a pointer) that satisfies `checkout.Store`. |
+| Goroutine leaks | `receipt/leak_test.go`, `checkout/quote.go` | Every goroutine has a way out: a context, a closed channel, or `WithCancelCause` when a lookup fails. The leak test counts goroutines before and after. |
+</code></pre></figure></li>
+    <li>Now the portfolio. <code>README.md</code> is the front page: what it is, how to run it in one command, and where to look next:
+      <figure class="code" data-src="shop/part-10/README.md"><pre><code class="language-markdown"># dukaan
+
+An online shop backend in Go: products, accounts, orders with real stock
+and payments, receipts by email, an admin API and an admin CLI. Built
+step by step to production standards: tested with the race detector and
+real databases, observable, and ready for Docker and Kubernetes.
+
+![Architecture](docs/architecture.svg)
+
+## Features
+
+- **Catalog**: paged product listing, product pages cached in Redis.
+- **Accounts**: sign-up, login with bcrypt and server-side sessions
+  (HttpOnly cookies), logout, admin roles, a login rate limit.
+- **Orders**: stock is reserved in one Postgres transaction and can&#39;t go
+  below zero; `Idempotency-Key` makes retries safe; failed payments put
+  the stock back.
+- **Payments**: retries with backoff and jitter behind a circuit breaker
+  (a fake provider stands in for a real one).
+- **Receipts**: a transactional outbox and a background worker.
+- **Operations**: JSON logs with request IDs, Prometheus metrics, health
+  and readiness checks, graceful shutdown, config from environment
+  variables.
+- **Admin CLI** (`dukaanctl`): migrations, promoting admins, CSV
+  import/export.
+
+## Run it
+
+With Docker, everything at once (Postgres, Redis and the shop):
+
+```sh
+docker compose up --build
+curl localhost:8080/v1/products
+```
+
+Without Docker, the shop runs on its built-in memory store (everything is
+lost on restart):
+
+```sh
+go run ./cmd/dukaan
+curl localhost:8080/v1/products/TEA-01
+```
+
+Settings are environment variables: `DUKAAN_ADDR` (default `:8080`),
+`DUKAAN_DATABASE_URL`, `DUKAAN_REDIS_URL`, `DUKAAN_LOG_LEVEL`,
+`DUKAAN_METRICS_ADDR` (default `:9090`), `DUKAAN_SHUTDOWN_TIMEOUT`,
+`DUKAAN_DRAIN_DELAY`, `DUKAAN_MEMORY_LIMIT`. See `config/config.go`.
+
+## API
+
+Summary below; every request, response and error is in
+[docs/api.md](docs/api.md).
+
+| | |
+|---|---|
+| `GET /v1/products`, `GET /v1/products/{sku}` | browse |
+| `POST /v1/signup`, `/v1/login`, `/v1/logout` | accounts |
+| `POST /v1/orders`, `GET /v1/orders`, `GET /v1/orders/{id}` | orders (logged in) |
+| `POST /v1/admin/products`, `PATCH /v1/admin/products/{sku}` | admin |
+| `GET /healthz`, `GET /readyz` | health |
+
+## Tests
+
+```sh
+make check    # gofmt, go vet, go test -race ./...
+```
+
+The database tests skip unless you give them a Postgres and a Redis
+(throwaway containers are fine):
+
+```sh
+export DUKAAN_TEST_POSTGRES=&#39;postgres://postgres:dev@127.0.0.1:5432/postgres?sslmode=disable&#39;
+export DUKAAN_TEST_REDIS=&#39;redis://127.0.0.1:6379/0&#39;
+go test -count=1 ./pgstore ./cache
+```
+
+Both stores (memory and Postgres) pass the same contract suite in
+`internal/storetest`. CI (`.github/workflows/ci.yml`) runs everything,
+with real Postgres and Redis, on every push.
+
+## Design decisions
+
+- A modular monolith: core packages (`checkout`, `catalog`, `order`,
+  `money`, `auth`) know nothing about HTTP or SQL; adapters (`httpapi`,
+  `memstore`, `pgstore`, `cache`) sit at the edge, and `cmd/dukaan/main.go`
+  wires them together.
+- Checkout reads stock from the database, never from the cache.
+- Errors are RFC 9457 problem details, with no internals in them.
+- More in [docs/what-i-built.md](docs/what-i-built.md); the Go pitfalls
+  this code avoids are in [docs/gotchas.md](docs/gotchas.md).
+
+## What&#39;s next
+
+[docs/scaling.md](docs/scaling.md): connection pool sizing, a shared
+login limiter, read replicas, and when to split out a service.
+</code></pre></figure></li>
+    <li><code>docs/api.md</code> lists every endpoint with its responses and errors, so nobody has to read the handlers to use the API:
+      <figure class="code" data-src="shop/part-10/docs/api.md"><pre><code class="language-markdown"># dukaan HTTP API
+
+JSON in, JSON out. Prices are whole paise (`25000` = ₹250.00); responses
+also carry the text version (`price_display`, `total_display`).
+
+Every error has one shape (&#34;problem details&#34;, RFC 9457), with
+`Content-Type: application/problem+json`:
+
+```json
+{&#34;type&#34;:&#34;about:blank&#34;,&#34;title&#34;:&#34;Conflict&#34;,&#34;status&#34;:409,&#34;detail&#34;:&#34;not enough MUG-02: want 5, have 1&#34;}
+```
+
+Every response carries `X-Request-ID` (yours, if you sent a short plain
+one) and security headers. Request bodies over 1 MiB get 413; unknown
+JSON fields get 400. Cross-site browser POSTs get 403.
+
+## Health
+
+| Request | Response |
+|---|---|
+| `GET /healthz` | `200 ok`: the program is running (liveness) |
+| `GET /readyz` | `200 ready`, or `503` while shutting down or when the database doesn&#39;t answer (readiness) |
+
+## Products (public)
+
+| Request | Response |
+|---|---|
+| `GET /v1/products?offset=0&amp;limit=20` | `200 {&#34;items&#34;:[product…],&#34;offset&#34;:0,&#34;limit&#34;:20,&#34;total&#34;:5}`. Limit 0 means 20; at most 100. `400` if offset or limit isn&#39;t a whole number. |
+| `GET /v1/products/{sku}` | `200 product`, or `404` |
+
+A product:
+
+```json
+{&#34;sku&#34;:&#34;TEA-01&#34;,&#34;name&#34;:&#34;Assam tea 250g&#34;,&#34;category&#34;:&#34;Tea&#34;,&#34;price&#34;:25000,&#34;price_display&#34;:&#34;₹250.00&#34;,&#34;stock&#34;:40}
+```
+
+## Accounts
+
+| Request | Response |
+|---|---|
+| `POST /v1/signup` `{&#34;email&#34;,&#34;password&#34;}` | `201 {&#34;id&#34;,&#34;email&#34;}`. `400` bad email, or password not 10–72 bytes. `409` email taken. |
+| `POST /v1/login` `{&#34;email&#34;,&#34;password&#34;}` | `204` with a `dukaan_session` cookie (HttpOnly, Secure, SameSite=Lax, 7 days). `401 &#34;email or password is wrong&#34;` for either mistake. `429` with `Retry-After` after 5 tries a minute from one IP. |
+| `POST /v1/logout` | `204`; the session is deleted and the cookie cleared |
+
+## Orders (logged in)
+
+All need the session cookie: `401 &#34;log in first&#34;` without it.
+
+| Request | Response |
+|---|---|
+| `POST /v1/orders` `{&#34;lines&#34;:[{&#34;sku&#34;,&#34;qty&#34;}]}` with header `Idempotency-Key` | `201 order` and `Location: /v1/orders/{id}`. Same key and body again: the same order. See errors below. |
+| `GET /v1/orders` | `200 {&#34;items&#34;:[order…]}`, newest first, at most 50 |
+| `GET /v1/orders/{id}` | `200 order`; `404` if it doesn&#39;t exist *or isn&#39;t yours* |
+
+An order:
+
+```json
+{&#34;id&#34;:&#34;ord_3f9c…&#34;,&#34;status&#34;:&#34;paid&#34;,&#34;total&#34;:33000,&#34;total_display&#34;:&#34;₹330.00&#34;,
+ &#34;lines&#34;:[{&#34;sku&#34;:&#34;DAL-06&#34;,&#34;qty&#34;:2,&#34;price&#34;:16500}],&#34;created_at&#34;:&#34;2026-12-30T14:03:11Z&#34;}
+```
+
+Errors from `POST /v1/orders`:
+
+| Status | When |
+|---|---|
+| `400` | no `Idempotency-Key`; empty cart; quantity below 1; a SKU the shop doesn&#39;t sell; bad JSON |
+| `409` | not enough stock (`detail` says how many there are), or the first request with this key is still running (`Retry-After: 1`) |
+| `422` | this key was already used for a different order |
+| `502` | the payment didn&#39;t go through; nothing was charged |
+
+## Admin (admin accounts only)
+
+`401` without a session, `403 &#34;admins only&#34;` for other accounts.
+`dukaanctl users promote EMAIL` makes an account an admin.
+
+| Request | Response |
+|---|---|
+| `POST /v1/admin/products` `{&#34;sku&#34;,&#34;name&#34;,&#34;category&#34;,&#34;price&#34;,&#34;stock&#34;}` | `201 product` and `Location`. `400` invalid, `409` SKU exists. |
+| `PATCH /v1/admin/products/{sku}` with any of `{&#34;name&#34;,&#34;category&#34;,&#34;price&#34;,&#34;stock&#34;}` | `200 product`. Fields you leave out don&#39;t change. `404` no such SKU. |
+
+## Metrics
+
+`GET /metrics` on the metrics port (`DUKAAN_METRICS_ADDR`, default
+`:9090`), never on the public port: `dukaan_http_requests_total`,
+`dukaan_http_request_duration_seconds`, `dukaan_orders_total`,
+`dukaan_outbox_pending`, plus Go runtime metrics.
+</code></pre></figure></li>
+    <li><code>docs/architecture.svg</code> is the picture the README shows. It's hand-written SVG, so it stays small and diffs like code:
+      <figure class="code" data-src="shop/part-10/docs/architecture.svg"><pre><code class="language-text">&lt;svg xmlns=&#34;http://www.w3.org/2000/svg&#34; viewBox=&#34;0 0 880 600&#34; width=&#34;880&#34; height=&#34;600&#34; role=&#34;img&#34; aria-labelledby=&#34;t d&#34;&gt;
+  &lt;title id=&#34;t&#34;&gt;dukaan architecture&lt;/title&gt;
+  &lt;desc id=&#34;d&#34;&gt;Customers call the httpapi package inside cmd/dukaan; Prometheus scrapes its metrics; the shop owner uses cmd/dukaanctl. Handlers call the core packages (checkout, catalog, order, money, auth, payment), which use the stores (pgstore or memstore) through one interface. Product reads go through a Redis cache. Postgres holds everything durable.&lt;/desc&gt;
+  &lt;defs&gt;
+    &lt;marker id=&#34;arrow&#34; viewBox=&#34;0 0 10 10&#34; refX=&#34;9&#34; refY=&#34;5&#34; markerWidth=&#34;7&#34; markerHeight=&#34;7&#34; orient=&#34;auto-start-reverse&#34;&gt;
+      &lt;path d=&#34;M0,0 L10,5 L0,10 z&#34; fill=&#34;#1c2633&#34;/&gt;
+    &lt;/marker&gt;
+    &lt;style&gt;
+      text { font-family: &#34;SF Mono&#34;, ui-monospace, Menlo, Consolas, monospace; font-size: 13px; fill: #1c2633; }
+      .head { font-family: &#34;DIN Alternate&#34;, Bahnschrift, &#34;Avenir Next Condensed&#34;, &#34;Arial Narrow&#34;, sans-serif; font-size: 15px; font-weight: 700; }
+      .small { font-size: 11px; fill: #47525f; }
+      .accent { fill: #005a61; }
+      .box { fill: #f8faf5; stroke: #1c2633; stroke-width: 1.5; }
+      .actor { fill: #eef1ea; stroke: #1c2633; stroke-width: 1.5; }
+      .core { fill: #d5ebe8; stroke: #00727a; stroke-width: 2; }
+      .pkg { fill: #f8faf5; stroke: #00727a; stroke-width: 1.2; }
+      .data { fill: #e3e8de; stroke: #1c2633; stroke-width: 1.5; }
+      .group { fill: none; stroke: #5b6571; stroke-width: 1.2; stroke-dasharray: 5 4; }
+      .line { fill: none; stroke: #1c2633; stroke-width: 1.4; }
+    &lt;/style&gt;
+  &lt;/defs&gt;
+  &lt;rect width=&#34;880&#34; height=&#34;600&#34; fill=&#34;#f8faf5&#34;/&gt;
+
+  &lt;!-- who calls the shop --&gt;
+  &lt;rect class=&#34;actor&#34; x=&#34;40&#34; y=&#34;20&#34; width=&#34;220&#34; height=&#34;52&#34; rx=&#34;3&#34;/&gt;
+  &lt;text class=&#34;head&#34; x=&#34;150&#34; y=&#34;44&#34; text-anchor=&#34;middle&#34;&gt;Customers and apps&lt;/text&gt;
+  &lt;text class=&#34;small&#34; x=&#34;150&#34; y=&#34;62&#34; text-anchor=&#34;middle&#34;&gt;HTTPS, JSON, :8080&lt;/text&gt;
+  &lt;rect class=&#34;actor&#34; x=&#34;340&#34; y=&#34;20&#34; width=&#34;220&#34; height=&#34;52&#34; rx=&#34;3&#34;/&gt;
+  &lt;text class=&#34;head&#34; x=&#34;450&#34; y=&#34;44&#34; text-anchor=&#34;middle&#34;&gt;Prometheus&lt;/text&gt;
+  &lt;text class=&#34;small&#34; x=&#34;450&#34; y=&#34;62&#34; text-anchor=&#34;middle&#34;&gt;scrapes :9090&lt;/text&gt;
+  &lt;rect class=&#34;actor&#34; x=&#34;640&#34; y=&#34;20&#34; width=&#34;220&#34; height=&#34;52&#34; rx=&#34;3&#34;/&gt;
+  &lt;text class=&#34;head&#34; x=&#34;750&#34; y=&#34;44&#34; text-anchor=&#34;middle&#34;&gt;Shop owner&lt;/text&gt;
+  &lt;text class=&#34;small&#34; x=&#34;750&#34; y=&#34;62&#34; text-anchor=&#34;middle&#34;&gt;a terminal&lt;/text&gt;
+
+  &lt;!-- the shop program --&gt;
+  &lt;rect class=&#34;group&#34; x=&#34;12&#34; y=&#34;92&#34; width=&#34;578&#34; height=&#34;262&#34; rx=&#34;4&#34;/&gt;
+  &lt;text class=&#34;head&#34; x=&#34;24&#34; y=&#34;110&#34;&gt;cmd/dukaan&lt;/text&gt;
+  &lt;text class=&#34;small&#34; x=&#34;170&#34; y=&#34;110&#34;&gt;main: wiring, config, shutdown&lt;/text&gt;
+
+  &lt;rect class=&#34;box&#34; x=&#34;40&#34; y=&#34;120&#34; width=&#34;220&#34; height=&#34;92&#34; rx=&#34;3&#34;/&gt;
+  &lt;text class=&#34;head&#34; x=&#34;54&#34; y=&#34;142&#34;&gt;httpapi&lt;/text&gt;
+  &lt;text class=&#34;small&#34; x=&#34;54&#34; y=&#34;162&#34;&gt;request ID, logs, recover&lt;/text&gt;
+  &lt;text class=&#34;small&#34; x=&#34;54&#34; y=&#34;178&#34;&gt;login limit, CSRF, headers&lt;/text&gt;
+  &lt;text class=&#34;small&#34; x=&#34;54&#34; y=&#34;194&#34;&gt;a handler for each route&lt;/text&gt;
+
+  &lt;rect class=&#34;box&#34; x=&#34;340&#34; y=&#34;120&#34; width=&#34;220&#34; height=&#34;40&#34; rx=&#34;3&#34;/&gt;
+  &lt;text x=&#34;354&#34; y=&#34;145&#34;&gt;obs &lt;tspan class=&#34;small&#34;&gt;metrics on :9090&lt;/tspan&gt;&lt;/text&gt;
+  &lt;rect class=&#34;box&#34; x=&#34;340&#34; y=&#34;172&#34; width=&#34;220&#34; height=&#34;40&#34; rx=&#34;3&#34;/&gt;
+  &lt;text x=&#34;354&#34; y=&#34;197&#34;&gt;receipt &lt;tspan class=&#34;small&#34;&gt;outbox → email&lt;/tspan&gt;&lt;/text&gt;
+
+  &lt;!-- the admin tool --&gt;
+  &lt;rect class=&#34;box&#34; x=&#34;640&#34; y=&#34;120&#34; width=&#34;220&#34; height=&#34;92&#34; rx=&#34;3&#34;/&gt;
+  &lt;text class=&#34;head&#34; x=&#34;654&#34; y=&#34;142&#34;&gt;cmd/dukaanctl&lt;/text&gt;
+  &lt;text class=&#34;small&#34; x=&#34;654&#34; y=&#34;162&#34;&gt;migrate&lt;/text&gt;
+  &lt;text class=&#34;small&#34; x=&#34;654&#34; y=&#34;178&#34;&gt;users promote&lt;/text&gt;
+  &lt;text class=&#34;small&#34; x=&#34;654&#34; y=&#34;194&#34;&gt;products import, export&lt;/text&gt;
+
+  &lt;!-- the core: no HTTP, no SQL --&gt;
+  &lt;rect class=&#34;core&#34; x=&#34;28&#34; y=&#34;232&#34; width=&#34;546&#34; height=&#34;110&#34; rx=&#34;4&#34;/&gt;
+  &lt;text class=&#34;small accent&#34; x=&#34;562&#34; y=&#34;250&#34; text-anchor=&#34;end&#34;&gt;core: no HTTP, no SQL&lt;/text&gt;
+  &lt;rect class=&#34;pkg&#34; x=&#34;40&#34; y=&#34;260&#34; width=&#34;160&#34; height=&#34;32&#34; rx=&#34;3&#34;/&gt;&lt;text x=&#34;120&#34; y=&#34;281&#34; text-anchor=&#34;middle&#34;&gt;checkout&lt;/text&gt;
+  &lt;rect class=&#34;pkg&#34; x=&#34;214&#34; y=&#34;260&#34; width=&#34;160&#34; height=&#34;32&#34; rx=&#34;3&#34;/&gt;&lt;text x=&#34;294&#34; y=&#34;281&#34; text-anchor=&#34;middle&#34;&gt;catalog&lt;/text&gt;
+  &lt;rect class=&#34;pkg&#34; x=&#34;388&#34; y=&#34;260&#34; width=&#34;160&#34; height=&#34;32&#34; rx=&#34;3&#34;/&gt;&lt;text x=&#34;468&#34; y=&#34;281&#34; text-anchor=&#34;middle&#34;&gt;order&lt;/text&gt;
+  &lt;rect class=&#34;pkg&#34; x=&#34;40&#34; y=&#34;300&#34; width=&#34;160&#34; height=&#34;32&#34; rx=&#34;3&#34;/&gt;&lt;text x=&#34;120&#34; y=&#34;321&#34; text-anchor=&#34;middle&#34;&gt;money&lt;/text&gt;
+  &lt;rect class=&#34;pkg&#34; x=&#34;214&#34; y=&#34;300&#34; width=&#34;160&#34; height=&#34;32&#34; rx=&#34;3&#34;/&gt;&lt;text x=&#34;294&#34; y=&#34;321&#34; text-anchor=&#34;middle&#34;&gt;auth&lt;/text&gt;
+  &lt;rect class=&#34;pkg&#34; x=&#34;388&#34; y=&#34;300&#34; width=&#34;160&#34; height=&#34;32&#34; rx=&#34;3&#34;/&gt;&lt;text x=&#34;468&#34; y=&#34;321&#34; text-anchor=&#34;middle&#34;&gt;payment&lt;/text&gt;
+
+  &lt;!-- adapters --&gt;
+  &lt;rect class=&#34;box&#34; x=&#34;40&#34; y=&#34;380&#34; width=&#34;220&#34; height=&#34;50&#34; rx=&#34;3&#34;/&gt;
+  &lt;text x=&#34;54&#34; y=&#34;402&#34;&gt;cache&lt;/text&gt;
+  &lt;text class=&#34;small&#34; x=&#34;54&#34; y=&#34;420&#34;&gt;product reads only&lt;/text&gt;
+  &lt;rect class=&#34;box&#34; x=&#34;340&#34; y=&#34;380&#34; width=&#34;220&#34; height=&#34;50&#34; rx=&#34;3&#34;/&gt;
+  &lt;text x=&#34;354&#34; y=&#34;402&#34;&gt;pgstore | memstore&lt;/text&gt;
+  &lt;text class=&#34;small&#34; x=&#34;354&#34; y=&#34;420&#34;&gt;one contract: storetest&lt;/text&gt;
+
+  &lt;!-- data --&gt;
+  &lt;rect class=&#34;data&#34; x=&#34;40&#34; y=&#34;500&#34; width=&#34;220&#34; height=&#34;50&#34; rx=&#34;3&#34;/&gt;
+  &lt;text class=&#34;head&#34; x=&#34;150&#34; y=&#34;530&#34; text-anchor=&#34;middle&#34;&gt;Redis&lt;/text&gt;
+  &lt;rect class=&#34;data&#34; x=&#34;340&#34; y=&#34;500&#34; width=&#34;220&#34; height=&#34;50&#34; rx=&#34;3&#34;/&gt;
+  &lt;text class=&#34;head&#34; x=&#34;450&#34; y=&#34;530&#34; text-anchor=&#34;middle&#34;&gt;Postgres&lt;/text&gt;
+
+  &lt;!-- arrows --&gt;
+  &lt;path class=&#34;line&#34; d=&#34;M150 72 V118&#34; marker-end=&#34;url(#arrow)&#34;/&gt;
+  &lt;path class=&#34;line&#34; d=&#34;M450 72 V118&#34; marker-end=&#34;url(#arrow)&#34;/&gt;
+  &lt;path class=&#34;line&#34; d=&#34;M750 72 V118&#34; marker-end=&#34;url(#arrow)&#34;/&gt;
+  &lt;path class=&#34;line&#34; d=&#34;M120 212 V258&#34; marker-end=&#34;url(#arrow)&#34;/&gt;
+  &lt;path class=&#34;line&#34; d=&#34;M450 342 V378&#34; marker-end=&#34;url(#arrow)&#34;/&gt;
+  &lt;path class=&#34;line&#34; d=&#34;M40 186 H22 V405 H38&#34; marker-end=&#34;url(#arrow)&#34;/&gt;
+  &lt;path class=&#34;line&#34; d=&#34;M260 405 H338&#34; marker-end=&#34;url(#arrow)&#34;/&gt;
+  &lt;text class=&#34;small&#34; x=&#34;282&#34; y=&#34;398&#34;&gt;miss&lt;/text&gt;
+  &lt;path class=&#34;line&#34; d=&#34;M150 430 V498&#34; marker-end=&#34;url(#arrow)&#34;/&gt;
+  &lt;path class=&#34;line&#34; d=&#34;M450 430 V498&#34; marker-end=&#34;url(#arrow)&#34;/&gt;
+  &lt;path class=&#34;line&#34; d=&#34;M750 212 V525 H562&#34; marker-end=&#34;url(#arrow)&#34;/&gt;
+  &lt;text class=&#34;small&#34; x=&#34;760&#34; y=&#34;470&#34;&gt;SQL, through&lt;/text&gt;
+  &lt;text class=&#34;small&#34; x=&#34;760&#34; y=&#34;484&#34;&gt;pgstore&lt;/text&gt;
+
+  &lt;text class=&#34;small&#34; x=&#34;440&#34; y=&#34;585&#34; text-anchor=&#34;middle&#34;&gt;Checkout always reads stock from the store, never the cache. Sessions, orders, stock and the outbox live in Postgres.&lt;/text&gt;
+&lt;/svg&gt;
+</code></pre></figure></li>
+    <li><code>docs/what-i-built.md</code> is the story for interviews: the problem, the choices and their trade-offs, what was hard, and numbers. Replace the numbers with your own runs; each row says how:
+      <figure class="code" data-src="shop/part-10/docs/what-i-built.md"><pre><code class="language-markdown"># What I built, and why
+
+*A write-up to adapt for your portfolio. The numbers are from the guide
+author&#39;s runs; replace them with your own (each section says how to get
+them).*
+
+## The problem
+
+A small online shop needs a backend that never sells stock it doesn&#39;t
+have, never charges a customer twice, and keeps working when a payment
+provider, an email server or a cache misbehaves. I wanted to build one
+the way a production team would: tested, observable, and deployable.
+
+## What it does
+
+Customers browse products, sign up, log in, and place orders. An order
+reserves stock and charges a payment provider in one flow; if the
+payment fails, the stock goes back. Paid orders get a receipt by email.
+Admins add and change products over the API, and the owner has a
+command-line tool for migrations, promoting admins, and CSV
+import/export. See `docs/api.md`.
+
+## Choices and trade-offs
+
+- **A modular monolith, not microservices.** One program with clear
+  packages (`checkout`, `catalog`, `order`, `money`, `auth`) and adapters at
+  the edge (`httpapi`, `memstore`, `pgstore`, `cache`). One deploy, no
+  network between parts. `docs/grpc.md` shows where I&#39;d split first, and why
+  not yet.
+- **Two stores, one contract.** A memory store for tests and demos, Postgres
+  for production. Both pass the same test suite (`internal/storetest`), so
+  they can&#39;t drift apart.
+- **Correctness in the database.** Stock is checked with `SELECT … FOR UPDATE`
+  in SKU order (no deadlocks) and a `CHECK (stock &gt;= 0)` as the last line
+  of defense. A test fires 100 concurrent orders at 10 units: exactly 10 win.
+- **Idempotency keys** on orders, so a retried request can&#39;t order twice; a
+  concurrency test sends ten at once with one key.
+- **A transactional outbox** for receipts: marking an order paid writes the
+  outbox row in the same transaction, and a worker sends emails later.
+- **Retries with jitter behind a circuit breaker** for payments; a declined
+  card is never retried.
+- **Cache only where it&#39;s safe**: product reads go through Redis; checkout
+  always reads the database.
+- **Server-side sessions**, not JWTs: logout really logs out, and the
+  database holds only a hash of each token.
+
+## What was hard
+
+- Making the database tests honest: each test gets its own Postgres schema,
+  and CI fails if they were skipped rather than run.
+- Idempotency under concurrency: the first request with a key must &#34;claim&#34;
+  it atomically, and a failed attempt must release it so a retry can work.
+- Graceful shutdown in the right order: fail readiness, keep serving a few
+  seconds, finish requests, stop the worker, then close the database.
+
+## Numbers from my runs
+
+| What | Result | How to get yours |
+|---|---|---|
+| A page of products (5,000 in the catalog) | 637 µs → 7 µs per request after one profile-guided fix | `go test -bench ListProducts -benchmem ./httpapi` |
+| Overselling test | 100 concurrent orders, 10 in stock, 10 succeed | `go test -race -run Oversell ./...` |
+| Fuzzing the CSV reader | ~1.6 million inputs in 20 s, no failures | `go test -fuzz FuzzParseCSV -fuzztime 20s ./catalog` |
+| Tests | every package passes with `-race`; 30 database tests against real Postgres and Redis | `make check`, then with `DUKAAN_TEST_POSTGRES` and `DUKAAN_TEST_REDIS` set |
+
+## What I&#39;d do next
+
+The first scaling steps are in `docs/scaling.md`: an explicit connection
+pool size, a shared (Redis) login limiter, and read replicas when the
+numbers call for them.
+</code></pre></figure></li>
+    <li>Check the README's commands work, from a fresh terminal in the shop's folder:
+      <figure class="code"><pre><code class="language-sh">$ make check
+$ go run ./cmd/dukaan &amp;
+$ curl localhost:8080/v1/products/TEA-01
+{&quot;sku&quot;:&quot;TEA-01&quot;,&quot;name&quot;:&quot;Assam tea 250g&quot;,…}
+$ kill %1</code></pre></figure></li>
+  </ol>
+  <p>That's the shop, finished: <code>code/shop/part-10</code> is the whole project. Push it to GitHub with the README on top, and see the project page for how to talk about it in an interview.</p>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-10</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What does this print? <code>for i := 0; i &lt; 3; i++ { defer fmt.Print(i) }</code></summary><div class="answer">
+    <p><b>Short answer:</b> <code>210</code>: each <code>i</code> is saved when the defer line runs, and deferred calls run last-in first-out.</p>
+    <p><code>210</code>. Each <code>defer</code> evaluates its arguments immediately (0, then 1, then 2), and deferred calls run in last-in-first-out order when the function returns. With <code>defer func() { fmt.Print(i) }()</code> it's also <code>210</code> since Go 1.22, because each iteration has its own <code>i</code>. Before 1.22 the closures shared one variable and printed <code>333</code>.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Is a nil slice the same as an empty slice?</summary><div class="answer">
+    <p><b>Short answer:</b> no: a nil slice is <code>nil</code>, an empty slice isn't, though both have length 0 and work with <code>append</code> and <code>range</code>; JSON encodes them as <code>null</code> vs <code>[]</code>.</p>
+    <p>Both have length 0 and work with <code>len</code>, <code>append</code> and <code>range</code>. But <code>var s []int</code> is nil (<code>s == nil</code> is true) while <code>[]int{}</code> is non-nil with a zero-length array. The visible difference: <code>encoding/json</code> encodes nil as <code>null</code> and empty as <code>[]</code>, and <code>reflect.DeepEqual</code> treats them as different. Prefer checking <code>len(s) == 0</code>.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between <code>len("héllo")</code> and the number of characters?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>len</code> counts bytes, so <code>len("héllo")</code> is 6; count characters with <code>utf8.RuneCountInString</code>, which gives 5.</p>
+    <p><code>len</code> returns bytes: "é" is two bytes in UTF-8, so <code>len("héllo")</code> is 6 while there are 5 runes (<code>utf8.RuneCountInString</code>). <code>s[i]</code> indexes bytes, and <code>for i, r := range s</code> iterates runes with byte offsets. Use <code>[]rune(s)</code> for character indexing.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why doesn't my struct field show up in the JSON output?</summary><div class="answer">
+    <p><b>Short answer:</b> its name starts with a lowercase letter, so it isn't exported, and <code>encoding/json</code> skips it.</p>
+    <p>It's unexported (starts with a lowercase letter). <code>encoding/json</code> uses reflection and can only access exported fields, and it skips the rest silently in both directions. Capitalize the field and use a tag for the JSON name: <code>Email string `json:"email"`</code>. Also check for a <code>json:"-"</code> tag or <code>omitempty</code> with a zero value.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why can a function return a non-nil error that holds a nil pointer?</summary><div class="answer">
+    <p><b>Short answer:</b> an interface is nil only when its type and value are both nil; a nil <code>*MyError</code> stored in an <code>error</code> still has a type.</p>
+    <p>An interface value is a (dynamic type, value) pair and equals nil only when both are nil. Returning a nil <code>*MyErr</code> as <code>error</code> creates (type=*MyErr, value=nil), so <code>err != nil</code>. Fix: return a literal <code>nil</code> on success, and don't hold errors in concrete-typed variables you later return. The same applies to any interface, including <code>any</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Two slices appended from the same base changed each other. Why?</summary><div class="answer">
+    <p><b>Short answer:</b> they shared the base's underlying array, which had spare room, so both appends wrote into the same memory.</p>
+    <p>A slice is a header (pointer, len, cap) over a shared array. If the base has spare capacity, <code>append</code> writes into that array in place, so <code>a := append(base, 4)</code> and <code>b := append(base, 5)</code> write the same element, and <code>a</code> shows 5. Fix with a full slice expression <code>base[:len(base):len(base)]</code> (cap equals len forces append to copy) or <code>slices.Clone</code>. Also remember that a function must return the result of append, because the caller's header isn't updated.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why can't I call a pointer method on a map element, or assign to a struct field in a map?</summary><div class="answer">
+    <p><b>Short answer:</b> map values can't be referred to by address, because the map may move them; copy the value out, change it, and store it back, or store pointers.</p>
+    <p>Map elements aren't addressable. The map may move them when it grows, so Go forbids <code>&amp;m[k]</code>, and with it <code>m[k].Field = v</code> and pointer-receiver calls like <code>m[k].Inc()</code>. Read the value, modify it, and write it back (<code>v := m[k]; v.F = 1; m[k] = v</code>), or store pointers (<code>map[string]*T</code>). Slice elements are addressable, so <code>s[i].F = 1</code> works.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What happens when you receive from a closed channel, a nil channel, or send on a closed channel?</summary><div class="answer">
+    <p><b>Short answer:</b> a closed channel gives the zero value and false right away; a nil channel waits forever; sending on a closed channel panics.</p>
+    <p>Receiving from a closed channel returns any remaining buffered values, then the zero value with <code>ok == false</code> immediately, which is how <code>range ch</code> ends. A nil channel blocks forever on both send and receive, which is useful to disable a <code>select</code> case. Sending on a closed channel panics, closing a closed channel panics, and closing a nil channel panics. Only the sender should close, and only once.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Explain method sets and how they affect interface satisfaction.</summary><div class="answer">
+    <p><b>Short answer:</b> <code>T</code> has only value-receiver methods, <code>*T</code> has all methods, so only <code>*T</code> satisfies interfaces needing pointer methods.</p>
+    <p>The method set of <code>T</code> contains methods with value receivers. The method set of <code>*T</code> contains both value and pointer receiver methods. An interface is satisfied only if the type's method set includes all its methods, so if <code>Inc</code> has a pointer receiver, <code>Counter</code> doesn't implement <code>Incrementer</code> but <code>*Counter</code> does. Calling <code>c.Inc()</code> on an addressable variable works anyway because Go inserts <code>&amp;c</code>, but that convenience doesn't apply to interface conversion or non-addressable values like map elements.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Why is copying a struct containing a sync.Mutex a bug, and how do you prevent it?</summary><div class="answer">
+    <p><b>Short answer:</b> the copy has its own lock, so the two halves aren't protected together; use pointer receivers and run <code>go vet</code>.</p>
+    <p>A Mutex's state (locked, waiters) lives in its fields. Copying it, through value receivers, passing by value, assignment, or range over values, creates an independent lock, so goroutines lock different mutexes and mutual exclusion silently disappears (or a copy of a locked mutex deadlocks). Pass such structs by pointer, use pointer receivers, and run <code>go vet</code> (the copylocks check) in CI. Embedding a <code>noCopy</code> marker makes vet flag your own types too.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Can recover catch every panic? Can it catch a panic from another goroutine?</summary><div class="answer">
+    <p><b>Short answer:</b> no: only panics in the same goroutine, from a deferred function, and never fatal errors like concurrent map writes.</p>
+    <p><code>recover</code> works only when called directly inside a deferred function in the panicking goroutine. It can't catch panics from other goroutines: an unrecovered panic in any goroutine crashes the whole program, so goroutines you start must recover their own panics if needed. Some failures aren't panics at all and can't be recovered: concurrent map writes, out-of-memory, stack exhaustion and deadlock detection are fatal runtime errors. Recover at boundaries (HTTP middleware, worker loops), log with a stack trace, and fail the request, not the process.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What does this code do? <code>ch := make(chan int); ch &lt;- 1; fmt.Println(&lt;-ch)</code></summary><div class="answer">
+    <p><b>Short answer:</b> it deadlocks: the send on an unbuffered channel waits for a receiver that never comes, so the runtime reports "all goroutines are asleep".</p>
+    <p>It deadlocks: "fatal error: all goroutines are asleep - deadlock!" An unbuffered send blocks until another goroutine receives, and the only goroutine is the one sending. Fixes: make the channel buffered (<code>make(chan int, 1)</code>), or send from another goroutine. In a real server other goroutines exist, so the runtime can't detect it, and the goroutine just leaks, which is worse. That's why every blocking operation should have a cancellation path.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Interfaces are (type, value) pairs. Return a plain <code>nil</code>.</li>
+    <li>Slices can share arrays. Clone or limit the capacity before appending from a shared base. Always use what append returns.</li>
+    <li><code>range</code> copies. Map values can't be changed in place. Since 1.22, each loop round gets its own variable.</li>
+    <li>defer works out its arguments right away, and runs last-in first-out at return. recover only works inside a deferred call.</li>
+    <li>Channels: closed gives zero, false; nil waits forever; sending on closed panics; a labeled break leaves the loop.</li>
+    <li>Bytes vs runes, exported JSON fields, <code>time.Equal</code>, never copy a mutex, overflow wraps. Let vet and the race detector catch the rest.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

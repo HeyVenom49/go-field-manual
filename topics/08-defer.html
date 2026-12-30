@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>defer · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/defer-stack.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="08-defer">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1, topic 8</p>
+  <h1>defer</h1>
+  <p class="lede">Plan the cleanup the moment you open something. Learn the three rules (last in runs first, arguments are read straight away, named results can be changed) and the leak you get from <code>defer</code> inside a loop.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p><code>defer f(args)</code> means "run <code>f(args)</code> when this <strong>function</strong> ends", however it ends: a normal <code>return</code>, reaching the last line, or a <code>panic</code>. The habit is to write the cleanup on the line right after the setup:</p>
+  <figure class="code"><pre><code class="language-go">f, err := os.Open(path)
+if err != nil {
+	return err
+}
+defer f.Close() // can't be forgotten on any later return</code></pre></figure>
+
+  <aside class="js-note"><b>In JS →</b> <code>defer</code> does the job of <code>try { … } finally { cleanup() }</code>, without the extra nesting. Each resource gets its cleanup line right where it's opened.</aside>
+
+  <h3>The three rules</h3>
+  <ol>
+    <li><strong>Last in, first out (LIFO).</strong> Deferred calls pile up like a stack of plates. The last one added runs first, so things are closed in the reverse order they were opened.</li>
+    <li><strong>Arguments are read straight away.</strong> <code>defer log(status)</code> takes the value of <code>status</code> <em>now</em>, not later. To see the latest value, defer a closure instead: <code>defer func() { log(status) }()</code>.</li>
+    <li><strong>Deferred closures can read and change named results.</strong> They run after <code>return</code> has set the results, but before the caller gets them.</li>
+  </ol>
+
+  <h3>Common uses</h3>
+  <ul>
+    <li>Closing files, HTTP response bodies (<code>defer resp.Body.Close()</code>), database rows and transactions.</li>
+    <li>Unlocking mutexes: <code>mu.Lock(); defer mu.Unlock()</code>.</li>
+    <li>Timing and tracing: <code>defer span.End()</code>, <code>defer metrics.Observe(time.Now())</code>.</li>
+    <li>Undoing a transaction unless it was saved: <code>defer tx.Rollback()</code>. After a successful <code>Commit</code>, it does nothing.</li>
+    <li>Recovering from panics at the edge of your program (Topic 20).</li>
+  </ul>
+  <aside class="hook"><p>Deferred calls are a stack of plates: the last plate you put on top is the first one you take off.</p><p><b>Remember:</b> <code>defer</code> runs when the function ends, last in, first out.</p></aside>
+  <aside class="hook"><p><code>defer</code> is writing a sticky note now, to act on later. Whatever you write on the note is fixed the moment you write it.</p><p><b>Remember:</b> <code>defer</code> reads its arguments straight away.</p></aside>
+  <p>Cost: since Go 1.14, the compiler writes most defers straight into the function ("open-coded"), so they cost almost nothing. Don't avoid <code>defer</code> for speed in normal code.</p>
+</section>
+
+<section id="animation">
+  <h2>Animation: the defer stack</h2>
+  <div class="anim" data-anim="defer-stack" aria-label="Animation of deferred calls pushed and popped in LIFO order"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>A money transfer that always cleans up</h3>
+    <p>A wallet service's <code>Transfer</code> function starts a database transaction, locks two account rows, and calls a fraud check. There are six places it can return early. With <code>defer tx.Rollback()</code> written right after <code>BeginTx</code>, every failure path undoes the transaction automatically. The success path calls <code>tx.Commit()</code>, and after that the deferred rollback does nothing.</p>
+    <figure class="code"><pre><code class="language-go">tx, err := db.BeginTx(ctx, nil)
+if err != nil {
+	return err
+}
+defer tx.Rollback() // safe: returns sql.ErrTxDone after Commit
+
+if err := debit(ctx, tx, from, amt); err != nil {
+	return err // rolled back
+}
+if err := credit(ctx, tx, to, amt); err != nil {
+	return err // rolled back
+}
+return tx.Commit()</code></pre></figure>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Order, and when arguments are read</h3>
+  <figure class="code" data-src="08-defer/order/main.go"><pre><code class="language-go">// Deferred calls run when the function returns, last-in first-out.
+// Their arguments are evaluated when the defer statement runs, not later.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	fmt.Println(&#34;start&#34;)
+	for i := range 3 {
+		defer fmt.Println(&#34;deferred&#34;, i) // pushed onto a stack: runs 2, 1, 0
+	}
+
+	status := &#34;pending&#34;
+	defer fmt.Println(&#34;status argument evaluated early:&#34;, status)
+	defer func() { fmt.Println(&#34;closure reads the latest value:&#34;, status) }()
+	status = &#34;paid&#34;
+
+	fmt.Println(&#34;end of main body&#34;)
+}
+</code></pre><pre class="output" data-run="08-defer/order">start
+end of main body
+closure reads the latest value: paid
+status argument evaluated early: pending
+deferred 2
+deferred 1
+deferred 0</pre></figure>
+
+  <h3>Cleanup on every return path</h3>
+  <p>Even when <code>transfer</code> returns early with an error, the connection is closed and the mutex unlocked.</p>
+  <figure class="code" data-src="08-defer/cleanup/main.go"><pre><code class="language-go">// defer puts cleanup right next to setup, so every return path runs it.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+type Conn struct{ name string }
+
+func open(name string) (*Conn, error) {
+	fmt.Println(&#34;open&#34;, name)
+	return &amp;Conn{name}, nil
+}
+func (c *Conn) Close() { fmt.Println(&#34;close&#34;, c.name) }
+
+var mu sync.Mutex
+var balance = 100
+
+func timeTrack(start time.Time, name string) {
+	elapsed := time.Since(start)
+	fmt.Printf(&#34;%s took &lt; 1s: %v\n&#34;, name, elapsed &lt; time.Second)
+}
+
+func transfer(amount int) error {
+	defer timeTrack(time.Now(), &#34;transfer&#34;) // time.Now() is evaluated right here
+
+	conn, err := open(&#34;db&#34;)
+	if err != nil {
+		return err
+	}
+	defer conn.Close() // runs on every return below
+
+	mu.Lock()
+	defer mu.Unlock() // the lock can&#39;t be forgotten, even on an early return
+
+	if amount &gt; balance {
+		return errors.New(&#34;insufficient funds&#34;) // Unlock and Close still run
+	}
+	balance -= amount
+	return nil
+}
+
+func main() {
+	fmt.Println(&#34;result:&#34;, transfer(500))
+	fmt.Println(&#34;result:&#34;, transfer(30), &#34;balance:&#34;, balance)
+}
+</code></pre><pre class="output" data-run="08-defer/cleanup">open db
+close db
+transfer took &lt; 1s: true
+result: insufficient funds
+open db
+close db
+transfer took &lt; 1s: true
+result: &lt;nil&gt; balance: 70</pre></figure>
+
+  <h3>Changing named results</h3>
+  <figure class="code" data-src="08-defer/namedresult/main.go"><pre><code class="language-go">// A deferred closure can read and change named results: used to wrap errors
+// and to turn a panic into an error at an API boundary.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+)
+
+func loadUser(id int) (name string, err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf(&#34;loadUser(%d): %w&#34;, id, err) // decorate every error path once
+		}
+	}()
+	if id &lt;= 0 {
+		return &#34;&#34;, errors.New(&#34;invalid id&#34;)
+	}
+	return &#34;asha&#34;, nil
+}
+
+func safeDivide(a, b int) (result int, err error) {
+	defer func() {
+		if r := recover(); r != nil { // recover only works inside a deferred function
+			err = fmt.Errorf(&#34;recovered: %v&#34;, r)
+		}
+	}()
+	return a / b, nil // panics when b == 0
+}
+
+func main() {
+	fmt.Println(loadUser(7))
+	fmt.Println(loadUser(-1))
+	fmt.Println(safeDivide(10, 2))
+	fmt.Println(safeDivide(1, 0))
+}
+</code></pre><pre class="output" data-run="08-defer/namedresult">asha &lt;nil&gt;
+ loadUser(-1): invalid id
+5 &lt;nil&gt;
+0 recovered: runtime error: integer divide by zero</pre></figure>
+
+  <h3>defer in a loop</h3>
+  <figure class="code" data-src="08-defer/loop/main.go"><pre><code class="language-go">// defer runs at FUNCTION end, not at the end of a loop iteration.
+package main
+
+import &#34;fmt&#34;
+
+var openFiles = 0
+
+type File struct{ name string }
+
+func openFile(name string) *File { openFiles++; return &amp;File{name} }
+func (f *File) Close()           { openFiles-- }
+
+func leaky(names []string) {
+	for _, n := range names {
+		f := openFile(n)
+		defer f.Close() // every file stays open until leaky returns
+	}
+	fmt.Println(&#34;leaky: files open at end of loop:&#34;, openFiles)
+}
+
+func processOne(name string) {
+	f := openFile(name)
+	defer f.Close() // closes when processOne returns, once per file
+}
+
+func fixed(names []string) {
+	for _, n := range names {
+		processOne(n)
+	}
+	fmt.Println(&#34;fixed: files open at end of loop:&#34;, openFiles)
+}
+
+func main() {
+	names := []string{&#34;a.csv&#34;, &#34;b.csv&#34;, &#34;c.csv&#34;, &#34;d.csv&#34;}
+	leaky(names)
+	fmt.Println(&#34;after leaky returns:&#34;, openFiles)
+	fixed(names)
+}
+</code></pre><pre class="output" data-run="08-defer/loop">leaky: files open at end of loop: 4
+after leaky returns: 0
+fixed: files open at end of loop: 0</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>defer inside a loop</strong><p>Deferred calls wait until the whole function ends. Processing 10,000 files with <code>defer f.Close()</code> inside the loop keeps all 10,000 open, and you hit "too many open files". Move the loop body into its own function.</p></div>
+  <div class="gotcha"><strong>Deferring before checking the error</strong><p><code>resp, err := http.Get(u); defer resp.Body.Close()</code> panics when <code>err != nil</code>, because <code>resp</code> is nil. Always check the error first, then defer.</p></div>
+  <div class="gotcha"><strong>Ignoring the error from Close after writing</strong><p>For a file you <em>wrote</em>, <code>Close</code> can be the one that tells you the data never reached the disk. Use a named <code>err</code> result and a deferred closure: <code>defer func() { if cerr := f.Close(); err == nil { err = cerr } }()</code>.</p></div>
+  <div class="gotcha"><strong><code>os.Exit</code> and <code>log.Fatal</code> skip defers</strong><p>They stop the program on the spot. Deferred flushes (of logs, metrics, buffered writes) never run. Return from <code>main</code> instead, or only call <code>os.Exit</code> after cleaning up.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Add a stopwatch for slow work like checkout. <code>timed</code> starts the clock and returns a function. You <code>defer</code> that function, so it logs the time however the surrounding function ends.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/timing.go</code>:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/timing.go"><pre><code class="language-go">package main
+
+import &#34;time&#34;
+
+// timed starts a stopwatch and returns the function that stops it.
+// Use it with defer, and note the second pair of brackets:
+//
+//	defer timed(&#34;checkout&#34;, log.Printf)()
+//
+// timed runs now (starting the clock); the function it returns runs
+// when the surrounding function finishes (logging how long it took).
+func timed(name string, logf func(format string, args ...any)) func() {
+	start := time.Now()
+	return func() {
+		logf(&#34;%s took %s&#34;, name, time.Since(start))
+	}
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/timing_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/timing_test.go"><pre><code class="language-go">package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+func TestTimed(t *testing.T) {
+	var lines []string
+	logf := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+
+	func() {
+		defer timed(&#34;checkout&#34;, logf)()
+		if len(lines) != 0 {
+			t.Fatal(&#34;timed logged before the function finished&#34;)
+		}
+	}()
+
+	if len(lines) != 1 || !strings.HasPrefix(lines[0], &#34;checkout took &#34;) {
+		t.Fatalf(&#34;lines = %q, want one line starting %q&#34;, lines, &#34;checkout took &#34;)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01/cmd/dukaan" data-test-run="TestTimed">=== RUN   TestTimed
+--- PASS: TestTimed
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What does <code>defer</code> do?</summary><div class="answer">
+    <p><b>Short answer:</b> it delays a function call until the surrounding function ends, normally or by panicking.</p>
+    <p>It's used for cleanup: closing files and response bodies, unlocking mutexes, undoing transactions. Writing it right after you open the resource makes sure the cleanup happens on every return path.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>In what order do multiple deferred calls run?</summary><div class="answer">
+    <p><b>Short answer:</b> last in, first out, like a stack: defer A, B, C and they run C, B, A.</p>
+    <p>That closes things in the reverse order they were opened, which is what you want. A connection opened before a transaction is closed after it.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>When are the arguments of a deferred call evaluated?</summary><div class="answer">
+    <p><b>Short answer:</b> straight away, on the <code>defer</code> line; only the call itself waits.</p>
+    <p>So <code>x := 1; defer fmt.Println(x); x = 2</code> prints <code>1</code>. That's handy for <code>defer timeTrack(time.Now())</code>, which records the start time. To use the value at the end, defer a closure that reads the variable.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What's wrong with using <code>defer</code> inside a loop?</summary><div class="answer">
+    <p><b>Short answer:</b> the deferred calls only run when the whole function ends, so resources pile up across every round of the loop.</p>
+    <p>Open files, database connections and held locks build up. In a long loop that can hit system limits or freeze the program waiting for a lock (a deadlock). The fix: move the loop body into its own function (or an inline <code>func(){ … }()</code>) so each round's defer runs when that call ends. Or close things directly inside the loop.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Can a deferred function change a function's return value?</summary><div class="answer">
+    <p><b>Short answer:</b> yes, but only if the results are named.</p>
+    <p><code>return x</code> first puts <code>x</code> into the named result. Then the deferred functions run. Then the caller gets the result. So a deferred closure can read and change it. Common uses: adding context to every error, turning a recovered panic into an error, and catching an error from <code>Close()</code>. With unnamed results, the deferred function can't change what's returned.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Do deferred functions run when a panic happens? When <code>os.Exit</code> is called?</summary><div class="answer">
+    <p><b>Short answer:</b> on a panic, yes; on <code>os.Exit</code>, no.</p>
+    <p>A panic travels back up through the calling functions, and each one's deferred calls run on the way. That's how <code>recover()</code> inside a deferred function can stop a panic. <code>os.Exit</code> (and <code>log.Fatal</code>, which calls it) ends the program immediately, without running defers. A fatal runtime error, such as two goroutines writing a map at once, also skips them.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you correctly handle the error from <code>Close()</code> on a file you've written?</summary><div class="answer">
+    <p><b>Short answer:</b> use a named error result and a deferred closure that keeps the Close error if there wasn't one already.</p>
+    <p>For example: <code>defer func() { if cerr := f.Close(); cerr != nil &amp;&amp; err == nil { err = cerr } }()</code>. Even better: on the success path, call <code>f.Sync()</code> and <code>f.Close()</code> yourself and check both. Keep a plain <code>defer f.Close()</code> only as a safety net for the error paths. (Closing twice returns an error, which is fine to ignore there.) For files you only read, ignoring the Close error is acceptable.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What is the performance cost of <code>defer</code> today?</summary><div class="answer">
+    <p><b>Short answer:</b> a few nanoseconds in most cases, close to a normal function call.</p>
+    <p>Since Go 1.14 the compiler "open-codes" most defers. In a function with at most 8 defers and none inside loops, it writes the deferred calls directly at each exit, and uses a small set of bits to remember which ones were registered. Defers inside loops, or past that limit, fall back to defer records stored on the heap or stack. Those are slower but still cheap. Avoiding defer is only worth it in extremely busy code that you've measured with benchmarks.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Explain <code>defer tx.Rollback()</code> followed by <code>tx.Commit()</code>. Isn't that rolling back committed work?</summary><div class="answer">
+    <p><b>Short answer:</b> no; after a successful <code>Commit</code>, <code>Rollback</code> does nothing and just returns <code>sql.ErrTxDone</code>.</p>
+    <p>The deferred rollback only matters on paths that return before committing: errors, panics, cancelled contexts. So it's a safe way to make sure no transaction is left open, holding locks or a connection from the pool. Just ignore (or log quietly) the ErrTxDone from the deferred call.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What does this print, and why? <code>func f() (n int) { defer func() { n *= 2 }(); return 3 }</code></summary><div class="answer">
+    <p><b>Short answer:</b> it returns <code>6</code>.</p>
+    <p><code>return 3</code> puts 3 into the named result <code>n</code>. Then the deferred closure runs and doubles it. Then the function returns <code>n</code>. If the signature were <code>func f() int</code> with a local variable <code>n</code>, the return value would already be copied, so the defer couldn't change it, and it would return 3. Interviewers like this question because it checks you know the order in which a return happens.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>defer</code> runs a call when the function ends, even during a panic. Write it right after you open a resource.</li>
+    <li>Last in runs first. Arguments are read on the <code>defer</code> line, so defer a closure if you need the final value.</li>
+    <li>Deferred closures can change named results: add context to errors, recover panics, catch Close errors.</li>
+    <li>Never <code>defer</code> once per item in a long loop. Move the body into its own function.</li>
+    <li>Check the error before deferring <code>Close</code>. <code>os.Exit</code> skips defers.</li>
+    <li><code>defer tx.Rollback()</code> plus <code>tx.Commit()</code> is a safe transaction pattern.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex07">Enter/exit tracer</a></p>
+</section>
+</main>
+</body>
+</html>

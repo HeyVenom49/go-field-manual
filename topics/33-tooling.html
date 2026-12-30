@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tooling &amp; Linters · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/toolchain-pipeline.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="33-tooling">
+<main class="topic">
+<header>
+  <p class="kicker">Part 6, topic 33</p>
+  <h1>Tooling &amp; Linters</h1>
+  <p class="lede">Much of what makes Go productive is the <code>go</code> command itself: one code formatter everyone uses, a built-in bug finder, code generation, build tags and module tools. Knowing them is what makes you look like someone who has shipped Go before.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <table>
+    <tr><th>Command</th><th>What it does</th></tr>
+    <tr><td><code>gofmt -l -w .</code> / <code>go fmt ./...</code></td><td>Rewrites code into the one standard layout. <code>goimports</code> also adds and removes imports. Editors run it every time you save.</td></tr>
+    <tr><td><code>go vet ./...</code></td><td>Checks the code, without running it, for likely bugs: wrong Printf verbs, copied locks, broken struct tags, code that can never run, misused <code>context</code>, and more.</td></tr>
+    <tr><td><code>go fix ./...</code></td><td>Updates code to newer styles automatically, such as <code>interface{}</code> → <code>any</code>, counting loops → <code>range</code> over a number, and <code>errors.As</code> → <code>errors.AsType</code>. Run <code>go tool fix help</code> to see the list in your Go version.</td></tr>
+    <tr><td><code>go generate ./...</code></td><td>Runs the commands written in <code>//go:generate</code> comments: code generators (stringer, sqlc, mockgen, protoc). It never runs by itself during a build.</td></tr>
+    <tr><td><code>go mod tidy</code> / <code>why</code> / <code>graph</code></td><td>Make go.mod/go.sum match your imports, explain why a module is needed, show the dependency graph.</td></tr>
+    <tr><td><code>go doc pkg.Name</code></td><td>Shows documentation in the terminal, from the doc comments you write.</td></tr>
+    <tr><td><code>go env</code>, <code>go version -m bin</code></td><td>Your build settings, and the module versions recorded inside a built program.</td></tr>
+    <tr><td><code>go tool &lt;name&gt;</code></td><td>Runs a tool: built-in ones (pprof, trace, cover), or project tools listed in go.mod (Go 1.24+).</td></tr>
+  </table>
+
+  <h3>Third-party tools every team uses</h3>
+  <p>A <em>linter</em> is a tool that reads your code and warns about bugs and bad style.</p>
+  <aside class="hook"><p><code>gofmt</code> and <code>go vet</code> are the spell check and grammar check of Go. Nobody argues about style when the tool decides, and vet catches mistakes that compile but are wrong.</p><p><b>Remember:</b> Format and vet everything, every time.</p></aside>
+  <ul>
+    <li><strong>staticcheck</strong>: the most respected Go linter. It finds real bugs, unused code, old APIs you should replace, and places to simplify.</li>
+    <li><strong>golangci-lint</strong>: runs many linters (including staticcheck, errcheck, gosec, revive) together, from one <code>.golangci.yml</code> file. It's the usual lint step in CI.</li>
+    <li><strong>govulncheck</strong> (<code>golang.org/x/vuln</code>): reports known security holes in your dependencies, but only ones your code actually calls, so there's little noise.</li>
+  </ul>
+  <p>Since Go 1.24, tools are pinned in <code>go.mod</code> with a <code>tool</code> line: <code>go get -tool honnef.co/go/tools/cmd/staticcheck@latest</code>, then <code>go tool staticcheck ./...</code>. Every developer and CI job uses the same version, with no separate install step. This guide is built offline, and staticcheck's dependencies aren't downloaded, so this page shows no staticcheck output.</p>
+
+  <h3>Build constraints</h3>
+  <ul>
+    <li><code>//go:build linux &amp;&amp; !arm64</code> at the top of a file (before <code>package</code>) decides whether the file is compiled. Turn on your own tags with <code>go build -tags sandbox</code>.</li>
+    <li>File name endings work the same way: <code>file_linux.go</code>, <code>file_windows_amd64.go</code>, <code>file_test.go</code>.</li>
+    <li>Common uses: code for one operating system, integration tests behind <code>//go:build integration</code>, and swapping in a different version (a fake payment gateway in a sandbox build).</li>
+  </ul>
+  <aside class="hook"><p>A Makefile is the shop's laminated checklist by the till: the same commands, in the same order, for everyone. New people don't have to remember them.</p><p><b>Remember:</b> One command (<code>make check</code>) runs every check.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> <code>gofmt</code> is Prettier with zero settings, <code>go vet</code> plus staticcheck is ESLint, <code>govulncheck</code> is <code>npm audit</code> (but it checks whether you actually call the vulnerable code), and <code>go generate</code> is an npm script that generates code. The difference is that most of this comes with Go itself, so every Go project uses the same tools the same way.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: one change through the check pipeline</h2>
+  <div class="anim" data-anim="toolchain-pipeline" aria-label="Animation of a code change moving through gofmt, go vet, staticcheck, go test -race and go build, each catching a different problem"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>A team's pre-commit and CI checks</h3>
+    <p>A payments team agreed on one checklist. The fast parts run in a pre-commit hook (before each commit), and everything runs in CI:</p>
+    <figure class="code"><pre><code class="language-sh">test -z "$(gofmt -l .)"          # formatted?
+go vet ./...                      # likely bugs
+go tool staticcheck ./...         # pinned in go.mod with a tool directive
+go test -race -shuffle=on ./...   # behavior + data races
+go tool govulncheck ./...         # known-vulnerable deps your code calls
+go mod tidy -diff                 # go.mod/go.sum in sync (fails if not)
+GOOS=linux GOARCH=amd64 go build -o bin/api ./cmd/api</code></pre></figure>
+    <p>Generated code (sqlc queries, protobuf code, String methods) is committed. A CI step runs <code>go generate ./... &amp;&amp; git diff --exit-code</code>, to catch anyone who edited generated files by hand or forgot to regenerate them. The sandbox build (<code>-tags sandbox</code>) is deployed to the test environment with a fake payment gateway.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>What <code>go vet</code> catches</h3>
+  <p>This compiles without errors, but all four marked lines are bugs. It lives under <code>testdata/</code>, so the guide's build skips it. The output below is from a real run.</p>
+  <figure class="code" data-src="33-tooling/testdata/vetbugs/main.go"><pre><code class="language-go">// Deliberately buggy code that compiles but that `go vet` catches.
+// It lives under testdata/ so the guide&#39;s builds skip it.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+)
+
+type Counter struct {
+	mu sync.Mutex
+	n  int
+}
+
+// BUG: the receiver is a value, so each call locks a copy of the mutex.
+func (c Counter) Inc() { c.mu.Lock(); c.n++; c.mu.Unlock() }
+
+type User struct {
+	Email string `json:&#34;email&#34; db:&#34;email`
+}
+
+func main() {
+	var c Counter
+	c.Inc()
+	orderID, total := &#34;A1&#34;, 450.0
+	fmt.Printf(&#34;order %d total %.2f\n&#34;, orderID, total) // BUG: %d with a string
+	fmt.Println(&#34;done %s&#34;, orderID)                     // BUG: Println with a format verb
+	_ = User{}
+}
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ go vet ./33-tooling/testdata/vetbugs
+main.go:16:9: Inc passes lock by value: goguide/33-tooling/testdata/vetbugs.Counter contains sync.Mutex
+main.go:26:20: fmt.Printf format %d has arg orderID of wrong type string
+main.go:27:2: fmt.Println call has possible Printf formatting directive %s
+main.go:19:2: struct field tag `json:"email" db:"email` not compatible with reflect.StructTag.Get: bad syntax for struct tag value</code></pre></figure>
+  <ul>
+    <li>The copied lock is the worst. <code>Inc</code> locks and adds to a <em>copy</em>, so the counter never changes, and the mutex protects nothing. The fix is a pointer receiver.</li>
+    <li>The broken struct tag means <code>encoding/json</code> quietly ignores the <code>email</code> name. It's a classic "why is my JSON field empty?" bug.</li>
+  </ul>
+
+  <h3>What <code>gofmt</code> does</h3>
+  <figure class="code"><pre><code class="language-sh">$ gofmt -d main.go
+--- main.go.orig
++++ main.go
+@@ -1,7 +1,9 @@
+ package main
++
+ import "fmt"
+-func main(){
+-x:=map[string]int{"a":1,
+-"bb":2}
+-    fmt.Println( x )
++
++func main() {
++	x := map[string]int{"a": 1,
++		"bb": 2}
++	fmt.Println(x)
+ }</code></pre></figure>
+  <p>Tabs for indenting, spaces around <code>:=</code>, a blank line between declarations. There are no settings to change, and that's the point.</p>
+
+  <h3>Build tags</h3>
+  <figure class="code" data-src="33-tooling/buildtags/main.go"><pre><code class="language-go">// Build tags choose which files are compiled. `go run .` uses payments_live.go;
+// `go run -tags sandbox .` swaps in payments_sandbox.go instead.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;runtime&#34;
+)
+
+func main() {
+	fmt.Println(&#34;payment gateway:&#34;, gateway())
+	// File suffixes are implicit constraints: net_linux.go builds only on Linux.
+	fmt.Println(&#34;GOOS/GOARCH known at build time:&#34;, runtime.GOOS != &#34;&#34; &amp;&amp; runtime.GOARCH != &#34;&#34;)
+}
+</code></pre></figure>
+  <figure class="code" data-src="33-tooling/buildtags/payments_live.go"><pre><code class="language-go">//go:build !sandbox
+
+package main
+
+func gateway() string { return &#34;live (real charges)&#34; }
+</code></pre></figure>
+  <figure class="code" data-src="33-tooling/buildtags/payments_sandbox.go"><pre><code class="language-go">//go:build sandbox
+
+package main
+
+func gateway() string { return &#34;sandbox (test cards only)&#34; }
+</code></pre><pre class="output" data-run="33-tooling/buildtags">payment gateway: live (real charges)
+GOOS/GOARCH known at build time: true</pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ go run -tags sandbox ./33-tooling/buildtags
+payment gateway: sandbox (test cards only)
+GOOS/GOARCH known at build time: true</code></pre></figure>
+
+  <h3><code>go generate</code> with a generator inside the repo</h3>
+  <figure class="code" data-src="33-tooling/generate/main.go"><pre><code class="language-go">// `go generate` runs the command in the //go:generate comment below. The
+// output file is committed, so normal builds never need the generator.
+package main
+
+import &#34;fmt&#34;
+
+//go:generate go run ./gen
+
+type OrderStatus int
+
+const (
+	Pending OrderStatus = iota
+	Paid
+	Shipped
+	Cancelled
+)
+
+func main() {
+	for _, s := range []OrderStatus{Pending, Paid, Shipped, Cancelled} {
+		fmt.Printf(&#34;%d → %v\n&#34;, s, s) // %v calls the generated String method
+	}
+}
+</code></pre></figure>
+  <figure class="code" data-src="33-tooling/generate/gen/main.go"><pre><code class="language-go">// gen writes status_string.go: a String method for the OrderStatus constants.
+// It&#39;s a tiny stand-in for tools like stringer, sqlc, mockgen or protoc.
+package main
+
+import (
+	&#34;bytes&#34;
+	&#34;go/format&#34;
+	&#34;log&#34;
+	&#34;os&#34;
+	&#34;text/template&#34;
+)
+
+var tmpl = template.Must(template.New(&#34;&#34;).Parse(`// Code generated by gen; DO NOT EDIT.
+
+package main
+
+func (s OrderStatus) String() string {
+	switch s {
+{{- range .}}
+	case {{.}}:
+		return &#34;{{.}}&#34;
+{{- end}}
+	}
+	return &#34;OrderStatus(?)&#34;
+}
+`))
+
+func main() {
+	names := []string{&#34;Pending&#34;, &#34;Paid&#34;, &#34;Shipped&#34;, &#34;Cancelled&#34;}
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&amp;buf, names); err != nil {
+		log.Fatal(err)
+	}
+	src, err := format.Source(buf.Bytes()) // generated code should be gofmt&#39;ed too
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := os.WriteFile(&#34;status_string.go&#34;, src, 0o644); err != nil {
+		log.Fatal(err)
+	}
+}
+</code></pre></figure>
+  <p>Running <code>go generate ./...</code> in the folder produced this committed file:</p>
+  <figure class="code" data-src="33-tooling/generate/status_string.go"><pre><code class="language-go">// Code generated by gen; DO NOT EDIT.
+
+package main
+
+func (s OrderStatus) String() string {
+	switch s {
+	case Pending:
+		return &#34;Pending&#34;
+	case Paid:
+		return &#34;Paid&#34;
+	case Shipped:
+		return &#34;Shipped&#34;
+	case Cancelled:
+		return &#34;Cancelled&#34;
+	}
+	return &#34;OrderStatus(?)&#34;
+}
+</code></pre><pre class="output" data-run="33-tooling/generate">0 → Pending
+1 → Paid
+2 → Shipped
+3 → Cancelled</pre></figure>
+  <p>The <code>// Code generated … DO NOT EDIT.</code> line is a convention that tools understand: linters skip the file, and code review tools fold it away.</p>
+
+  <h3>Module and doc tools</h3>
+  <p>Real output, run in the guide's <code>code/ext</code> module:</p>
+  <figure class="code"><pre><code class="language-sh">$ go mod why golang.org/x/sync/singleflight
+# golang.org/x/sync/singleflight
+goguide/ext
+goguide/ext.test
+golang.org/x/sync/singleflight
+
+$ go mod graph | head -3          # "module dependency" pairs
+goguide/ext github.com/cespare/xxhash/v2@v2.3.0
+goguide/ext github.com/dgryski/go-rendezvous@v0.0.0-20200823014737-9f7001d12a5f
+goguide/ext github.com/jackc/pgpassfile@v1.0.0
+
+$ go doc strings.Cut
+package strings // import "strings"
+
+func Cut(s, sep string) (before, after string, found bool)
+    Cut slices s around the first instance of sep, returning the text before and
+    after sep. The found result reports whether sep appears in s. If sep does
+    not appear in s, cut returns s, "", false.</code></pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>The build line must come before <code>package</code></strong><p><code>//go:build</code> must be at the top, followed by a blank line. Anywhere else it's just a comment, and is silently ignored. The old <code>// +build</code> form is out of date, and <code>go fix</code> removes it.</p></div>
+  <div class="gotcha"><strong>Expecting <code>go build</code> to run generators</strong><p>It doesn't. You run <code>go generate</code> yourself, so commit the generated files and check in CI that they're up to date.</p></div>
+  <div class="gotcha"><strong>Editing generated code</strong><p>The next <code>go generate</code> overwrites your change. Change the generator or its input instead.</p></div>
+  <div class="gotcha"><strong>Tags hiding broken code</strong><p>Files behind a tag that CI never builds can break without anyone noticing. Run <code>go vet -tags integration ./...</code> (and build every tag combination) in CI.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Give the shop one command that runs every check a reviewer would: formatting, vet, and every test with the race detector. Part 8's CI runs the same command, so "passes on my machine" means "passes in CI".</p>
+  <ol class="build-files">
+    <li>Create <code>Makefile</code> in the shop's folder. Recipe lines must start with a tab, not spaces. <code>$$</code> is how a Makefile writes a single <code>$</code> for the shell:
+      <figure class="code" data-src="shop/part-06/Makefile"><pre><code class="language-text"># Everyday commands for the shop. Run `make` or `make check` before you push.
+.PHONY: check fmt vet test race fuzz bench
+
+check: fmt vet race
+
+# fmt fails if any file needs gofmt, and lists them.
+fmt:
+	@out=$$(gofmt -l .); if [ -n &#34;$$out&#34; ]; then echo &#34;needs gofmt:&#34;; echo &#34;$$out&#34;; exit 1; fi
+
+vet:
+	go vet ./...
+
+test:
+	go test ./...
+
+race:
+	go test -race ./...
+
+# Fuzz the CSV reader for 30 seconds. Any failure is saved under
+# catalog/testdata/fuzz and becomes a normal test.
+fuzz:
+	go test -run &#39;^$$&#39; -fuzz FuzzParseCSV -fuzztime 30s ./catalog
+
+bench:
+	go test -run &#39;^$$&#39; -bench . -benchmem ./...
+</code></pre></figure></li>
+    <li>Run it. <code>make check</code> stops at the first failing step; if a file isn't formatted, it names it:
+      <figure class="code"><pre><code class="language-sh">$ make check
+go vet ./...
+go test -race ./...
+ok  	github.com/you/dukaan/cart	1.204s
+…
+ok  	github.com/you/dukaan/receipt	1.729s</code></pre></figure></li>
+  </ol>
+  <p>That's Part 6. Every store must pass one shared suite, checkout has a benchmark, the CSV reader survives millions of random files, and <code>make check</code> runs it all. Part 7 turns the shop into a real web backend, with Postgres, login and a cache.</p>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-06</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What do <code>gofmt</code> and <code>go vet</code> do, and how are they different?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>gofmt</code> rewrites code into the standard layout; <code>go vet</code> looks for likely bugs. One fixes style, the other finds mistakes.</p>
+    <p><code>gofmt</code> only formats: it rewrites layout (indentation, spacing, alignment) into the standard style and never changes behavior. <code>go vet</code> analyzes code for likely bugs that still compile, like wrong Printf verbs, locks copied by value, malformed struct tags and unreachable code. It reports and doesn't change code. Both belong in every CI pipeline.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why does Go have one official format with no options?</summary><div class="answer">
+    <p><b>Short answer:</b> so nobody argues about style: all Go code looks the same, reviews focus on what the code does, and tools can safely rewrite code.</p>
+    <p>It ends style debates and makes all Go code look the same, so any codebase is easy to read, code reviews focus on logic, and diffs contain only real changes. Tools can also rewrite code safely (gofmt, go fix, gopls refactorings) because the output format is canonical.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What does <code>go mod tidy</code> do?</summary><div class="answer">
+    <p><b>Short answer:</b> it makes go.mod and go.sum match the imports in your code, adding what's missing and removing what's unused.</p>
+    <p>It adds missing module requirements for packages your code imports (including tests), removes requirements nothing uses, and updates <code>go.sum</code> with the needed checksums. Run it after adding or removing imports. <code>go mod tidy -diff</code> shows what would change and fails if anything would, which is useful in CI.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What are build tags, and when do you use them?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>//go:build</code> lines that decide whether a file is compiled; use them for per-OS code, integration tests and special builds.</p>
+    <p><code>//go:build</code> constraints (boolean expressions over GOOS, GOARCH, Go version and custom tags) at the top of a file decide whether it's compiled. File suffixes like <code>_linux.go</code> do the same implicitly. Uses: platform-specific code (syscalls), integration tests (<code>//go:build integration</code>, run with <code>-tags integration</code>), optional features, or swapping a real dependency for a fake in a sandbox build. Keep both sides of a tag compiling in CI.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How does <code>go generate</code> work, and what do teams generate?</summary><div class="answer">
+    <p><b>Short answer:</b> it runs the commands in <code>//go:generate</code> comments when you ask; teams generate String methods, SQL code, protobuf code and mocks.</p>
+    <p>It scans source files for <code>//go:generate command args</code> comments and runs those commands in the file's directory. It's never run by <code>go build</code>. Typical generators: <code>stringer</code> (String methods for enums), <code>sqlc</code> (type-safe DB code from SQL), <code>mockgen</code>/<code>mockery</code> (mocks), <code>protoc-gen-go</code> (protobuf/gRPC), <code>oapi-codegen</code> (OpenAPI). Generated files carry a <code>// Code generated … DO NOT EDIT.</code> header and are usually committed.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Which linters would you set up for a new service?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>go vet</code> and <code>staticcheck</code> at least, usually through <code>golangci-lint</code> with errcheck and gosec, plus <code>govulncheck</code>.</p>
+    <p><code>gofmt</code>/<code>goimports</code> and <code>go vet</code> as a baseline, then golangci-lint with a curated set: staticcheck (bugs, simplifications, deprecations), errcheck (unchecked errors), gosec (security issues), revive or similar for style, plus bodyclose/sqlclosecheck for resource leaks. Pin the version (a go.mod <code>tool</code> directive or a fixed CI image), enable linters gradually, and fail CI on new issues. Add <code>govulncheck</code> for dependency vulnerabilities.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you pin developer tools like linters and generators?</summary><div class="answer">
+    <p><b>Short answer:</b> since Go 1.24, list them in go.mod with <code>go get -tool</code> and run them with <code>go tool name</code>.</p>
+    <p>Since Go 1.24, add them to go.mod with <code>go get -tool &lt;pkg&gt;@version</code>, which writes a <code>tool</code> line and records versions in go.sum. Run them with <code>go tool &lt;name&gt;</code>. Everyone (and CI) gets the same version, built from the module cache. Before 1.24 the convention was a <code>tools.go</code> file with blank imports behind a <code>//go:build tools</code> tag.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How does govulncheck differ from a typical dependency scanner?</summary><div class="answer">
+    <p><b>Short answer:</b> it only reports vulnerabilities in functions your code actually calls, not every vulnerable package in the dependency list.</p>
+    <p>Most scanners flag any dependency version with a known CVE. govulncheck uses the Go vulnerability database and call-graph analysis to report only vulnerabilities whose affected functions your code can actually reach, which cuts false positives dramatically. It can also scan built binaries. Run it in CI and on a schedule, since new vulnerabilities appear in old code.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What does a solid Go CI pipeline look like?</summary><div class="answer">
+    <p><b>Short answer:</b> check formatting, <code>go vet</code>, a linter, <code>go test -race</code>, <code>govulncheck</code>, that <code>go mod tidy</code> and <code>go generate</code> change nothing, then build.</p>
+    <p>In order, cheapest first: format check (<code>gofmt -l</code>), <code>go mod tidy -diff</code>, <code>go vet</code>, golangci-lint, a generated-code freshness check (<code>go generate</code> plus <code>git diff --exit-code</code>), <code>go test -race -shuffle=on ./...</code> with coverage reporting, integration tests with service containers behind a tag, <code>govulncheck</code>, then a reproducible build (<code>-trimpath</code>, version via <code>-ldflags "-X main.version=…"</code>, <code>CGO_ENABLED=0</code> for static binaries) and a container image. Cache the module and build caches between runs.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What information does a Go binary carry about how it was built?</summary><div class="answer">
+    <p><b>Short answer:</b> the Go version, the module path, every dependency version, build settings, and the version-control commit; read it with <code>go version -m</code>.</p>
+    <p>The Go version, main module path and version, every dependency module with version and checksum, and build settings (GOOS/GOARCH, tags, <code>-trimpath</code>, CGO, and VCS revision/time/modified when built inside a repo). See it with <code>go version -m ./bin/api</code> or at runtime with <code>debug.ReadBuildInfo()</code>. That's how govulncheck can scan binaries, and it's handy for a <code>/version</code> endpoint.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>gofmt</code> for layout, <code>go vet</code> for likely bugs, staticcheck/golangci-lint for more, govulncheck for dependencies.</li>
+    <li><code>go generate</code> runs <code>//go:generate</code> commands only when you ask. Commit the output and check in CI that it's up to date.</li>
+    <li><code>//go:build</code> tags and <code>_os_arch.go</code> file endings choose which files are built.</li>
+    <li>Pin tools in go.mod with <code>tool</code> (1.24+), and run them with <code>go tool</code>.</li>
+    <li><code>go mod tidy/why/graph</code>, <code>go doc</code> and <code>go version -m</code> answer most "what's going on?" questions.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

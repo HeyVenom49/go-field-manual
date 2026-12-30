@@ -1,0 +1,14 @@
+# Only what the build needs goes to Docker. Smaller context, faster builds,
+# and no secrets or history in the image by accident.
+.git
+.github
+.env
+*.env
+dukaan
+*.test
+*.out
+*.prof
+docs
+deploy
+compose.yaml
+Dockerfile

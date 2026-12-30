@@ -1,0 +1,1002 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Queues &amp; Messaging · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/queue-delivery.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="42-messaging">
+<main class="topic">
+<header>
+  <p class="kicker">Part 7, topic 42</p>
+  <h1>Queues &amp; Messaging</h1>
+  <p class="lede">Not everything should happen inside the HTTP request. Emails, receipts, image processing and updating other systems go through a <em>message broker</em> (a service that holds messages until a worker takes them). The user gets a fast response, and the work survives crashes and retries. The hard part is the delivery guarantees, and interviewers love asking about them.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Queues and streams</h3>
+  <table>
+    <tr><th></th><th>Queue (RabbitMQ, SQS, NATS JetStream work queues)</th><th>Log / stream (Kafka, Redis Streams, NATS JetStream)</th></tr>
+    <tr><td>Model</td><td>A message goes to <em>one</em> consumer, and is deleted once it's <em>acked</em> (acknowledged as done)</td><td>A log that's only ever added to. Each consumer remembers its own position (<em>offset</em>), and messages are kept for a set time</td></tr>
+    <tr><td>Replay</td><td>No: once acked, it's gone</td><td>Yes: move the offset back to process old messages again</td></tr>
+    <tr><td>Fan-out</td><td>Through exchanges or topics, with a copy per queue</td><td>Many consumer groups read the same log, each on its own</td></tr>
+    <tr><td>Ordering</td><td>Per queue, but retries and parallel consumers mix it up</td><td>Per partition (pick a key, such as the order ID, so related events stay in order)</td></tr>
+    <tr><td>Typical use</td><td>Background jobs, handing out tasks</td><td>Event streaming, analytics, event sourcing, change-data-capture</td></tr>
+  </table>
+
+  <h3>Delivery guarantees</h3>
+  <ul>
+    <li><strong>At-most-once:</strong> ack (or auto-delete) before doing the work. A crash loses the message. Fine for metric samples.</li>
+    <li><strong>At-least-once:</strong> ack <em>after</em> doing the work. A crash means the message is delivered again, so <strong>duplicates happen</strong>. This is the default for anything important.</li>
+    <li><strong>Exactly-once</strong> can't be achieved from end to end across a network. You get the same <em>effect</em> with at-least-once delivery plus <strong>idempotent consumers</strong> (doing a message twice has the same effect as once). Skip duplicates using a message or business key: a unique constraint, an "already processed" table, or <code>INSERT … ON CONFLICT DO NOTHING</code>.</li>
+  </ul>
+  <aside class="hook"><p>At-least-once delivery is a postman who rings again if nobody signed. You might get the same parcel twice, so the receiver keeps a list of parcel numbers already signed for (an idempotency key) and ignores repeats.</p><p><b>Remember:</b> Deliver at least once; make the receiver ignore duplicates.</p></aside>
+
+  <h3>Patterns you'll be asked about</h3>
+  <ul>
+    <li><strong>Retries with backoff</strong> (waiting longer each time), then a <strong>dead-letter queue</strong> (DLQ) after N tries, so one "poison" message doesn't block everything or loop forever. Alert when the DLQ grows, and provide a tool to replay it.</li>
+    <li><strong>Transactional outbox:</strong> write the business row and an <code>outbox</code> row in the same database transaction. A relay publishes outbox rows and marks them sent. This fixes the "dual write" problem (the database committed but publishing failed, or the other way round).</li>
+    <li><strong>Consumer groups:</strong> copies of a service share one subscription, so each message goes to just one of them. You scale by adding consumers (in Kafka, up to the number of partitions).</li>
+    <li><strong>Backpressure:</strong> limited buffers, prefetch limits and rate limits. When consumers can't keep up, slow the producers down or reject work. Never let a queue grow without limit.</li>
+  </ul>
+  <aside class="hook"><p>The outbox is the tray on the shop counter. The cashier puts the receipt request in the tray in the same motion as closing the sale (one transaction). A runner empties the tray later. If the runner trips, the slip is still in the tray; a sale can never happen without its slip.</p><p><b>Remember:</b> Write the event in the same transaction as the change; send it later.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> BullMQ (jobs stored in Redis), <code>amqplib</code> (RabbitMQ) and KafkaJS have Go versions like <code>rabbitmq/amqp091-go</code>, <code>segmentio/kafka-go</code> or <code>franz-go</code>, <code>nats.go</code>, and go-redis Streams. The ideas are identical. In Go, a consumer is usually a pool of goroutines reading from the client, with a context for shutting down (Topic 39).</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: ack, crash, redelivery, idempotency</h2>
+  <div class="anim" data-anim="queue-delivery" aria-label="Animation of at-least-once delivery: publish, deliver, ack, a crash before ack, redelivery and an idempotent duplicate"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Sending payment receipts reliably after checkout</h3>
+    <p>A shop sent receipt emails inside the checkout request. When the mail provider was slow, checkout took 8 seconds. When it was down, checkouts failed even though the payment had gone through. And a retry after a timeout once emailed a customer three times.</p>
+    <ul>
+      <li>Checkout writes the order and an <code>order.paid</code> outbox row in one transaction, then responds. A relay publishes outbox rows to the broker.</li>
+      <li>The receipt consumer (5 goroutines, prefetch 10) sends the email, records <code>receipt_sent(order_id)</code> with a unique key, then acks. A message delivered again hits the unique key, and is acked without emailing.</li>
+      <li>Failures are retried with growing waits (1s, 5s, 30s, 2m). After 5 tries the message goes to a DLQ, which alerts someone, and an admin tool can replay it.</li>
+      <li>Checkout p95 dropped from 1.9s to 180ms, and receipts survive mail-provider outages.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>At-least-once delivery, idempotency and a DLQ (a broker inside the program)</h3>
+  <figure class="code" data-src="42-messaging/broker/main.go"><pre><code class="language-go">// At-least-once delivery in miniature: messages stay &#34;in flight&#34; until the
+// consumer acks them. A consumer that crashes before acking gets the message
+// redelivered, so consumers must be idempotent. Messages that keep failing go
+// to a dead-letter queue instead of blocking the line.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+)
+
+type Message struct {
+	ID       string // idempotency key, set by the producer
+	Body     string
+	Attempts int
+}
+
+type Broker struct {
+	queue    []Message
+	inflight map[string]Message
+	dead     []Message
+	maxTries int
+}
+
+func NewBroker(maxTries int) *Broker {
+	return &amp;Broker{inflight: map[string]Message{}, maxTries: maxTries}
+}
+
+func (b *Broker) Publish(m Message) { b.queue = append(b.queue, m) }
+
+// Receive hands out the next message and remembers it until Ack.
+func (b *Broker) Receive() (Message, bool) {
+	if len(b.queue) == 0 {
+		return Message{}, false
+	}
+	m := b.queue[0]
+	b.queue = b.queue[1:]
+	m.Attempts++
+	b.inflight[m.ID] = m
+	return m, true
+}
+
+func (b *Broker) Ack(id string) { delete(b.inflight, id) }
+
+// Nack (or a visibility timeout expiring) puts the message back, or into the
+// dead-letter queue after too many attempts.
+func (b *Broker) Nack(id string) {
+	m := b.inflight[id]
+	delete(b.inflight, id)
+	if m.Attempts &gt;= b.maxTries {
+		b.dead = append(b.dead, m)
+		return
+	}
+	b.queue = append(b.queue, m)
+}
+
+// TimeoutAll simulates the broker noticing that consumers died.
+func (b *Broker) TimeoutAll() {
+	for id := range b.inflight {
+		b.Nack(id)
+	}
+}
+
+// --- an idempotent consumer: sends each receipt exactly once ---
+
+type ReceiptSender struct {
+	processed map[string]bool // in production: a DB table with a unique key
+	sent      int
+}
+
+var errMailDown = errors.New(&#34;mail provider returned 503&#34;)
+
+func (r *ReceiptSender) Handle(m Message, crashAfterSend bool, failing map[string]bool) error {
+	if r.processed[m.ID] {
+		fmt.Printf(&#34;  %s attempt %d: duplicate, already sent → ack, no second email\n&#34;, m.ID, m.Attempts)
+		return nil
+	}
+	if failing[m.ID] {
+		return errMailDown
+	}
+	r.sent++
+	fmt.Printf(&#34;  %s attempt %d: email sent (%s)\n&#34;, m.ID, m.Attempts, m.Body)
+	r.processed[m.ID] = true // recorded together with the send (same DB transaction)
+	if crashAfterSend {
+		return errors.New(&#34;crashed before ack&#34;) // work done and recorded, but the broker never heard
+	}
+	return nil
+}
+
+func main() {
+	b := NewBroker(3)
+	r := &amp;ReceiptSender{processed: map[string]bool{}}
+	b.Publish(Message{ID: &#34;order-A1&#34;, Body: &#34;receipt for ₹1499&#34;})
+	b.Publish(Message{ID: &#34;order-B2&#34;, Body: &#34;receipt for ₹249&#34;})
+	b.Publish(Message{ID: &#34;order-C3&#34;, Body: &#34;receipt for ₹99&#34;})
+
+	fmt.Println(&#34;round 1 (consumer crashes after sending A1&#39;s email):&#34;)
+	for {
+		m, ok := b.Receive()
+		if !ok {
+			break
+		}
+		err := r.Handle(m, m.ID == &#34;order-A1&#34; &amp;&amp; m.Attempts == 1, map[string]bool{&#34;order-C3&#34;: true})
+		switch {
+		case err == nil:
+			b.Ack(m.ID)
+		case err.Error() == &#34;crashed before ack&#34;:
+			fmt.Printf(&#34;  %s: %v\n&#34;, m.ID, err) // no Ack: the broker still thinks A1 is in flight
+		default:
+			fmt.Printf(&#34;  %s attempt %d: %v → nack, retry later\n&#34;, m.ID, m.Attempts, err)
+			b.Nack(m.ID)
+		}
+	}
+
+	fmt.Println(&#34;visibility timeout passes: unacked messages are redelivered&#34;)
+	b.TimeoutAll()
+	for {
+		m, ok := b.Receive()
+		if !ok {
+			break
+		}
+		if err := r.Handle(m, false, map[string]bool{&#34;order-C3&#34;: true}); err != nil {
+			fmt.Printf(&#34;  %s attempt %d: %v → nack\n&#34;, m.ID, m.Attempts, err)
+			b.Nack(m.ID)
+			continue
+		}
+		b.Ack(m.ID)
+	}
+	fmt.Printf(&#34;emails sent: %d, dead-lettered: %d (%s after %d attempts)\n&#34;, r.sent, len(b.dead), b.dead[0].ID, b.dead[0].Attempts)
+}
+</code></pre><pre class="output" data-run="42-messaging/broker">round 1 (consumer crashes after sending A1&#39;s email):
+  order-A1 attempt 1: email sent (receipt for ₹1499)
+  order-A1: crashed before ack
+  order-B2 attempt 1: email sent (receipt for ₹249)
+  order-C3 attempt 1: mail provider returned 503 → nack, retry later
+  order-C3 attempt 2: mail provider returned 503 → nack, retry later
+  order-C3 attempt 3: mail provider returned 503 → nack, retry later
+visibility timeout passes: unacked messages are redelivered
+  order-A1 attempt 2: duplicate, already sent → ack, no second email
+emails sent: 2, dead-lettered: 1 (order-C3 after 3 attempts)</pre></figure>
+
+  <h3>The transactional outbox</h3>
+  <figure class="code" data-src="42-messaging/outbox/main.go"><pre><code class="language-go">// The transactional outbox: write the business change AND the event in the
+// same database transaction, then a relay publishes events from the outbox
+// table. No more &#34;order saved but event lost&#34; (or &#34;event sent, order rolled
+// back&#34;). The demo&#39;s &#34;database&#34; is a mutex-protected struct.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;sync&#34;
+)
+
+type DB struct {
+	mu     sync.Mutex
+	orders map[string]int
+	outbox []OutboxRow
+}
+
+type OutboxRow struct {
+	ID        int
+	Topic     string
+	Payload   string
+	Published bool
+}
+
+// PlaceOrder: both inserts commit together, or neither does.
+func (db *DB) PlaceOrder(id string, total int, fail bool) error {
+	db.mu.Lock() // BEGIN
+	defer db.mu.Unlock()
+	if fail {
+		return errors.New(&#34;constraint violation&#34;) // ROLLBACK: no order, no event
+	}
+	db.orders[id] = total
+	db.outbox = append(db.outbox, OutboxRow{ID: len(db.outbox) + 1, Topic: &#34;order.placed&#34;, Payload: fmt.Sprintf(`{&#34;order_id&#34;:%q,&#34;total&#34;:%d}`, id, total)})
+	return nil // COMMIT
+}
+
+type Broker struct{ published []string }
+
+func (b *Broker) Publish(topic, payload string) error {
+	b.published = append(b.published, topic+&#34; &#34;+payload)
+	return nil
+}
+
+// Relay runs in the background (polling, or reading the DB&#39;s change stream).
+func (db *DB) Relay(b *Broker) int {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	n := 0
+	for i := range db.outbox {
+		row := &amp;db.outbox[i]
+		if row.Published {
+			continue
+		}
+		if err := b.Publish(row.Topic, row.Payload); err != nil {
+			break // retry on the next tick; order is preserved
+		}
+		row.Published = true // if we crash right here, the row is published again: at-least-once
+		n++
+	}
+	return n
+}
+
+func main() {
+	db := &amp;DB{orders: map[string]int{}}
+	b := &amp;Broker{}
+
+	fmt.Println(&#34;place A1:&#34;, db.PlaceOrder(&#34;A1&#34;, 149900, false))
+	fmt.Println(&#34;place B2:&#34;, db.PlaceOrder(&#34;B2&#34;, 0, true))
+	fmt.Println(&#34;place C3:&#34;, db.PlaceOrder(&#34;C3&#34;, 9900, false))
+	fmt.Printf(&#34;orders in DB: %d, outbox rows: %d\n&#34;, len(db.orders), len(db.outbox))
+
+	fmt.Println(&#34;relay published:&#34;, db.Relay(b))
+	fmt.Println(&#34;relay again (nothing new):&#34;, db.Relay(b))
+	for _, p := range b.published {
+		fmt.Println(&#34;  →&#34;, p)
+	}
+}
+</code></pre><pre class="output" data-run="42-messaging/outbox">place A1: &lt;nil&gt;
+place B2: constraint violation
+place C3: &lt;nil&gt;
+orders in DB: 2, outbox rows: 2
+relay published: 2
+relay again (nothing new): 0
+  → order.placed {&#34;order_id&#34;:&#34;A1&#34;,&#34;total&#34;:149900}
+  → order.placed {&#34;order_id&#34;:&#34;C3&#34;,&#34;total&#34;:9900}</pre></figure>
+  <p>The failed order B2 produced no event, because the event and the order share one transaction. With real Postgres, the relay usually runs <code>SELECT … FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED</code>, so several copies of the relay don't publish the same rows.</p>
+
+  <h3>Backpressure with a limited queue</h3>
+  <figure class="code" data-src="42-messaging/backpressure/main.go"><pre><code class="language-go">// Backpressure: a bounded buffer between a fast producer and a slow consumer.
+// When it&#39;s full you must choose: block the producer, drop, or reject (429).
+// An unbounded queue just moves the failure to &#34;out of memory&#34;.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+func main() {
+	jobs := make(chan int, 3) // bounded: at most 3 waiting jobs
+
+	accepted, rejected := 0, 0
+	for job := 1; job &lt;= 6; job++ { // a burst arrives while the worker is busy
+		select {
+		case jobs &lt;- job:
+			accepted++
+			fmt.Printf(&#34;job %d queued (%d/%d)\n&#34;, job, len(jobs), cap(jobs))
+		default:
+			rejected++
+			fmt.Printf(&#34;job %d rejected: queue full → HTTP 429, Retry-After: 1\n&#34;, job)
+		}
+	}
+
+	done := make(chan struct{})
+	go func() { // the worker catches up
+		for j := range jobs {
+			time.Sleep(10 * time.Millisecond)
+			fmt.Println(&#34;worker processed job&#34;, j)
+		}
+		close(done)
+	}()
+	close(jobs)
+	&lt;-done
+	fmt.Printf(&#34;accepted=%d rejected=%d\n&#34;, accepted, rejected)
+}
+</code></pre><pre class="output" data-run="42-messaging/backpressure">job 1 queued (1/3)
+job 2 queued (2/3)
+job 3 queued (3/3)
+job 4 rejected: queue full → HTTP 429, Retry-After: 1
+job 5 rejected: queue full → HTTP 429, Retry-After: 1
+job 6 rejected: queue full → HTTP 429, Retry-After: 1
+worker processed job 1
+worker processed job 2
+worker processed job 3
+accepted=3 rejected=3</pre></figure>
+
+  <h3>A Redis Streams consumer group (go-redis)</h3>
+  <figure class="code" data-src="ext/42-messaging/streams/main.go"><pre><code class="language-go">// Redis Streams with a consumer group: durable messages, several consumers
+// sharing the work, per-message acks, and recovering messages from a consumer
+// that crashed (XAUTOCLAIM).
+package main
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;log&#34;
+	&#34;os&#34;
+	&#34;time&#34;
+
+	&#34;github.com/redis/go-redis/v9&#34;
+)
+
+const stream, group = &#34;receipts&#34;, &#34;mailers&#34;
+
+func main() {
+	ctx := context.Background()
+	addr := os.Getenv(&#34;REDIS_ADDR&#34;)
+	if addr == &#34;&#34; {
+		addr = &#34;127.0.0.1:56379&#34;
+	}
+	rdb := redis.NewClient(&amp;redis.Options{Addr: addr})
+	defer rdb.Close()
+	rdb.Del(ctx, stream) // demo only: start empty
+
+	// Producer: XADD appends to the stream (IDs are timestamps, not printed).
+	for _, order := range []string{&#34;A1&#34;, &#34;B2&#34;, &#34;C3&#34;} {
+		rdb.XAdd(ctx, &amp;redis.XAddArgs{Stream: stream, Values: map[string]any{&#34;order_id&#34;: order}})
+	}
+	rdb.XGroupCreate(ctx, stream, group, &#34;0&#34;) // &#34;0&#34;: the group starts from the beginning
+	fmt.Println(&#34;stream length:&#34;, rdb.XLen(ctx, stream).Val())
+
+	// Consumer c1 reads two messages, handles A1, then &#34;crashes&#34; before acking B2.
+	res, err := rdb.XReadGroup(ctx, &amp;redis.XReadGroupArgs{
+		Group: group, Consumer: &#34;c1&#34;, Streams: []string{stream, &#34;&gt;&#34;}, Count: 2,
+	}).Result()
+	if err != nil {
+		log.Fatal(err)
+	}
+	msgs := res[0].Messages
+	fmt.Println(&#34;c1 received:&#34;, msgs[0].Values[&#34;order_id&#34;], msgs[1].Values[&#34;order_id&#34;])
+	rdb.XAck(ctx, stream, group, msgs[0].ID)
+	fmt.Println(&#34;c1 acked A1, then crashed while handling B2&#34;)
+
+	// Consumer c2 gets the next new message.
+	res, _ = rdb.XReadGroup(ctx, &amp;redis.XReadGroupArgs{
+		Group: group, Consumer: &#34;c2&#34;, Streams: []string{stream, &#34;&gt;&#34;}, Count: 10,
+	}).Result()
+	fmt.Println(&#34;c2 received:&#34;, res[0].Messages[0].Values[&#34;order_id&#34;])
+	rdb.XAck(ctx, stream, group, res[0].Messages[0].ID)
+
+	pending := rdb.XPending(ctx, stream, group).Val()
+	fmt.Printf(&#34;pending (delivered, not acked): %d, held by %v\n&#34;, pending.Count, pending.Consumers)
+
+	// After a minimum idle time, c2 claims messages c1 never acked.
+	time.Sleep(150 * time.Millisecond)
+	claimed, _, err := rdb.XAutoClaim(ctx, &amp;redis.XAutoClaimArgs{
+		Stream: stream, Group: group, Consumer: &#34;c2&#34;, MinIdle: 100 * time.Millisecond, Start: &#34;0&#34;,
+	}).Result()
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, m := range claimed {
+		fmt.Println(&#34;c2 claimed and handled:&#34;, m.Values[&#34;order_id&#34;], &#34;(handler must be idempotent: c1 may have half-done it)&#34;)
+		rdb.XAck(ctx, stream, group, m.ID)
+	}
+	fmt.Println(&#34;pending now:&#34;, rdb.XPending(ctx, stream, group).Val().Count)
+}
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ go run ./42-messaging/streams      # output from a real run against redis:7-alpine in Docker
+stream length: 3
+c1 received: A1 B2
+c1 acked A1, then crashed while handling B2
+c2 received: C3
+pending (delivered, not acked): 1, held by map[c1:1]
+c2 claimed and handled: B2 (handler must be idempotent: c1 may have half-done it)
+pending now: 0</code></pre></figure>
+  <p>The same ideas have different names elsewhere. Kafka has consumer groups, offsets and partitions. RabbitMQ has queues, acks, prefetch and dead-letter exchanges. NATS JetStream has streams, durable consumers and <code>AckWait</code>. SQS has visibility timeouts and redrive policies.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Acking before doing the work</strong><p>Auto-ack, or acking first, means a crash quietly loses the message. Ack after the work (and its "already processed" record) is committed.</p></div>
+  <div class="gotcha"><strong>Consumers that can't handle duplicates</strong><p>"Charge the card" or "send the email" runs twice when a message is delivered again. Every at-least-once consumer needs a key to skip duplicates, so design for them from day one.</p></div>
+  <div class="gotcha"><strong>Publishing inside the database transaction, or right after it</strong><p>Publish and then crash before the commit, and you have an event for an order that doesn't exist. Commit and then crash before publishing, and the event is lost. Use the outbox.</p></div>
+  <div class="gotcha"><strong>Poison messages</strong><p>One broken message retried forever blocks a partition or burns CPU. Limit the tries, and send it to the dead-letter queue.</p></div>
+  <div class="gotcha"><strong>Assuming everything stays in order</strong><p>Parallel consumers and retries reorder messages. If order matters for each entity, partition by that key and handle each partition one message at a time, or make handlers cope with events arriving out of order (using version numbers).</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Email the customer a receipt after they pay. The trap: if the shop sends the email inside checkout and then crashes, or commits the order and then fails to send, receipts get lost or doubled. The fix is a transactional outbox: marking an order paid also writes an outbox row in the same transaction, and a worker sends the emails later.</p>
+  <ol class="build-files">
+    <li>The shared rules first. Add <code>internal/storetest/outbox.go</code>: paying an order adds exactly one outbox row, a row that was sent never comes back, and a failed send is tried again:
+      <figure class="code" data-src="shop/part-07/internal/storetest/outbox.go"><pre><code class="language-go">package storetest
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/auth&#34;
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/order&#34;
+	&#34;github.com/you/dukaan/receipt&#34;
+)
+
+// OutboxStore is a store with an outbox and user accounts (the outbox
+// message carries the customer&#39;s email).
+type OutboxStore interface {
+	checkout.Store
+	auth.Users
+	receipt.Outbox
+}
+
+// RunOutbox checks that marking an order paid queues exactly one
+// &#34;order.paid&#34; message, in the same step, and that a message comes back
+// until it&#39;s handled.
+func RunOutbox(t *testing.T, newStore func(t *testing.T, seed ...catalog.Product) OutboxStore) {
+	ctx := context.Background()
+	setup := func(t *testing.T) OutboxStore {
+		s := newStore(t, tea)
+		if err := s.CreateUser(ctx, auth.User{ID: &#34;cust_1&#34;, Email: &#34;asha@example.com&#34;, PasswordHash: &#34;x&#34;}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PlaceOrder(ctx, newOrder(&#34;ord_1&#34;, order.Line{SKU: &#34;TEA-01&#34;, Qty: 1, Price: 25000})); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	collect := func(t *testing.T, s OutboxStore, result error) []receipt.Message {
+		var got []receipt.Message
+		if _, err := s.ProcessOutbox(ctx, 10, func(_ context.Context, m receipt.Message) error {
+			got = append(got, m)
+			return result
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	t.Run(&#34;PaidQueuesOneMessage&#34;, func(t *testing.T) {
+		s := setup(t)
+		if got := collect(t, s, nil); len(got) != 0 {
+			t.Fatalf(&#34;pending order queued %d messages, want 0&#34;, len(got))
+		}
+		if err := s.SetStatus(ctx, &#34;ord_1&#34;, order.Paid); err != nil {
+			t.Fatal(err)
+		}
+		got := collect(t, s, nil)
+		if len(got) != 1 || got[0].OrderID != &#34;ord_1&#34; || got[0].To != &#34;asha@example.com&#34; {
+			t.Fatalf(&#34;messages = %+v, want one for ord_1 to asha&#34;, got)
+		}
+		if again := collect(t, s, nil); len(again) != 0 {
+			t.Errorf(&#34;a handled message came back: %+v&#34;, again)
+		}
+	})
+
+	t.Run(&#34;FailedMessageComesBack&#34;, func(t *testing.T) {
+		s := setup(t)
+		s.SetStatus(ctx, &#34;ord_1&#34;, order.Paid)
+		if got := collect(t, s, errors.New(&#34;mail server down&#34;)); len(got) != 1 {
+			t.Fatalf(&#34;first try saw %d messages&#34;, len(got))
+		}
+		if got := collect(t, s, nil); len(got) != 1 {
+			t.Errorf(&#34;after a failure, the message must come back: got %d&#34;, len(got))
+		}
+	})
+
+	t.Run(&#34;CancelledQueuesNothing&#34;, func(t *testing.T) {
+		s := setup(t)
+		s.SetStatus(ctx, &#34;ord_1&#34;, order.Cancelled)
+		if got := collect(t, s, nil); len(got) != 0 {
+			t.Errorf(&#34;cancelled order queued %+v&#34;, got)
+		}
+	})
+}
+</code></pre></figure></li>
+    <li>Memory store: add <code>memstore/outbox.go</code>, the <code>outbox</code> field, and one block in <code>SetStatus</code> that writes the row under the same lock as the status change:
+      <figure class="code" data-src="shop/part-07/memstore/outbox.go"><pre><code class="language-go">package memstore
+
+import (
+	&#34;context&#34;
+
+	&#34;github.com/you/dukaan/receipt&#34;
+)
+
+type outboxRow struct {
+	id      int64
+	orderID string
+	sent    bool
+	claimed bool // a worker has it right now
+}
+
+// ProcessOutbox hands unsent messages to fn. The lock isn&#39;t held while fn
+// runs (it sends email, which is slow); claimed stops two workers taking
+// the same message meanwhile.
+func (s *Store) ProcessOutbox(ctx context.Context, limit int, fn func(context.Context, receipt.Message) error) (int, error) {
+	s.mu.Lock()
+	var batch []receipt.Message
+	var custs []string
+	for i := range s.outbox {
+		r := &amp;s.outbox[i]
+		if r.sent || r.claimed || len(batch) == limit {
+			continue
+		}
+		r.claimed = true
+		batch = append(batch, receipt.Message{ID: r.id, OrderID: r.orderID})
+		custs = append(custs, s.orders[r.orderID].CustomerID)
+	}
+	s.mu.Unlock()
+
+	done := 0
+	for i, m := range batch {
+		m.To = s.emailOf(custs[i])
+		err := fn(ctx, m)
+		s.mu.Lock()
+		r := &amp;s.outbox[m.ID-1]
+		r.claimed = false
+		if err == nil {
+			r.sent = true
+			done++
+		}
+		s.mu.Unlock()
+	}
+	return done, nil
+}
+
+// emailOf finds a user&#39;s email by ID, or &#34;&#34; if there&#39;s no such user.
+func (s *Store) emailOf(userID string) string {
+	s.u.mu.Lock()
+	defer s.u.mu.Unlock()
+	for _, u := range s.u.byEmail {
+		if u.ID == userID {
+			return u.Email
+		}
+	}
+	return &#34;&#34;
+}
+</code></pre></figure>
+      <figure class="code" data-in="shop/part-07/memstore/memstore.go"><pre><code class="language-go">	u        users // accounts and sessions (users.go)
+	outbox   []outboxRow
+// ...
+	if o.Status == order.Cancelled {
+		return errors.New(&quot;set status: order is already cancelled&quot;)
+	}
+	if st == order.Paid {
+		s.outbox = append(s.outbox, outboxRow{id: int64(len(s.outbox) + 1), orderID: id}) // same lock as the status change
+	}
+	if st == order.Cancelled {
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/memstore/outbox_contract_test.go"><pre><code class="language-go">package memstore
+
+import (
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/internal/storetest&#34;
+)
+
+func TestOutboxContract(t *testing.T) {
+	storetest.RunOutbox(t, func(t *testing.T, seed ...catalog.Product) storetest.OutboxStore { return New(seed...) })
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/memstore" data-test-run="TestOutboxContract">=== RUN   TestOutboxContract
+=== RUN   TestOutboxContract/PaidQueuesOneMessage
+=== RUN   TestOutboxContract/FailedMessageComesBack
+=== RUN   TestOutboxContract/CancelledQueuesNothing
+--- PASS: TestOutboxContract
+    --- PASS: TestOutboxContract/PaidQueuesOneMessage
+    --- PASS: TestOutboxContract/FailedMessageComesBack
+    --- PASS: TestOutboxContract/CancelledQueuesNothing
+PASS
+ok  	github.com/you/dukaan/memstore</pre></figure></li>
+    <li>Postgres: add <code>pgstore/migrations/003_outbox.sql</code> and <code>pgstore/outbox.go</code>. <code>FOR UPDATE SKIP LOCKED</code> lets several workers share the outbox: each grabs rows nobody else holds, without waiting:
+      <figure class="code" data-src="shop/part-07/pgstore/migrations/003_outbox.sql"><pre><code class="language-sql">-- Events written in the same transaction as the change they describe.
+-- A worker reads unsent rows, does the work (sends the receipt), and
+-- sets sent_at. attempts stops a message that always fails from being
+-- retried forever.
+CREATE TABLE outbox (
+    id         bigserial PRIMARY KEY,
+    topic      text NOT NULL,
+    order_id   text NOT NULL REFERENCES orders (id),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    sent_at    timestamptz,
+    attempts   integer NOT NULL DEFAULT 0
+);
+
+-- Workers only ever look for unsent rows, oldest first.
+CREATE INDEX outbox_unsent ON outbox (id) WHERE sent_at IS NULL;
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/pgstore/outbox.go"><pre><code class="language-go">package pgstore
+
+import (
+	&#34;context&#34;
+
+	&#34;github.com/jackc/pgx/v5&#34;
+
+	&#34;github.com/you/dukaan/receipt&#34;
+)
+
+// maxAttempts is how often a message is tried before it&#39;s left for a
+// person to look at.
+const maxAttempts = 10
+
+// ProcessOutbox claims up to limit unsent messages and hands them to fn,
+// all inside one transaction.
+//
+// FOR UPDATE SKIP LOCKED is what lets several copies of the shop run
+// workers at once: each locks the rows it takes, and the others skip
+// those rows instead of waiting for them. If a worker crashes mid-batch,
+// its transaction rolls back, the locks go, and the rows are unsent again.
+func (s *Store) ProcessOutbox(ctx context.Context, limit int, fn func(context.Context, receipt.Message) error) (int, error) {
+	done := 0
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT ob.id, ob.order_id, coalesce(u.email, &#39;&#39;)
+			FROM outbox ob
+			JOIN orders o ON o.id = ob.order_id
+			LEFT JOIN users u ON u.id = o.customer_id
+			WHERE ob.sent_at IS NULL AND ob.attempts &lt; $1
+			ORDER BY ob.id LIMIT $2
+			FOR UPDATE OF ob SKIP LOCKED`, maxAttempts, limit)
+		if err != nil {
+			return err
+		}
+		batch, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (receipt.Message, error) {
+			var m receipt.Message
+			err := r.Scan(&amp;m.ID, &amp;m.OrderID, &amp;m.To)
+			return m, err
+		})
+		if err != nil {
+			return err
+		}
+		for _, m := range batch {
+			q := &#34;UPDATE outbox SET attempts = attempts + 1 WHERE id = $1&#34;
+			if fn(ctx, m) == nil {
+				q = &#34;UPDATE outbox SET sent_at = now() WHERE id = $1&#34;
+				done++
+			}
+			if _, err := tx.Exec(ctx, q, m.ID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return done, nil
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/pgstore/outbox_contract_test.go"><pre><code class="language-go">package pgstore
+
+import (
+	&#34;context&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/internal/storetest&#34;
+)
+
+func TestOutboxContract(t *testing.T) {
+	storetest.RunOutbox(t, func(t *testing.T, seed ...catalog.Product) storetest.OutboxStore {
+		s := New(testPool(t))
+		for _, p := range seed {
+			if err := s.UpsertProduct(context.Background(), p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return s
+	})
+}
+</code></pre></figure></li>
+    <li>In <code>SetStatus</code> in <code>pgstore/pgstore.go</code>, insert the outbox row inside the same transaction, just before the status update:
+      <figure class="code" data-in="shop/part-07/pgstore/pgstore.go"><pre><code class="language-go">			for _, b := range give { // SKU order again, same as PlaceOrder
+				if _, err := tx.Exec(ctx, &quot;UPDATE products SET stock = stock + $2 WHERE sku = $1&quot;, b.sku, b.qty); err != nil {
+					return err
+				}
+			}
+		}
+		if st == order.Paid { // the receipt&#x27;s event, in the same transaction (Topic 42)
+			if _, err := tx.Exec(ctx, &quot;INSERT INTO outbox (topic, order_id) VALUES (&#x27;order.paid&#x27;, $1)&quot;, id); err != nil {
+				return err
+			}
+		}
+		_, err = tx.Exec(ctx, &quot;UPDATE orders SET status = $2, updated_at = now() WHERE id = $1&quot;, id, st)
+</code></pre></figure></li>
+    <li>A worker that crashes after sending but before marking the row sent will send again. Email providers solve this with an idempotency key; give the fake mailer the same ability in <code>receipt/fakemail/fakemail.go</code>:
+      <figure class="code" data-in="shop/part-07/receipt/fakemail/fakemail.go"><pre><code class="language-go">	sent []Email
+	keys map[string]bool // keys SendOnce has seen
+}
+// ...
+// SendOnce sends unless this key was sent before, the way an email
+// provider&#x27;s idempotency key works.
+func (m *Mailer) SendOnce(ctx context.Context, key, to, subject, body string) error {
+	m.mu.Lock()
+	seen := m.keys[key]
+	m.mu.Unlock()
+	if seen {
+		return nil
+	}
+	if err := m.Send(ctx, to, subject, body); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.keys == nil {
+		m.keys = map[string]bool{}
+	}
+	m.keys[key] = true
+	return nil
+}
+</code></pre></figure></li>
+    <li>Add the worker in <code>receipt/outbox.go</code>. <code>Once</code> sends everything waiting; <code>Run</code> calls it on a timer until its context is cancelled. Add <code>receipt/logmailer.go</code> too: until the shop has a real email provider, receipts go to the log:
+      <figure class="code" data-src="shop/part-07/receipt/outbox.go"><pre><code class="language-go">package receipt
+
+import (
+	&#34;context&#34;
+	&#34;log/slog&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/internal/safe&#34;
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// Message is one &#34;order.paid&#34; event waiting in the outbox.
+type Message struct {
+	ID      int64
+	OrderID string
+	To      string // the customer&#39;s email; &#34;&#34; if they have no account
+}
+
+// Outbox is where the store keeps events written in the same transaction
+// as the order change. If the order is saved, so is its event, and if a
+// crash loses one, it loses both. There&#39;s no &#34;paid but no receipt&#34;.
+type Outbox interface {
+	// ProcessOutbox hands up to limit unsent messages to fn, one at a
+	// time. A message is marked sent only if fn returns nil; otherwise
+	// it comes round again later. It returns how many were marked sent.
+	ProcessOutbox(ctx context.Context, limit int, fn func(context.Context, Message) error) (int, error)
+}
+
+// OnceMailer is a mailer that sends each key at most once, like an email
+// provider&#39;s idempotency key. The outbox delivers &#34;at least once&#34;: after
+// a crash a message comes again, and the key stops a second email.
+type OnceMailer interface {
+	SendOnce(ctx context.Context, key, to, subject, body string) error
+}
+
+// OrderGetter reads an order, to render its receipt.
+type OrderGetter interface {
+	GetOrder(ctx context.Context, id string) (order.Order, error)
+}
+
+// Worker sends the receipts waiting in the outbox.
+type Worker struct {
+	Outbox Outbox
+	Orders OrderGetter
+	Mailer Mailer
+	Log    *slog.Logger
+	Every  time.Duration // how often to look; zero means 2s
+}
+
+// Once handles one batch and returns how many receipts went out.
+func (w *Worker) Once(ctx context.Context) (int, error) {
+	return w.Outbox.ProcessOutbox(ctx, 20, func(ctx context.Context, m Message) error {
+		if m.To == &#34;&#34; {
+			return nil // nobody to email: done
+		}
+		o, err := w.Orders.GetOrder(ctx, m.OrderID)
+		if err != nil {
+			return err
+		}
+		j := Job{To: m.To, Order: o}
+		if om, ok := w.Mailer.(OnceMailer); ok {
+			return om.SendOnce(ctx, &#34;receipt:&#34;+o.ID, j.To, j.Subject(), j.Body())
+		}
+		return w.Mailer.Send(ctx, j.To, j.Subject(), j.Body())
+	})
+}
+
+// Run calls Once every few seconds until ctx is cancelled.
+func (w *Worker) Run(ctx context.Context) {
+	every := w.Every
+	if every &lt;= 0 {
+		every = 2 * time.Second
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		err := safe.Do(func() error { // a panic in one batch can&#39;t stop receipts for good
+			_, err := w.Once(ctx)
+			return err
+		})
+		if err != nil &amp;&amp; ctx.Err() == nil {
+			w.Log.Error(&#34;outbox&#34;, &#34;err&#34;, err)
+		}
+		select {
+		case &lt;-ctx.Done():
+			return
+		case &lt;-t.C:
+		}
+	}
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/receipt/logmailer.go"><pre><code class="language-go">package receipt
+
+import (
+	&#34;context&#34;
+	&#34;log/slog&#34;
+)
+
+// LogMailer &#34;sends&#34; email by logging it. The shop uses it until a real
+// email provider is set up; it implements Mailer like a real one would.
+type LogMailer struct{ Log *slog.Logger }
+
+func (m LogMailer) Send(ctx context.Context, to, subject, body string) error {
+	m.Log.InfoContext(ctx, &#34;email&#34;, &#34;to&#34;, to, &#34;subject&#34;, subject)
+	return nil
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/receipt/outbox_test.go"><pre><code class="language-go">package receipt_test
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;log/slog&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/auth&#34;
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/memstore&#34;
+	&#34;github.com/you/dukaan/order&#34;
+	&#34;github.com/you/dukaan/receipt&#34;
+	&#34;github.com/you/dukaan/receipt/fakemail&#34;
+)
+
+// crashAfterSend sends the email, then fails as if the worker died
+// before it could mark the message as sent.
+type crashAfterSend struct{ *fakemail.Mailer }
+
+func (c crashAfterSend) SendOnce(ctx context.Context, key, to, subject, body string) error {
+	c.Mailer.SendOnce(ctx, key, to, subject, body)
+	return errors.New(&#34;worker crashed&#34;)
+}
+
+func TestOutboxSendsOnce(t *testing.T) {
+	ctx := context.Background()
+	store := memstore.New(catalog.Product{SKU: &#34;TEA-01&#34;, Price: 25000, Stock: 5})
+	store.CreateUser(ctx, auth.User{ID: &#34;cust_1&#34;, Email: &#34;asha@example.com&#34;, PasswordHash: &#34;x&#34;})
+	o := order.Order{ID: &#34;ord_1&#34;, CustomerID: &#34;cust_1&#34;, Status: order.Pending, Lines: []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 2, Price: 25000}}}
+	o.Total = o.Sum()
+	store.PlaceOrder(ctx, o)
+	store.SetStatus(ctx, &#34;ord_1&#34;, order.Paid)
+
+	mail := &amp;fakemail.Mailer{}
+	log := slog.New(slog.DiscardHandler)
+	crashy := &amp;receipt.Worker{Outbox: store, Orders: store, Mailer: crashAfterSend{mail}, Log: log}
+	if n, _ := crashy.Once(ctx); n != 0 {
+		t.Fatalf(&#34;crashed worker marked %d as sent&#34;, n)
+	}
+	// A new worker starts: the message is delivered again (&#34;at least once&#34;)...
+	w := &amp;receipt.Worker{Outbox: store, Orders: store, Mailer: mail, Log: log}
+	if n, err := w.Once(ctx); n != 1 || err != nil {
+		t.Fatalf(&#34;redelivery: sent %d, err %v&#34;, n, err)
+	}
+	// ...but the mailer remembers the order ID, so the customer gets one email.
+	sent := mail.Sent()
+	if len(sent) != 1 || sent[0].To != &#34;asha@example.com&#34; || sent[0].Subject != &#34;Your dukaan order ord_1&#34; {
+		t.Fatalf(&#34;sent = %+v, want exactly one receipt to asha&#34;, sent)
+	}
+	if n, _ := w.Once(ctx); n != 0 {
+		t.Errorf(&#34;a sent message was processed again (%d)&#34;, n)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/receipt" data-test-run="TestOutboxSendsOnce">=== RUN   TestOutboxSendsOnce
+--- PASS: TestOutboxSendsOnce
+PASS
+ok  	github.com/you/dukaan/receipt</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-07</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>Why use a message queue instead of calling the other service directly?</summary><div class="answer">
+    <p><b>Short answer:</b> so the user gets a fast response, the work survives crashes and outages, and spikes are smoothed out instead of overloading the other service.</p>
+    <p>Decoupling and resilience: the producer responds immediately while slow work happens asynchronously, a consumer outage doesn't fail the producer (messages wait), traffic spikes are absorbed by the queue and processed at the consumers' pace, retries are handled systematically, and several consumers can react to one event. The costs are eventual consistency, extra infrastructure, and harder debugging (tracing across async hops).</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What do at-most-once, at-least-once and exactly-once mean?</summary><div class="answer">
+    <p><b>Short answer:</b> at-most-once can lose messages, at-least-once can deliver duplicates, and exactly-once is really at-least-once plus consumers that ignore duplicates.</p>
+    <p>At-most-once: each message is processed zero or one times, so it can be lost (ack before processing). At-least-once: processed one or more times, never lost but possibly duplicated (ack after processing). Exactly-once: processed precisely once, which isn't achievable end to end over unreliable networks. Systems approximate it with at-least-once delivery plus idempotent processing, or transactional features within one system (like Kafka's transactions).</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is a dead-letter queue?</summary><div class="answer">
+    <p><b>Short answer:</b> a separate queue where messages go after failing too many times, so they stop blocking others and can be looked at and replayed.</p>
+    <p>A separate queue where messages go after failing a set number of attempts (or expiring). It keeps poison messages from blocking or looping forever while preserving them for inspection. Teams alert on DLQ depth, fix the bug or data, and replay messages from the DLQ back to the main queue.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you make a consumer idempotent?</summary><div class="answer">
+    <p><b>Short answer:</b> record each message's ID or business key with a unique constraint, in the same transaction as the work, and skip keys you've already seen.</p>
+    <p>Give every message a stable unique key (event ID or business key like order ID plus event type). In the same transaction as the side effect, record the key with a unique constraint (<code>INSERT INTO processed(key) … ON CONFLICT DO NOTHING</code>), and if it already exists, skip the work and ack. Or make the operation naturally idempotent (an upsert, setting status to "paid" rather than incrementing). For external side effects (payments, emails), pass the key to the provider as an idempotency key.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Explain the transactional outbox pattern.</summary><div class="answer">
+    <p><b>Short answer:</b> save the business change and the event in one database transaction, and let a separate relay publish the event afterwards.</p>
+    <p>It solves the dual-write problem: you can't atomically commit a DB transaction and publish to a broker. So, in the same DB transaction as the business change, insert an event row into an <code>outbox</code> table. A separate relay (a polling loop or change-data-capture like Debezium) reads unpublished rows, publishes them, and marks them published. Events are never lost or invented, but they can be published more than once (a crash between publish and mark), so consumers must be idempotent.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Kafka vs RabbitMQ: what's the difference?</summary><div class="answer">
+    <p><b>Short answer:</b> Kafka is a log you can replay, kept for a set time, ordered per partition; RabbitMQ is a queue that routes messages and deletes them once acked.</p>
+    <p>RabbitMQ is a traditional broker. It routes messages through exchanges to queues, deletes them after ack, supports per-message acks, priorities, TTLs and flexible routing, and is great for task distribution. Kafka is a distributed, partitioned, replicated log. Messages persist for a retention period, consumers track offsets and can replay, ordering holds per partition, and throughput is very high. It's great for event streaming and multiple independent consumers. NATS JetStream and Redis Streams sit in between with lighter operations.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do retries with backoff work for consumers?</summary><div class="answer">
+    <p><b>Short answer:</b> on failure the message is tried again after waits that grow each time (with some randomness), and goes to a dead-letter queue after N tries.</p>
+    <p>On a transient failure, don't ack. Requeue with a delay that grows exponentially (with jitter so retries don't synchronize), using broker features (delayed or retry queues, SQS visibility timeout, JetStream <code>BackOff</code>) or a retry topic. Distinguish transient errors (timeouts, 503s), which you retry, from permanent ones (validation errors), which go straight to the DLQ. Cap attempts and make sure retries don't hold up ordered partitions longer than acceptable.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you preserve ordering while scaling consumers?</summary><div class="answer">
+    <p><b>Short answer:</b> partition by the entity's key, so each entity's messages go to one consumer, and add partitions to scale.</p>
+    <p>Order only within a key: partition by the entity ID (Kafka partition key, Redis Streams per-entity streams, RabbitMQ consistent-hash exchange) so all events for one order go to one partition, processed sequentially by one consumer, while different partitions run in parallel. In Go, a consumer can fan out by key to per-key goroutines or workers with hash routing. Retries need care, since retrying in place blocks the partition and moving to a retry topic reorders. Version numbers on events let handlers ignore stale updates.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you structure a robust consumer in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> a pool of goroutines reading with a context, a limit on messages in flight, idempotent handlers, ack after success, retries, a DLQ, and graceful shutdown.</p>
+    <p>A root context cancelled on SIGTERM. A fetch loop that pulls batches (bounded prefetch for backpressure) and dispatches to a fixed worker pool or per-partition goroutines. Each handler gets a per-message context with a timeout, does idempotent work, then acks, or nacks with backoff, or dead-letters on permanent errors. Panics are recovered per message. Metrics cover lag, processing time, failures and DLQ count, and traces propagate from message headers. On shutdown: stop fetching, let in-flight messages finish within a deadline, commit offsets or acks, then close the connection.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What is consumer lag, and what do you do when it grows?</summary><div class="answer">
+    <p><b>Short answer:</b> how far behind consumers are; when it grows, find out why (slow handlers, errors, a spike) and fix it, or add consumers or partitions.</p>
+    <p>Lag is how far consumers are behind producers (messages or time between the newest offset and the committed offset). Growing lag means consumption is slower than production. Find out why: a slow downstream (DB or API), poison messages retrying, too few consumers or partitions, GC or CPU limits. Fixes: scale consumers (up to the partition count), batch writes, optimize handlers, add partitions for future parallelism, or shed or defer low-priority work. Alert on lag in time, not just count.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Queues hand out tasks (deleted on ack). Streams are logs you can replay, with offsets and partitions.</li>
+    <li>At-least-once plus consumers that skip duplicates is the practical "exactly once".</li>
+    <li>Ack after success. Retry with growing waits, then dead-letter. Alert on the DLQ.</li>
+    <li>Use the transactional outbox for reliable "save and publish".</li>
+    <li>Limited buffers and backpressure, and order per key through partitions.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

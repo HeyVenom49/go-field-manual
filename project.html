@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your project: the dukaan shop · Go Field Manual</title>
+<meta name="description" content="The online shop backend you build across the guide: what it does, how it fits together, every checkpoint, what each topic adds, and how to explain it in an interview.">
+<link rel="stylesheet" href="assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="assets/js/nav-data.js"></script>
+<script defer src="assets/js/search-index.js"></script>
+<script defer src="assets/js/highlight.js"></script>
+<script defer src="assets/js/search.js"></script>
+<script defer src="assets/js/core.js"></script>
+</head>
+<body data-page="project">
+<main class="topic project">
+  <header>
+    <h1>Your project: dukaan</h1>
+    <p class="lede">Follow the "Build it" step at the end of each topic and you finish the guide with this: the backend of an online shop, written the way a production team would write it. It's tested against real databases, observable, and ready for Docker and Kubernetes. It's a project you can put on GitHub and talk about for an hour in an interview.</p>
+  </header>
+
+  <section id="what">
+    <h2>What it does</h2>
+    <ul>
+      <li><b>Customers</b> browse products, sign up, log in and place orders. An order reserves stock and takes payment in one go; if the payment fails, the stock goes back.</li>
+      <li><b>It never oversells.</b> Two people can't buy the last item, even at the same moment, and a retried request can't order twice.</li>
+      <li><b>Receipts</b> go out by email from a background worker, even if the shop restarts halfway.</li>
+      <li><b>Admins</b> add and change products over the API. The <b>owner</b> has a command-line tool for migrations, admin accounts and CSV import/export.</li>
+      <li><b>Operations</b>: JSON logs with request IDs, Prometheus metrics, health checks, graceful shutdown, a Docker image, CI and Kubernetes manifests.</li>
+    </ul>
+  </section>
+
+  <section id="architecture">
+    <h2>How it fits together</h2>
+    <p>Two programs share one codebase: <code>dukaan</code>, the shop, and <code>dukaanctl</code>, the owner's tool. In the middle sit the core packages, which know nothing about HTTP or SQL. Everything that talks to the outside world is a small adapter around them, so you can test the core without a network and swap the memory store for Postgres without touching checkout.</p>
+    <figure class="arch">
+    <svg viewBox="0 0 880 600" role="img" aria-labelledby="arch-t arch-d">
+      <title id="arch-t">dukaan architecture</title>
+      <desc id="arch-d">Customers call the httpapi package inside cmd/dukaan; Prometheus scrapes its metrics; the shop owner uses cmd/dukaanctl. Handlers call the core packages (checkout, catalog, order, money, auth, payment), which use the stores (pgstore or memstore) through one interface. Product reads go through a Redis cache. Postgres holds everything durable.</desc>
+      <defs>
+        <marker id="arch-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+        </marker>
+        </defs>
+      <rect class="bg" width="880" height="600"/>
+
+      <!-- who calls the shop -->
+      <rect class="actor" x="40" y="20" width="220" height="52" rx="3"/>
+      <text class="head" x="150" y="44" text-anchor="middle">Customers and apps</text>
+      <text class="small" x="150" y="62" text-anchor="middle">HTTPS, JSON, :8080</text>
+      <rect class="actor" x="340" y="20" width="220" height="52" rx="3"/>
+      <text class="head" x="450" y="44" text-anchor="middle">Prometheus</text>
+      <text class="small" x="450" y="62" text-anchor="middle">scrapes :9090</text>
+      <rect class="actor" x="640" y="20" width="220" height="52" rx="3"/>
+      <text class="head" x="750" y="44" text-anchor="middle">Shop owner</text>
+      <text class="small" x="750" y="62" text-anchor="middle">a terminal</text>
+
+      <!-- the shop program -->
+      <rect class="group" x="12" y="92" width="578" height="262" rx="4"/>
+      <text class="head" x="24" y="110">cmd/dukaan</text>
+      <text class="small" x="170" y="110">main: wiring, config, shutdown</text>
+
+      <rect class="box" x="40" y="120" width="220" height="92" rx="3"/>
+      <text class="head" x="54" y="142">httpapi</text>
+      <text class="small" x="54" y="162">request ID, logs, recover</text>
+      <text class="small" x="54" y="178">login limit, CSRF, headers</text>
+      <text class="small" x="54" y="194">a handler for each route</text>
+
+      <rect class="box" x="340" y="120" width="220" height="40" rx="3"/>
+      <text x="354" y="145">obs <tspan class="small">metrics on :9090</tspan></text>
+      <rect class="box" x="340" y="172" width="220" height="40" rx="3"/>
+      <text x="354" y="197">receipt <tspan class="small">outbox → email</tspan></text>
+
+      <!-- the admin tool -->
+      <rect class="box" x="640" y="120" width="220" height="92" rx="3"/>
+      <text class="head" x="654" y="142">cmd/dukaanctl</text>
+      <text class="small" x="654" y="162">migrate</text>
+      <text class="small" x="654" y="178">users promote</text>
+      <text class="small" x="654" y="194">products import, export</text>
+
+      <!-- the core: no HTTP, no SQL -->
+      <rect class="core" x="28" y="232" width="546" height="110" rx="4"/>
+      <text class="small accent" x="562" y="250" text-anchor="end">core: no HTTP, no SQL</text>
+      <rect class="pkg" x="40" y="260" width="160" height="32" rx="3"/><text x="120" y="281" text-anchor="middle">checkout</text>
+      <rect class="pkg" x="214" y="260" width="160" height="32" rx="3"/><text x="294" y="281" text-anchor="middle">catalog</text>
+      <rect class="pkg" x="388" y="260" width="160" height="32" rx="3"/><text x="468" y="281" text-anchor="middle">order</text>
+      <rect class="pkg" x="40" y="300" width="160" height="32" rx="3"/><text x="120" y="321" text-anchor="middle">money</text>
+      <rect class="pkg" x="214" y="300" width="160" height="32" rx="3"/><text x="294" y="321" text-anchor="middle">auth</text>
+      <rect class="pkg" x="388" y="300" width="160" height="32" rx="3"/><text x="468" y="321" text-anchor="middle">payment</text>
+
+      <!-- adapters -->
+      <rect class="box" x="40" y="380" width="220" height="50" rx="3"/>
+      <text x="54" y="402">cache</text>
+      <text class="small" x="54" y="420">product reads only</text>
+      <rect class="box" x="340" y="380" width="220" height="50" rx="3"/>
+      <text x="354" y="402">pgstore | memstore</text>
+      <text class="small" x="354" y="420">one contract: storetest</text>
+
+      <!-- data -->
+      <rect class="data" x="40" y="500" width="220" height="50" rx="3"/>
+      <text class="head" x="150" y="530" text-anchor="middle">Redis</text>
+      <rect class="data" x="340" y="500" width="220" height="50" rx="3"/>
+      <text class="head" x="450" y="530" text-anchor="middle">Postgres</text>
+
+      <!-- arrows -->
+      <path class="line" d="M150 72 V118" marker-end="url(#arch-arrow)"/>
+      <path class="line" d="M450 72 V118" marker-end="url(#arch-arrow)"/>
+      <path class="line" d="M750 72 V118" marker-end="url(#arch-arrow)"/>
+      <path class="line" d="M120 212 V258" marker-end="url(#arch-arrow)"/>
+      <path class="line" d="M450 342 V378" marker-end="url(#arch-arrow)"/>
+      <path class="line" d="M40 186 H22 V405 H38" marker-end="url(#arch-arrow)"/>
+      <path class="line" d="M260 405 H338" marker-end="url(#arch-arrow)"/>
+      <text class="small" x="282" y="398">miss</text>
+      <path class="line" d="M150 430 V498" marker-end="url(#arch-arrow)"/>
+      <path class="line" d="M450 430 V498" marker-end="url(#arch-arrow)"/>
+      <path class="line" d="M750 212 V525 H562" marker-end="url(#arch-arrow)"/>
+      <text class="small" x="760" y="470">SQL, through</text>
+      <text class="small" x="760" y="484">pgstore</text>
+
+      <text class="small" x="440" y="585" text-anchor="middle">Checkout always reads stock from the store, never the cache. Sessions, orders, stock and the outbox live in Postgres.</text>
+    </svg>
+      <figcaption>The same picture is <code>docs/architecture.svg</code> in the finished project, where the README shows it.</figcaption>
+    </figure>
+  </section>
+
+  <section id="checkpoints">
+    <h2>Every checkpoint</h2>
+    <p>Each part of the guide ends in a checkpoint: the whole project as it should be at that point, in its own folder under <code>code/shop</code>. Stuck on a step? Compare your code with the checkpoint, or copy it and carry on from there. Every checkpoint builds and passes its tests.</p>
+    <ul class="checkpoints">
+      <li><a href="code/shop/part-00/"><code>part-00</code></a> <span class="cp-topics">topic 1</span> <span>A program that starts.</span></li>
+      <li><a href="code/shop/part-01/"><code>part-01</code></a> <span class="cp-topics">topics 2–12</span> <span>Money, coupons, a cart and stock, all in one main package.</span></li>
+      <li><a href="code/shop/part-01b/"><code>part-01b</code></a> <span class="cp-topics">topics 56–60</span> <span>Receipts, dates, categories, and products loaded from CSV.</span></li>
+      <li><a href="code/shop/part-02/"><code>part-02</code></a> <span class="cp-topics">topics 13–18</span> <span>Real packages: money, catalog, cart, order, checkout, memstore.</span></li>
+      <li><a href="code/shop/part-03/"><code>part-03</code></a> <span class="cp-topics">topics 19–20</span> <span>The checkout service and its errors; panics caught.</span></li>
+      <li><a href="code/shop/part-04/"><code>part-04</code></a> <span class="cp-topics">topics 21–27</span> <span>Receipts sent concurrently; the store safe for many customers.</span></li>
+      <li><a href="code/shop/part-05/"><code>part-05</code></a> <span class="cp-topics">topics 28–30</span> <span>Less memory per receipt; a memory limit; runtime facts at startup.</span></li>
+      <li><a href="code/shop/part-06/"><code>part-06</code></a> <span class="cp-topics">topics 31–33</span> <span>Contract tests, benchmarks, fuzzing, make check.</span></li>
+      <li><a href="code/shop/part-07/"><code>part-07</code></a> <span class="cp-topics">topics 34–45</span> <span>The full backend: HTTP API, Postgres, accounts, Redis, outbox, security.</span></li>
+      <li><a href="code/shop/part-08/"><code>part-08</code></a> <span class="cp-topics">topics 46–49</span> <span>Docker, metrics, CI, and a faster product listing.</span></li>
+      <li><a href="code/shop/part-09/"><code>part-09</code></a> <span class="cp-topics">topics 50–52</span> <span>The owner&#x27;s CLI, CSV import/export, Kubernetes.</span></li>
+      <li><a href="code/shop/part-10/"><code>part-10</code></a> <span class="cp-topics">topics 53–55</span> <span>The finished project, with README and docs.</span></li>
+    </ul>
+  </section>
+
+  <section id="features">
+    <h2>Topic by topic</h2>
+    <p>What each topic adds to the shop. Part 1B comes right after Part 1, as on the route.</p>
+    <table class="feature-table">
+      <thead><tr><th scope="col">Topic</th><th scope="col">What it adds</th></tr></thead>
+      <tbody>
+      <tr class="part-row"><th colspan="2" scope="colgroup">Part 0 — Start Here</th></tr>
+      <tr><td><a href="topics/01-setup.html">1. Setup &amp; Your First Program</a></td><td>Creates the project: a Go module and a program that starts.</td></tr>
+      <tr class="part-row"><th colspan="2" scope="colgroup">Part 1 — Basics</th></tr>
+      <tr><td><a href="topics/02-program-structure.html">2. Program Structure &amp; Packages</a></td><td>Splits the program into two files in one package.</td></tr>
+      <tr><td><a href="topics/03-variables.html">3. Variables, Constants &amp; Zero Values</a></td><td>The shop&#x27;s fixed facts as constants: name, currency, GST rate.</td></tr>
+      <tr><td><a href="topics/04-types.html">4. Basic Types &amp; Conversions</a></td><td>Prices as whole paise in their own type, never floats.</td></tr>
+      <tr><td><a href="topics/05-operators.html">5. Operators</a></td><td>Money maths: the GST part of a price, and percentage discounts.</td></tr>
+      <tr><td><a href="topics/06-control-flow.html">6. Control Flow: if, for, switch</a></td><td>Coupons: a switch picks the rule, an if checks it.</td></tr>
+      <tr><td><a href="topics/07-functions.html">7. Functions &amp; Closures</a></td><td>A cart line&#x27;s total, with an error for a bad quantity.</td></tr>
+      <tr><td><a href="topics/08-defer.html">8. defer</a></td><td>A stopwatch that logs how long checkout took, using defer.</td></tr>
+      <tr><td><a href="topics/09-slices.html">9. Arrays &amp; Slices</a></td><td>The cart: a slice of lines, merging repeats of one product.</td></tr>
+      <tr><td><a href="topics/10-maps.html">10. Maps</a></td><td>Stock levels in a map, and which cart lines can&#x27;t be filled.</td></tr>
+      <tr><td><a href="topics/11-strings.html">11. Strings, Bytes &amp; Runes</a></td><td>Cleans up product codes (SKUs) typed by people.</td></tr>
+      <tr><td><a href="topics/12-pointers.html">12. Pointers</a></td><td>Takes items out of a product&#x27;s stock through a pointer.</td></tr>
+      <tr class="part-row"><th colspan="2" scope="colgroup">Part 1B — Everyday Basics</th></tr>
+      <tr><td><a href="topics/56-input-formatting.html">56. Printing, Formatting &amp; Reading Input</a></td><td>Prints a receipt with lined-up columns.</td></tr>
+      <tr><td><a href="topics/57-time.html">57. Dates, Times &amp; Durations</a></td><td>Order time stamps in India time, and a delivery date.</td></tr>
+      <tr><td><a href="topics/58-recursion.html">58. Recursion</a></td><td>Product categories as a tree, walked with recursion.</td></tr>
+      <tr><td><a href="topics/59-text-processing.html">59. Text Processing: strconv, regexp &amp; unicode</a></td><td>Loads products from a CSV file, checking every price.</td></tr>
+      <tr><td><a href="topics/60-sort-math-rand.html">60. Sorting, Math &amp; Random Numbers</a></td><td>Sorts the catalog, and builds the CSV into the program.</td></tr>
+      <tr class="part-row"><th colspan="2" scope="colgroup">Part 2 — Types &amp; Design</th></tr>
+      <tr><td><a href="topics/13-structs-methods.html">13. Structs &amp; Methods</a></td><td>Real types with methods: the money and catalog packages.</td></tr>
+      <tr><td><a href="topics/14-interfaces.html">14. Interfaces</a></td><td>Interfaces for the store and payments, so checkout doesn&#x27;t care which.</td></tr>
+      <tr><td><a href="topics/15-embedding.html">15. Embedding &amp; Composition</a></td><td>Created/updated time stamps, written once and embedded.</td></tr>
+      <tr><td><a href="topics/16-generics.html">16. Generics</a></td><td>One generic page type for products, orders and anything else.</td></tr>
+      <tr><td><a href="topics/17-packages-modules.html">17. Packages, Modules &amp; Project Layout</a></td><td>Moves everything into packages named after what they do.</td></tr>
+      <tr><td><a href="topics/18-iterators.html">18. Iterators &amp; the slices/maps Packages</a></td><td>Iterators: walk products without copying them.</td></tr>
+      <tr class="part-row"><th colspan="2" scope="colgroup">Part 3 — Errors</th></tr>
+      <tr><td><a href="topics/19-errors.html">19. Errors as Values</a></td><td>The checkout service, with an error for each way it can fail.</td></tr>
+      <tr><td><a href="topics/20-panic-recover.html">20. panic &amp; recover</a></td><td>safe.Do: a panic becomes an error, not a crash.</td></tr>
+      <tr class="part-row"><th colspan="2" scope="colgroup">Part 4 — Concurrency</th></tr>
+      <tr><td><a href="topics/21-goroutines.html">21. Goroutines</a></td><td>Sends receipt emails at the same time with goroutines.</td></tr>
+      <tr><td><a href="topics/22-channels.html">22. Channels</a></td><td>A worker pool, so ten thousand emails don&#x27;t flood the provider.</td></tr>
+      <tr><td><a href="topics/23-select.html">23. select, Timeouts &amp; Tickers</a></td><td>&quot;Busy&quot; straight away when the queue is full; timeouts with select.</td></tr>
+      <tr><td><a href="topics/24-sync.html">24. sync &amp; atomic</a></td><td>A mutex in the memory store, so two checkouts can&#x27;t clash.</td></tr>
+      <tr><td><a href="topics/25-context.html">25. context</a></td><td>A deadline on every payment, with context.</td></tr>
+      <tr><td><a href="topics/26-concurrency-patterns.html">26. Concurrency Patterns</a></td><td>Looks up prices at the same time, at most four at once.</td></tr>
+      <tr><td><a href="topics/27-races-leaks.html">27. Races, Deadlocks &amp; Goroutine Leaks</a></td><td>Race detector on every test, and a goroutine leak test.</td></tr>
+      <tr class="part-row"><th colspan="2" scope="colgroup">Part 5 — Under the Hood</th></tr>
+      <tr><td><a href="topics/28-memory.html">28. Memory: Stack, Heap &amp; Escape Analysis</a></td><td>Cuts the receipt&#x27;s memory use, measured by a benchmark.</td></tr>
+      <tr><td><a href="topics/29-garbage-collector.html">29. The Garbage Collector</a></td><td>A soft memory limit, so the container isn&#x27;t killed.</td></tr>
+      <tr><td><a href="topics/30-scheduler.html">30. The Scheduler (G-M-P)</a></td><td>A startup line with the Go version and GOMAXPROCS.</td></tr>
+      <tr class="part-row"><th colspan="2" scope="colgroup">Part 6 — Testing &amp; Quality</th></tr>
+      <tr><td><a href="topics/31-testing.html">31. Testing</a></td><td>One contract test suite that every store must pass.</td></tr>
+      <tr><td><a href="topics/32-benchmarks-profiling.html">32. Benchmarks &amp; Profiling</a></td><td>A checkout benchmark and a fuzz test for the CSV reader.</td></tr>
+      <tr><td><a href="topics/33-tooling.html">33. Tooling &amp; Linters</a></td><td>make check: format, vet and every test with -race.</td></tr>
+      <tr class="part-row"><th colspan="2" scope="colgroup">Part 7 — Backend Engineering</th></tr>
+      <tr><td><a href="topics/34-http-server.html">34. HTTP Servers &amp; Routing</a></td><td>The HTTP API starts: health check and one product.</td></tr>
+      <tr><td><a href="topics/35-json-rest.html">35. JSON &amp; REST API Design</a></td><td>JSON in and out: product pages and placing orders.</td></tr>
+      <tr><td><a href="topics/36-middleware.html">36. Middleware</a></td><td>Middleware: request IDs, access logs, panic recovery.</td></tr>
+      <tr><td><a href="topics/37-databases.html">37. Databases</a></td><td>A Postgres store that passes the same tests as the memory one.</td></tr>
+      <tr><td><a href="topics/38-auth.html">38. Authentication &amp; Authorization</a></td><td>Accounts: sign-up, login, sessions, my orders, admins.</td></tr>
+      <tr><td><a href="topics/39-config-logging.html">39. Config, Logging &amp; Graceful Shutdown</a></td><td>Config from the environment, JSON logs, graceful shutdown.</td></tr>
+      <tr><td><a href="topics/40-caching-redis.html">40. Caching with Redis</a></td><td>A Redis cache for product reads (never for checkout).</td></tr>
+      <tr><td><a href="topics/41-grpc.html">41. gRPC &amp; Protocol Buffers</a></td><td>A note on how the shop would split into gRPC services.</td></tr>
+      <tr><td><a href="topics/42-messaging.html">42. Queues &amp; Messaging</a></td><td>Receipt emails through a transactional outbox.</td></tr>
+      <tr><td><a href="topics/43-microservice-patterns.html">43. Microservice Patterns</a></td><td>Idempotency keys, payment retries and a circuit breaker.</td></tr>
+      <tr><td><a href="topics/44-web-security.html">44. Web Security Essentials</a></td><td>Security headers, cross-site checks, a login rate limit.</td></tr>
+      <tr><td><a href="topics/45-capstone.html">45. Capstone: Build a REST API</a></td><td>main wires it all together; one end-to-end test.</td></tr>
+      <tr class="part-row"><th colspan="2" scope="colgroup">Part 8 — Production</th></tr>
+      <tr><td><a href="topics/46-docker.html">46. Docker for Go</a></td><td>A small non-root Docker image, and compose.yaml.</td></tr>
+      <tr><td><a href="topics/47-observability.html">47. Observability</a></td><td>Prometheus metrics: requests, durations, orders, outbox.</td></tr>
+      <tr><td><a href="topics/48-ci-cd.html">48. CI/CD &amp; Deployment</a></td><td>CI that runs every check with a real Postgres and Redis.</td></tr>
+      <tr><td><a href="topics/49-performance.html">49. Performance Tuning</a></td><td>Profiles the busiest endpoint and makes it 90× faster.</td></tr>
+      <tr class="part-row"><th colspan="2" scope="colgroup">Part 9 — Tools &amp; DevOps</th></tr>
+      <tr><td><a href="topics/50-cli.html">50. Building CLIs</a></td><td>dukaanctl, the owner&#x27;s tool: migrate, promote admins.</td></tr>
+      <tr><td><a href="topics/51-files-os.html">51. Files, OS &amp; Processes</a></td><td>CSV import and export for the whole catalog.</td></tr>
+      <tr><td><a href="topics/52-cloud-native.html">52. Go in the Cloud-Native World</a></td><td>Kubernetes manifests, and a drain delay for rollouts.</td></tr>
+      <tr class="part-row"><th colspan="2" scope="colgroup">Part 10 — Interview Prep</th></tr>
+      <tr><td><a href="topics/53-system-design.html">53. System Design with Go</a></td><td>docs/scaling.md: what breaks first, and what to do.</td></tr>
+      <tr><td><a href="topics/54-coding-patterns.html">54. Coding-Round Patterns in Go</a></td><td>Functional options for httpapi.New.</td></tr>
+      <tr><td><a href="topics/55-gotchas.html">55. Go Gotchas &amp; Trick Questions</a></td><td>A typed-nil test, a gotchas checklist, and the portfolio docs.</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section id="run">
+    <h2>Run the finished shop</h2>
+    <p>Everything at once, with Postgres and Redis, if you have Docker:</p>
+    <pre class="ex-example">cd code/shop/part-10
+docker compose up --build
+curl localhost:8080/v1/products</pre>
+    <p>Without Docker, the shop runs on its memory store (it forgets everything on restart):</p>
+    <pre class="ex-example">cd code/shop/part-10
+go run ./cmd/dukaan
+curl localhost:8080/v1/products/TEA-01</pre>
+    <p>Run every check with <code>make check</code>. The README in <code>part-10</code> explains the settings, the database tests and the API.</p>
+  </section>
+
+  <section id="portfolio">
+    <h2>Make it yours</h2>
+    <ol>
+      <li>Copy <code>code/shop/part-10</code> into its own folder and push it to a new GitHub repository. Change <code>github.com/you/dukaan</code> in <code>go.mod</code> (and the imports) to your own path.</li>
+      <li>Run the numbers yourself and put them in <code>docs/what-i-built.md</code>: the benchmark, the race test, the fuzz run. Each row says which command to run.</li>
+      <li>Add one feature of your own, such as order cancellation by the customer, stock alerts, or a coupon API, with tests. It gives you a story nobody else has.</li>
+      <li>Read <code>docs/what-i-built.md</code>, <code>docs/scaling.md</code> and <code>docs/gotchas.md</code> out loud once. That's most of the interview below.</li>
+    </ol>
+  </section>
+
+  <section id="interview">
+    <h2>Explain your project in an interview</h2>
+    <p>These are the questions interviewers ask about a backend project like this one. Answer each out loud before opening it.</p>
+  <details class="qa" data-level="fresher"><summary>Tell me about your project.</summary><div class="answer">
+    <p><b>Short answer:</b> an online shop backend in Go: products, accounts, orders with real stock and payments, and receipts by email, with a REST API, Postgres, Redis, Docker and CI.</p>
+    <p>Customers browse products, sign up, log in and place orders. Placing an order reserves stock, charges a payment provider (a fake one stands in), and marks the order paid; if the payment fails, the stock goes back. A background worker emails receipts. Admins manage products through the API, and the owner has a command-line tool for migrations and CSV import.</p>
+    <p>Then pick one thing you're proud of and go deeper, such as how it can never sell stock it doesn't have. Interviewers remember one good story better than a list of features.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why do you store money as whole paise instead of a float?</summary><div class="answer">
+    <p><b>Short answer:</b> a float can't hold most decimal amounts exactly, so adding them drifts by a paisa; whole paise in an <code>int64</code> add up exactly.</p>
+    <p><code>0.1 + 0.2</code> isn't exactly <code>0.3</code> in binary floating point. With paise, ₹250.00 is the integer 25000, and the only rounding happens in one place (<code>divRound</code>), on purpose. The type <code>money.Paise</code> also stops someone passing a quantity where a price belongs.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What happens when someone calls <code>POST /v1/orders</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> middleware adds a request ID, logs and recovers from panics; the handler checks the session and decodes the JSON strictly; the checkout service prices the cart, reserves stock, charges, and marks the order paid; the handler replies 201.</p>
+    <p>The middleware chain also counts the request in metrics, adds security headers and blocks cross-site browser posts. An <code>Idempotency-Key</code> header is required, so a retried request returns the same order instead of making a second one. Every error comes back in the same JSON shape (problem details), and internal errors never leak to the client.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you test it?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>make check</code> runs gofmt, go vet and every test with the race detector; the database tests run against real Postgres and Redis, in CI too.</p>
+    <p>Unit tests use the memory store. Both stores pass one shared contract suite, so they behave the same. There are HTTP tests with <code>httptest</code>, an end-to-end test of the whole program, a concurrency test that 100 buyers can't oversell 10 items, a benchmark, and a fuzz test for the CSV reader. CI fails if the database tests were skipped instead of run.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you make sure two customers can't buy the last item?</summary><div class="answer">
+    <p><b>Short answer:</b> the order is placed in one Postgres transaction that locks the product rows with <code>SELECT … FOR UPDATE</code>, in SKU order, and a <code>CHECK (stock &gt;= 0)</code> is the last line of defence.</p>
+    <p>The second buyer waits for the first one's lock, then sees the stock already taken and gets a 409. Locking in SKU order means two carts with the same items lock them in the same order, so they can't deadlock. The memory store does the same job with a mutex. A test fires 100 orders at 10 units at once: exactly 10 succeed.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is an idempotency key and how did you implement it?</summary><div class="answer">
+    <p><b>Short answer:</b> a unique key the client sends with a request, so that sending it again returns the first result instead of doing the work twice.</p>
+    <p>The first request with a key claims it atomically and stores a hash of the request body. If the same key comes back with the same body, the shop returns the saved order. With a different body it's a 422 (the key was reused by mistake). If the first request is still running it's a 409 with <code>Retry-After</code>. If the first attempt failed, the claim is released so a retry can work.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why did you use an outbox for receipt emails?</summary><div class="answer">
+    <p><b>Short answer:</b> so that "order paid" and "send a receipt" can't get out of step: the outbox row is written in the same transaction as the payment status, and a worker sends the email afterwards.</p>
+    <p>Sending the email inside checkout fails both ways: the email goes out and then the commit fails, or the commit succeeds and the shop crashes before sending. With the outbox, the email is sent at least once; the worker retries failures and gives up after a limit. <code>FOR UPDATE SKIP LOCKED</code> lets every copy of the shop run a worker without two of them sending the same email.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why server-side sessions instead of JWTs?</summary><div class="answer">
+    <p><b>Short answer:</b> logging out really logs out, and an admin's rights can be taken away at once, because every request checks the session in the database.</p>
+    <p>The cookie holds a random token; the database stores only its SHA-256 hash, so a leaked database doesn't give anyone a working cookie. The cookie is HttpOnly, Secure and SameSite=Lax. The cost is one database lookup per request, which is small here. JWTs make sense when many services must check a login without a shared database.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What breaks first if traffic grows 100 times?</summary><div class="answer">
+    <p><b>Short answer:</b> database connections: each copy's pool defaults to the node's CPU count, so a few pods can use up Postgres's connection limit. Then hot products, then the per-pod login limiter.</p>
+    <p>Fixes, in order: set the pool size, and add PgBouncer when there are many pods; a single conditional <code>UPDATE … WHERE stock &gt;= $1</code> for flash sales on one item; move the login limiter's counts to Redis so they're shared. Reads already go through the cache, and they outnumber orders hundreds to one. I wrote this up in <code>docs/scaling.md</code>, with estimates marked as estimates.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How does the shop shut down during a Kubernetes rollout?</summary><div class="answer">
+    <p><b>Short answer:</b> on SIGTERM it fails its readiness check, keeps serving for a few seconds while traffic moves away, lets the requests in flight finish, stops the outbox worker, and closes the database last.</p>
+    <p><code>/readyz</code> returns 503 so Kubernetes takes the pod out of the Service; the drain delay covers the time that takes to spread. <code>http.Server.Shutdown</code> waits for open requests up to a timeout. The pod's termination grace period (30 s) is longer than the delay plus the timeout, so Kubernetes never has to kill it mid-request.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Tell me about a performance problem you found and fixed.</summary><div class="answer">
+    <p><b>Short answer:</b> listing products took 637 µs a page with 5,000 products; a CPU profile showed most of the time in garbage collection from copying and sorting the whole catalog on every request. A sorted index made it 7 µs.</p>
+    <p>I wrote the benchmark first, so the problem was a number: 637 µs, 1.41 MB and 102 allocations per request. The profile pointed at the listing code, which built and sorted a slice of every product to return 20 of them. The memory store now keeps a sorted list of SKUs, updated with a binary search on insert, and copies only the page asked for: 7 µs and 8.3 KB. A test checks the list stays sorted after updates.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Why a monolith? Would you split it into microservices?</summary><div class="answer">
+    <p><b>Short answer:</b> one well-structured program is cheaper to build, test and run at this size; I'd split only when a part needs to scale or deploy on its own, and inventory would go first.</p>
+    <p>The code is already split where it matters: the core packages know nothing about HTTP or SQL, and the adapters sit at the edge, so pulling a part out later is mostly moving code. Splitting early adds network failures, partial outages and distributed transactions for no gain. <code>docs/grpc.md</code> sketches what the inventory contract would look like.</p>
+  </div></details>
+  </section>
+</main>
+</body>
+</html>

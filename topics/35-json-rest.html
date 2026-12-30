@@ -1,0 +1,917 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JSON &amp; REST API Design · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/json-roundtrip.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="35-json-rest">
+<main class="topic">
+<header>
+  <p class="kicker">Part 7, topic 35</p>
+  <h1>JSON &amp; REST API Design</h1>
+  <p class="lede">Most backend work is moving JSON in and out of HTTP endpoints. This topic covers <code>encoding/json</code> in depth (tags, strict decoding, custom types, and what v2 changes in Go 1.27), plus the API design rules that make an API pleasant and safe to use.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3><code>encoding/json</code> essentials</h3>
+  <ul>
+    <li><code>json.Marshal(v)</code> turns a Go value into JSON bytes, and <code>json.Unmarshal(b, &amp;v)</code> does the reverse. For streams like HTTP bodies, use <code>json.NewEncoder(w).Encode(v)</code> and <code>json.NewDecoder(r).Decode(&amp;v)</code>.</li>
+    <li>Only <strong>exported</strong> (capitalized) fields are encoded. <em>Tags</em> control names and options: <code>json:"name"</code>, <code>json:"name,omitempty"</code>, <code>json:",omitzero"</code>, <code>json:"-"</code>, <code>json:",string"</code>.</li>
+    <li>How JSON maps to Go: objects → structs or <code>map[string]T</code>, arrays → slices, numbers → any number type (decoded into <code>any</code>, they become <code>float64</code>), <code>null</code> → the zero value or a nil pointer.</li>
+    <li>A type can control its own JSON with <code>MarshalJSON</code>/<code>UnmarshalJSON</code>, or with <code>MarshalText</code>/<code>UnmarshalText</code> (also used for map keys).</li>
+    <li><strong>Pointer fields</strong> tell "missing or null" apart from "zero": an <code>*int</code> is nil when the client didn't send it. That's essential for PATCH endpoints.</li>
+  </ul>
+  <aside class="hook"><p>Struct tags are luggage labels. The Go field is called <code>PriceDisplay</code>; the label <code>`json:"price_display"`</code> says what it's called once it leaves the program. Fields that start with a small letter don't travel at all.</p><p><b>Remember:</b> Only exported fields are encoded; tags rename them.</p></aside>
+
+  <h3>REST design rules worth memorizing</h3>
+  <table>
+    <tr><th>Topic</th><th>Rule</th></tr>
+    <tr><td>Resources</td><td>Plural nouns, with HTTP methods as the verbs: <code>GET /orders</code>, <code>POST /orders</code>, <code>GET /orders/{id}</code>, <code>PATCH /orders/{id}</code>, <code>DELETE /orders/{id}</code>. Nest only when one thing owns the other: <code>/orders/{id}/items</code>.</td></tr>
+    <tr><td>Idempotency</td><td>GET, PUT and DELETE are <em>idempotent</em>: doing them twice has the same effect as once. POST isn't. So for payments and orders, accept an <code>Idempotency-Key</code> header and store the first result (Topic 43).</td></tr>
+    <tr><td>Status codes</td><td>200 OK, 201 Created (+ <code>Location</code>), 204 No Content, 400 badly formed request, 401 not logged in, 403 not allowed, 404, 409 conflict, 422 validation failed, 429 too many requests, 500 our bug, 503 temporarily unavailable.</td></tr>
+    <tr><td>Errors</td><td>One consistent JSON shape for every error. RFC 9457 <em>problem details</em> (<code>application/problem+json</code> with <code>type</code>, <code>title</code>, <code>status</code>, <code>detail</code>) is the standard choice. Never leak stack traces or SQL errors.</td></tr>
+    <tr><td>Pagination</td><td>Cursor pagination ("give me the next page after this item") for large or changing data. Offset/limit only for small admin lists. Always cap <code>limit</code>.</td></tr>
+    <tr><td>Versioning</td><td>Adding things (new optional fields) doesn't break clients. Removing or renaming does. When you must break, version in the path (<code>/v2/…</code>) or a header.</td></tr>
+    <tr><td>Money and time</td><td>Money as a whole number of the smallest unit (cents, paise) or a decimal string, never a float. Times as RFC 3339, in UTC.</td></tr>
+  </table>
+  <aside class="hook"><p>A REST API is a well-labelled warehouse. The aisles are nouns (<code>/v1/products</code>, <code>/v1/orders</code>) and the method is what you do there: GET looks, POST adds. The status code is the stamp on the receipt: 2xx done, 4xx your mistake, 5xx ours.</p><p><b>Remember:</b> Plural nouns for paths, methods as verbs, honest status codes.</p></aside>
+
+  <h3><code>encoding/json/v2</code> (Go 1.27)</h3>
+  <p>Go 1.27 makes <code>encoding/json/v2</code> and <code>encoding/json/jsontext</code> public. v2 is faster, and stricter by default: nil slices and maps encode as <code>[]</code>/<code>{}</code>, field names must match exactly (case matters), duplicate keys and invalid UTF-8 are errors, and you tune behavior with options such as <code>json.RejectUnknownMembers(true)</code>. The v1 package keeps its old behavior, so existing code isn't affected. The difference is shown below.</p>
+
+  <aside class="js-note"><b>In JS →</b> <code>JSON.stringify</code> and <code>JSON.parse</code> are Go's Marshal and Unmarshal. But Go decodes into <em>typed</em> structs, so a wrong type fails at decoding, instead of showing up later as <code>undefined</code>. Tags replace manual renaming, and <code>MarshalJSON</code> is like a class's <code>toJSON()</code>. Watch out for big numbers: like JS, decoding into <code>any</code> uses float64, so IDs above 2<sup>53</sup> lose precision unless you use <code>UseNumber</code> or a typed field.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: a struct becoming JSON and back</h2>
+  <div class="anim" data-anim="json-roundtrip" aria-label="Animation of struct fields being encoded to JSON keys with rename, omitempty, omitzero and skip, then decoding rejecting an unknown field"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>An orders API that mobile apps can rely on</h3>
+    <p>A food-delivery team's mobile apps kept crashing on errors that came back in different shapes: some endpoints returned plain text, some <code>{"error": …}</code>, and some HTML from a proxy. The rebuilt orders API settled on:</p>
+    <ul>
+      <li>One <code>decodeJSON</code> helper for every endpoint: a 1 MB limit, unknown fields rejected, and clear messages ("field qty has the wrong type").</li>
+      <li>RFC 9457 problem details for <em>every</em> error, with an <code>errors</code> list for field validation (422). The apps show each field's message next to that field.</li>
+      <li><code>POST /orders</code> needs an <code>Idempotency-Key</code>, so a retry after a timeout on a bad network never creates two orders.</li>
+      <li>Order history uses cursor pagination, so new orders arriving don't cause duplicates or gaps while the user scrolls.</li>
+      <li>Prices as whole paise, timestamps as RFC 3339 UTC, and only additions (no removals) within <code>/v1</code>.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Tags, omitempty vs omitzero, and strict decoding</h3>
+  <figure class="code" data-src="35-json-rest/tags/main.go"><pre><code class="language-go">// Struct tags control how fields become JSON keys.
+package main
+
+import (
+	&#34;encoding/json&#34;
+	&#34;fmt&#34;
+	&#34;strings&#34;
+	&#34;time&#34;
+)
+
+type Order struct {
+	ID        string    `json:&#34;id&#34;`
+	Customer  string    `json:&#34;customer_id&#34;`         // renamed
+	Items     []Item    `json:&#34;items&#34;`               // nil slice → null (see v2 below)
+	Note      string    `json:&#34;note,omitempty&#34;`      // omitted when &#34;&#34;
+	Discount  int       `json:&#34;discount,omitzero&#34;`   // omitted when 0
+	ShippedAt time.Time `json:&#34;shipped_at,omitzero&#34;` // omitempty never omits a struct; omitzero does
+	CardToken string    `json:&#34;-&#34;`                   // never serialized
+	internal  int       // unexported: invisible to encoding/json
+}
+
+type Item struct {
+	SKU string `json:&#34;sku&#34;`
+	Qty int    `json:&#34;qty&#34;`
+}
+
+func main() {
+	o := Order{ID: &#34;A1&#34;, Customer: &#34;c-9&#34;, Items: []Item{{&#34;KETTLE-1&#34;, 2}}, CardToken: &#34;tok_secret&#34;, internal: 7}
+	b, _ := json.MarshalIndent(o, &#34;&#34;, &#34;  &#34;)
+	fmt.Println(string(b))
+
+	// Decoding: keys match field names case-insensitively in v1; unknown keys
+	// are silently ignored, unless you ask the Decoder to reject them.
+	body := `{&#34;id&#34;:&#34;B2&#34;,&#34;customer_id&#34;:&#34;c-1&#34;,&#34;items&#34;:[],&#34;coupon&#34;:&#34;FREE&#34;}`
+	var in Order
+	fmt.Println(&#34;lenient:&#34;, json.Unmarshal([]byte(body), &amp;in), &#34;→ id&#34;, in.ID)
+
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.DisallowUnknownFields()
+	fmt.Println(&#34;strict: &#34;, dec.Decode(&amp;in))
+}
+</code></pre><pre class="output" data-run="35-json-rest/tags">{
+  &#34;id&#34;: &#34;A1&#34;,
+  &#34;customer_id&#34;: &#34;c-9&#34;,
+  &#34;items&#34;: [
+    {
+      &#34;sku&#34;: &#34;KETTLE-1&#34;,
+      &#34;qty&#34;: 2
+    }
+  ]
+}
+lenient: &lt;nil&gt; → id B2
+strict:  json: unknown field &#34;coupon&#34;</pre></figure>
+  <p><code>note</code>, <code>discount</code> and <code>shipped_at</code> are left out, and <code>CardToken</code> and <code>internal</code> are never sent.</p>
+
+  <h3>A strict request decoder with useful errors</h3>
+  <figure class="code" data-src="35-json-rest/decode/main.go"><pre><code class="language-go">// A reusable, strict JSON request decoder that turns decode errors into
+// messages a client can act on.
+package main
+
+import (
+	&#34;encoding/json&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+)
+
+type createOrder struct {
+	Customer string `json:&#34;customer_id&#34;`
+	Qty      int    `json:&#34;qty&#34;`
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 1&lt;&lt;20)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(dst); err != nil {
+		var syntaxErr *json.SyntaxError
+		var typeErr *json.UnmarshalTypeError
+		var tooBig *http.MaxBytesError
+		switch {
+		case errors.As(err, &amp;syntaxErr):
+			return fmt.Errorf(&#34;malformed JSON at byte %d&#34;, syntaxErr.Offset)
+		case errors.Is(err, io.ErrUnexpectedEOF):
+			return errors.New(&#34;malformed JSON&#34;)
+		case errors.As(err, &amp;typeErr):
+			return fmt.Errorf(&#34;field %q has the wrong type (want %v)&#34;, typeErr.Field, typeErr.Type)
+		case strings.HasPrefix(err.Error(), &#34;json: unknown field &#34;):
+			return fmt.Errorf(&#34;unknown field %s&#34;, strings.TrimPrefix(err.Error(), &#34;json: unknown field &#34;))
+		case errors.Is(err, io.EOF):
+			return errors.New(&#34;body must not be empty&#34;)
+		case errors.As(err, &amp;tooBig):
+			return fmt.Errorf(&#34;body must be at most %d bytes&#34;, tooBig.Limit)
+		default:
+			return err
+		}
+	}
+	if dec.More() { // a second JSON value after the first: &#34;{...}{...}&#34;
+		return errors.New(&#34;body must contain a single JSON object&#34;)
+	}
+	return nil
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {
+	var req createOrder
+	if err := decodeJSON(w, r, &amp;req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	fmt.Fprintf(w, &#34;ok: %+v&#34;, req)
+}
+
+func main() {
+	for _, body := range []string{
+		`{&#34;customer_id&#34;:&#34;c-1&#34;,&#34;qty&#34;:2}`,
+		`{&#34;customer_id&#34;:&#34;c-1&#34;,&#34;qty&#34;:&#34;two&#34;}`,
+		`{&#34;customer_id&#34;:&#34;c-1&#34;,}`,
+		`{&#34;customer_id&#34;:&#34;c-1&#34;,&#34;qty&#34;:2,&#34;admin&#34;:true}`,
+		`{&#34;customer_id&#34;:&#34;c-1&#34;`,
+		``,
+		`{&#34;qty&#34;:1}{&#34;qty&#34;:2}`,
+	} {
+		rec := httptest.NewRecorder()
+		handler(rec, httptest.NewRequest(&#34;POST&#34;, &#34;/orders&#34;, strings.NewReader(body)))
+		fmt.Printf(&#34;%-44s → %d %s\n&#34;, body, rec.Code, strings.TrimSpace(rec.Body.String()))
+	}
+}
+</code></pre><pre class="output" data-run="35-json-rest/decode">{&#34;customer_id&#34;:&#34;c-1&#34;,&#34;qty&#34;:2}                → 200 ok: {Customer:c-1 Qty:2}
+{&#34;customer_id&#34;:&#34;c-1&#34;,&#34;qty&#34;:&#34;two&#34;}            → 400 field &#34;qty&#34; has the wrong type (want int)
+{&#34;customer_id&#34;:&#34;c-1&#34;,}                       → 400 malformed JSON at byte 22
+{&#34;customer_id&#34;:&#34;c-1&#34;,&#34;qty&#34;:2,&#34;admin&#34;:true}   → 400 unknown field &#34;admin&#34;
+{&#34;customer_id&#34;:&#34;c-1&#34;                         → 400 malformed JSON
+                                             → 400 body must not be empty
+{&#34;qty&#34;:1}{&#34;qty&#34;:2}                           → 400 body must contain a single JSON object</pre></figure>
+
+  <h3>Problem details, validation and 201 Created</h3>
+  <figure class="code" data-src="35-json-rest/problem/main.go"><pre><code class="language-go">// Consistent error responses with RFC 9457 &#34;problem details&#34;, plus field-level
+// validation errors and a proper 201 Created with a Location header.
+package main
+
+import (
+	&#34;encoding/json&#34;
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+)
+
+type Problem struct {
+	Type   string       `json:&#34;type&#34;`
+	Title  string       `json:&#34;title&#34;`
+	Status int          `json:&#34;status&#34;`
+	Detail string       `json:&#34;detail,omitempty&#34;`
+	Errors []FieldError `json:&#34;errors,omitempty&#34;` // an extension member
+}
+
+type FieldError struct {
+	Field   string `json:&#34;field&#34;`
+	Message string `json:&#34;message&#34;`
+}
+
+func writeJSON(w http.ResponseWriter, status int, contentType string, v any) {
+	w.Header().Set(&#34;Content-Type&#34;, contentType)
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+type newProduct struct {
+	Name  string `json:&#34;name&#34;`
+	Price int    `json:&#34;price&#34;` // paise
+}
+
+func (p newProduct) validate() []FieldError {
+	var errs []FieldError
+	if strings.TrimSpace(p.Name) == &#34;&#34; {
+		errs = append(errs, FieldError{&#34;name&#34;, &#34;is required&#34;})
+	}
+	if p.Price &lt;= 0 {
+		errs = append(errs, FieldError{&#34;price&#34;, &#34;must be greater than 0&#34;})
+	}
+	return errs
+}
+
+func createProduct(w http.ResponseWriter, r *http.Request) {
+	var p newProduct
+	if err := json.NewDecoder(r.Body).Decode(&amp;p); err != nil {
+		writeJSON(w, 400, &#34;application/problem+json&#34;, Problem{Type: &#34;about:blank&#34;, Title: &#34;Bad Request&#34;, Status: 400, Detail: &#34;body is not valid JSON&#34;})
+		return
+	}
+	if errs := p.validate(); len(errs) &gt; 0 {
+		writeJSON(w, 422, &#34;application/problem+json&#34;, Problem{
+			Type: &#34;https://api.example.com/problems/validation&#34;, Title: &#34;Validation failed&#34;, Status: 422, Errors: errs,
+		})
+		return
+	}
+	w.Header().Set(&#34;Location&#34;, &#34;/products/p_101&#34;)
+	writeJSON(w, http.StatusCreated, &#34;application/json&#34;, map[string]any{&#34;id&#34;: &#34;p_101&#34;, &#34;name&#34;: p.Name, &#34;price&#34;: p.Price})
+}
+
+func main() {
+	for _, body := range []string{`{&#34;name&#34;:&#34;Kettle&#34;,&#34;price&#34;:149900}`, `{&#34;name&#34;:&#34; &#34;,&#34;price&#34;:0}`} {
+		rec := httptest.NewRecorder()
+		createProduct(rec, httptest.NewRequest(&#34;POST&#34;, &#34;/products&#34;, strings.NewReader(body)))
+		fmt.Printf(&#34;POST %s\n→ %d %s&#34;, body, rec.Code, rec.Header().Get(&#34;Content-Type&#34;))
+		if loc := rec.Header().Get(&#34;Location&#34;); loc != &#34;&#34; {
+			fmt.Printf(&#34;, Location: %s&#34;, loc)
+		}
+		fmt.Printf(&#34;\n%s\n&#34;, rec.Body)
+	}
+}
+</code></pre><pre class="output" data-run="35-json-rest/problem">POST {&#34;name&#34;:&#34;Kettle&#34;,&#34;price&#34;:149900}
+→ 201 application/json, Location: /products/p_101
+{&#34;id&#34;:&#34;p_101&#34;,&#34;name&#34;:&#34;Kettle&#34;,&#34;price&#34;:149900}
+
+POST {&#34;name&#34;:&#34; &#34;,&#34;price&#34;:0}
+→ 422 application/problem+json
+{&#34;type&#34;:&#34;https://api.example.com/problems/validation&#34;,&#34;title&#34;:&#34;Validation failed&#34;,&#34;status&#34;:422,&#34;errors&#34;:[{&#34;field&#34;:&#34;name&#34;,&#34;message&#34;:&#34;is required&#34;},{&#34;field&#34;:&#34;price&#34;,&#34;message&#34;:&#34;must be greater than 0&#34;}]}</pre></figure>
+
+  <h3>Cursor pagination</h3>
+  <figure class="code" data-src="35-json-rest/pagination/main.go"><pre><code class="language-go">// Cursor (keyset) pagination: the client gets an opaque cursor for the next
+// page instead of an offset. Pages stay correct while rows are inserted, and
+// the database seeks by index instead of skipping N rows.
+package main
+
+import (
+	&#34;encoding/base64&#34;
+	&#34;encoding/json&#34;
+	&#34;fmt&#34;
+	&#34;sort&#34;
+	&#34;strconv&#34;
+)
+
+type Product struct {
+	ID   int    `json:&#34;id&#34;`
+	Name string `json:&#34;name&#34;`
+}
+
+type Page struct {
+	Items      []Product `json:&#34;items&#34;`
+	NextCursor string    `json:&#34;next_cursor,omitempty&#34;`
+}
+
+var db = []Product{{1, &#34;kettle&#34;}, {2, &#34;toaster&#34;}, {4, &#34;mug&#34;}, {7, &#34;pan&#34;}, {9, &#34;tray&#34;}}
+
+// list is &#34;SELECT … WHERE id &gt; $after ORDER BY id LIMIT $limit&#34; in SQL.
+func list(cursor string, limit int) (Page, error) {
+	after := 0
+	if cursor != &#34;&#34; {
+		raw, err := base64.RawURLEncoding.DecodeString(cursor)
+		if err != nil {
+			return Page{}, fmt.Errorf(&#34;invalid cursor&#34;)
+		}
+		if after, err = strconv.Atoi(string(raw)); err != nil {
+			return Page{}, fmt.Errorf(&#34;invalid cursor&#34;)
+		}
+	}
+	i := sort.Search(len(db), func(i int) bool { return db[i].ID &gt; after })
+	end := min(i+limit, len(db))
+	p := Page{Items: db[i:end]}
+	if end &lt; len(db) { // more rows exist: hand out a cursor for them
+		last := strconv.Itoa(p.Items[len(p.Items)-1].ID)
+		p.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(last))
+	}
+	return p, nil
+}
+
+func main() {
+	cursor := &#34;&#34;
+	for n := 1; ; n++ {
+		p, err := list(cursor, 2)
+		if err != nil {
+			panic(err)
+		}
+		b, _ := json.Marshal(p)
+		fmt.Printf(&#34;GET /products?limit=2&amp;cursor=%s\n  page %d: %s\n&#34;, cursor, n, b)
+		if p.NextCursor == &#34;&#34; {
+			break
+		}
+		cursor = p.NextCursor
+	}
+	_, err := list(&#34;%%%&#34;, 2)
+	fmt.Println(&#34;tampered cursor:&#34;, err)
+}
+</code></pre><pre class="output" data-run="35-json-rest/pagination">GET /products?limit=2&amp;cursor=
+  page 1: {&#34;items&#34;:[{&#34;id&#34;:1,&#34;name&#34;:&#34;kettle&#34;},{&#34;id&#34;:2,&#34;name&#34;:&#34;toaster&#34;}],&#34;next_cursor&#34;:&#34;Mg&#34;}
+GET /products?limit=2&amp;cursor=Mg
+  page 2: {&#34;items&#34;:[{&#34;id&#34;:4,&#34;name&#34;:&#34;mug&#34;},{&#34;id&#34;:7,&#34;name&#34;:&#34;pan&#34;}],&#34;next_cursor&#34;:&#34;Nw&#34;}
+GET /products?limit=2&amp;cursor=Nw
+  page 3: {&#34;items&#34;:[{&#34;id&#34;:9,&#34;name&#34;:&#34;tray&#34;}]}
+tampered cursor: invalid cursor</pre></figure>
+  <p>Real APIs often sign or encrypt cursors so clients can't make up their own. When sorting by something other than the ID, they put the sort value in the cursor too.</p>
+
+  <h3>Custom JSON and big numbers</h3>
+  <figure class="code" data-src="35-json-rest/custom/main.go"><pre><code class="language-go">// Custom JSON for a type: money stored as integer paise, sent as a decimal
+// string. Plus UseNumber, to keep large IDs exact.
+package main
+
+import (
+	&#34;encoding/json&#34;
+	&#34;fmt&#34;
+	&#34;strconv&#34;
+	&#34;strings&#34;
+)
+
+type Money int64 // paise; never float64 for money
+
+func (m Money) MarshalJSON() ([]byte, error) {
+	return json.Marshal(fmt.Sprintf(&#34;%d.%02d&#34;, m/100, m%100))
+}
+
+func (m *Money) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &amp;s); err != nil {
+		return fmt.Errorf(&#34;money must be a string like \&#34;12.50\&#34;&#34;)
+	}
+	rupees, paise, _ := strings.Cut(s, &#34;.&#34;)
+	r, err1 := strconv.ParseInt(rupees, 10, 64)
+	p, err2 := strconv.ParseInt(paise+&#34;00&#34;[len(paise):], 10, 64)
+	if err1 != nil || err2 != nil || len(paise) &gt; 2 {
+		return fmt.Errorf(&#34;invalid money %q&#34;, s)
+	}
+	*m = Money(r*100 + p)
+	return nil
+}
+
+type Invoice struct {
+	Total Money `json:&#34;total&#34;`
+}
+
+func main() {
+	b, _ := json.Marshal(Invoice{Total: 149950})
+	fmt.Println(&#34;marshal:  &#34;, string(b))
+
+	var inv Invoice
+	fmt.Println(&#34;unmarshal:&#34;, json.Unmarshal([]byte(`{&#34;total&#34;:&#34;12.5&#34;}`), &amp;inv), int64(inv.Total), &#34;paise&#34;)
+	fmt.Println(&#34;bad input:&#34;, json.Unmarshal([]byte(`{&#34;total&#34;:12.5}`), &amp;inv))
+
+	// Into `any`, JSON numbers become float64 and lose precision past 2^53.
+	big := `{&#34;id&#34;: 9007199254740993}`
+	var m map[string]any
+	json.Unmarshal([]byte(big), &amp;m)
+	fmt.Printf(&#34;float64:   %.0f\n&#34;, m[&#34;id&#34;])
+
+	dec := json.NewDecoder(strings.NewReader(big))
+	dec.UseNumber()
+	dec.Decode(&amp;m)
+	fmt.Println(&#34;UseNumber:&#34;, m[&#34;id&#34;])
+}
+</code></pre><pre class="output" data-run="35-json-rest/custom">marshal:   {&#34;total&#34;:&#34;1499.50&#34;}
+unmarshal: &lt;nil&gt; 1250 paise
+bad input: money must be a string like &#34;12.50&#34;
+float64:   9007199254740992
+UseNumber: 9007199254740993</pre></figure>
+
+  <h3>v1 vs v2 defaults (Go 1.27)</h3>
+  <figure class="code" data-src="35-json-rest/v2/main.go"><pre><code class="language-go">// encoding/json/v2 (public in Go 1.27) changes several defaults. Same input,
+// both packages, compared.
+package main
+
+import (
+	jsonv1 &#34;encoding/json&#34;
+	&#34;encoding/json/v2&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+)
+
+type Order struct {
+	ID    string
+	Items []string
+	Meta  map[string]string
+}
+
+func main() {
+	v1, _ := jsonv1.Marshal(Order{ID: &#34;A1&#34;})
+	v2, _ := json.Marshal(Order{ID: &#34;A1&#34;})
+	fmt.Println(&#34;nil slice/map  v1:&#34;, string(v1))
+	fmt.Println(&#34;               v2:&#34;, string(v2))
+
+	var a, b Order
+	jsonv1.Unmarshal([]byte(`{&#34;id&#34;:&#34;lower&#34;}`), &amp;a)
+	json.Unmarshal([]byte(`{&#34;id&#34;:&#34;lower&#34;}`), &amp;b)
+	fmt.Printf(&#34;name matching  v1: %q (case-insensitive)\n&#34;, a.ID)
+	fmt.Printf(&#34;               v2: %q (exact match only)\n&#34;, b.ID)
+
+	dup := []byte(`{&#34;ID&#34;:&#34;1&#34;,&#34;ID&#34;:&#34;2&#34;}`)
+	fmt.Println(&#34;duplicate key  v1:&#34;, jsonv1.Unmarshal(dup, &amp;a))
+	fmt.Println(&#34;               v2:&#34;, json.Unmarshal(dup, &amp;b))
+
+	// Options switch individual behaviors on or off. Check errors with
+	// errors.Is/As, never by text: v2 deliberately varies its message wording
+	// (&#34;cannot&#34; or &#34;unable to&#34;) so code can&#39;t depend on it.
+	strict := json.Unmarshal([]byte(`{&#34;ID&#34;:&#34;1&#34;,&#34;extra&#34;:true}`), &amp;b, json.RejectUnknownMembers(true))
+	var semErr *json.SemanticError
+	if errors.As(strict, &amp;semErr) {
+		fmt.Println(&#34;RejectUnknownMembers: unknown name?&#34;, errors.Is(strict, json.ErrUnknownName), &#34;at&#34;, semErr.JSONPointer)
+	}
+}
+</code></pre><pre class="output" data-run="35-json-rest/v2">nil slice/map  v1: {&#34;ID&#34;:&#34;A1&#34;,&#34;Items&#34;:null,&#34;Meta&#34;:null}
+               v2: {&#34;ID&#34;:&#34;A1&#34;,&#34;Items&#34;:[],&#34;Meta&#34;:{}}
+name matching  v1: &#34;lower&#34; (case-insensitive)
+               v2: &#34;&#34; (exact match only)
+duplicate key  v1: &lt;nil&gt;
+               v2: jsontext: duplicate object member name &#34;ID&#34;
+RejectUnknownMembers: unknown name? true at /extra</pre></figure>
+  <p>Note the last line: v2 error messages change their wording between runs on purpose ("cannot unmarshal" or "unable to unmarshal"), so nobody matches on error text. Check errors with <code>errors.Is</code> and <code>errors.As</code> (<code>json.ErrUnknownName</code>, <code>*json.SemanticError</code>). That's good practice for every package (Topic 19).</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Lowercase fields vanish</strong><p><code>type User struct { name string }</code> encodes to <code>{}</code>. Only exported fields are encoded. Tags rename them in the JSON.</p></div>
+  <div class="gotcha"><strong>Broken tags fail silently</strong><p><code>`json:"email" db:"email`</code> (missing quote) or <code>`json: "email"`</code> (extra space) is ignored with no error. <code>go vet</code> catches it (Topic 33).</p></div>
+  <div class="gotcha"><strong><code>omitempty</code> on structs and times</strong><p>It never leaves out a struct, so a zero <code>time.Time</code> goes out as year 1. Use <code>omitzero</code> or a pointer.</p></div>
+  <div class="gotcha"><strong>Decoding into <code>any</code></strong><p>Numbers become float64 (losing precision past 2<sup>53</sup>), and you end up with type assertions everywhere. Decode into structs, and use <code>json.Number</code> or <code>json.RawMessage</code> when the shape varies.</p></div>
+  <div class="gotcha"><strong>Nil slice → <code>null</code> in v1</strong><p>Clients that loop over <code>items</code> crash on <code>null</code>. Start with <code>[]T{}</code> (or use v2) when an empty list should be <code>[]</code>.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Customers can see one product. Now they can page through all of them and place an order, with JSON going both ways. Reading JSON from strangers is where APIs get hurt, so decoding gets strict limits.</p>
+  <ol class="build-files">
+    <li>A shop with 10,000 products can't send them all at once, so listing becomes paged. Change <code>ListProducts</code> in <code>checkout/ports.go</code> to take an offset and a limit and return a <code>page.Page</code> (Topic 21):
+      <figure class="code" data-in="shop/part-07/checkout/ports.go"><pre><code class="language-go">&quot;github.com/you/dukaan/page&quot;
+// ...
+	// ListProducts returns one page of products in SKU order.
+	ListProducts(ctx context.Context, offset, limit int) (page.Page[catalog.Product], error)
+</code></pre></figure></li>
+    <li>Then change the memory store to match. The old body becomes <code>sorted</code>, which <code>ListProducts</code> pages through, and <code>All</code> now calls <code>sorted</code> too:
+      <figure class="code" data-in="shop/part-07/memstore/memstore.go"><pre><code class="language-go">&quot;github.com/you/dukaan/page&quot;
+// ...
+// ListProducts returns one page of products, sorted by SKU so the order
+// is the same every time (a map&#x27;s order changes from run to run).
+func (s *Store) ListProducts(ctx context.Context, offset, limit int) (page.Page[catalog.Product], error) {
+	return page.Of(s.sorted(), offset, limit), nil
+}
+
+// sorted returns a copy of every product in SKU order.
+func (s *Store) sorted() []catalog.Product {
+// ...
+		products := s.sorted()
+</code></pre></figure></li>
+    <li>Every store must page the same way, so add a case to the shared suite in <code>internal/storetest/storetest.go</code>, just before <code>ConcurrentNeverOversells</code>:
+      <figure class="code" data-in="shop/part-07/internal/storetest/storetest.go"><pre><code class="language-go">	t.Run(&quot;ListPaging&quot;, func(t *testing.T) {
+		s := newStore(t, tea, mug, catalog.Product{SKU: &quot;JAR-03&quot;, Name: &quot;Glass jar&quot;, Price: 1250, Stock: 9})
+		p, err := s.ListProducts(ctx, 1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// SKU order: JAR-03, MUG-02, TEA-01.
+		if p.Total != 3 || p.Offset != 1 || p.Limit != 1 || len(p.Items) != 1 || p.Items[0].SKU != &quot;MUG-02&quot; {
+			t.Errorf(&quot;page = %+v, want MUG-02 alone, total 3&quot;, p)
+		}
+		if p, _ := s.ListProducts(ctx, 0, 0); p.Limit != 20 || len(p.Items) != 3 {
+			t.Errorf(&quot;limit 0: page = %+v, want limit 20 and all 3&quot;, p)
+		}
+		if p, _ := s.ListProducts(ctx, 10, 5); len(p.Items) != 0 || p.Total != 3 {
+			t.Errorf(&quot;past the end: page = %+v, want no items, total 3&quot;, p)
+		}
+	})
+
+	t.Run(&quot;ConcurrentNeverOversells&quot;, func(t *testing.T) {
+</code></pre></figure></li>
+    <li>Add the list endpoint to the end of <code>httpapi/products.go</code>. Bad numbers in the query string are the client's mistake (400), and <code>errors.Join</code> reports both at once:
+      <figure class="code" data-in="shop/part-07/httpapi/products.go"><pre><code class="language-go">&quot;strconv&quot;
+// ...
+// listProducts serves one page: GET /v1/products?offset=20&amp;limit=20.
+func (a *api) listProducts(w http.ResponseWriter, r *http.Request) {
+	offset, err1 := queryInt(r, &quot;offset&quot;)
+	limit, err2 := queryInt(r, &quot;limit&quot;)
+	if err := errors.Join(err1, err2); err != nil {
+		writeProblem(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	p, err := a.store.ListProducts(r.Context(), offset, limit)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	items := make([]productJSON, len(p.Items))
+	for i, prod := range p.Items {
+		items[i] = toProductJSON(prod)
+	}
+	writeJSON(w, http.StatusOK, productPageJSON{Items: items, Offset: p.Offset, Limit: p.Limit, Total: p.Total})
+}
+
+// productPageJSON is one page of products on the wire. page.Page has no
+// json tags (it&#x27;s not an API type), so the API gets its own.
+type productPageJSON struct {
+	Items  []productJSON `json:&quot;items&quot;`
+	Offset int           `json:&quot;offset&quot;`
+	Limit  int           `json:&quot;limit&quot;`
+	Total  int           `json:&quot;total&quot;`
+}
+
+// queryInt reads a whole number from the query string; missing means 0.
+func queryInt(r *http.Request, name string) (int, error) {
+	v := r.URL.Query().Get(name)
+	if v == &quot;&quot; {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, errors.New(name + &quot; must be a whole number&quot;)
+	}
+	return n, nil
+}
+</code></pre></figure></li>
+    <li>Add <code>httpapi/decode.go</code>. It refuses bodies over 1 MiB (413), fields it doesn't know (a typo like <code>"qyt"</code> shouldn't be silently ignored), and anything after the first JSON object:
+      <figure class="code" data-src="shop/part-07/httpapi/decode.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;encoding/json&#34;
+	&#34;errors&#34;
+	&#34;io&#34;
+	&#34;net/http&#34;
+)
+
+// maxBody is the biggest request body the shop reads: 1 MiB is far more
+// than any real cart, and stops one caller filling the server&#39;s memory.
+const maxBody = 1 &lt;&lt; 20
+
+// decodeJSON reads exactly one JSON object into v, strictly: unknown
+// fields and anything after the object are errors. On failure it has
+// already sent the error response, so the handler just returns.
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+	dec.DisallowUnknownFields() // a typo like &#34;qtty&#34; is an error, not silently ignored
+	err := dec.Decode(v)
+	if err == nil &amp;&amp; dec.Decode(&amp;struct{}{}) != io.EOF {
+		err = errors.New(&#34;body must hold a single JSON object&#34;)
+	}
+	if err == nil {
+		return true
+	}
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		writeProblem(w, http.StatusRequestEntityTooLarge, &#34;body is larger than 1 MiB&#34;)
+	} else {
+		writeProblem(w, http.StatusBadRequest, &#34;bad JSON: &#34;+err.Error())
+	}
+	return false
+}
+</code></pre></figure></li>
+    <li>Add <code>httpapi/orders.go</code>. A client never sends prices: they always come from the store. Each checkout error becomes its own status code. There's no login yet, so every order belongs to "guest"; Topic 38 fixes that:
+      <figure class="code" data-file="shop/part-07/httpapi/orders.go"><pre><code class="language-go">package httpapi
+
+import (
+	&quot;errors&quot;
+	&quot;fmt&quot;
+	&quot;net/http&quot;
+	&quot;time&quot;
+
+	&quot;github.com/you/dukaan/catalog&quot;
+	&quot;github.com/you/dukaan/checkout&quot;
+	&quot;github.com/you/dukaan/money&quot;
+	&quot;github.com/you/dukaan/order&quot;
+)
+
+// What a client sends to place an order. There&#x27;s no price field: prices
+// always come from the store.
+type createOrderJSON struct {
+	Lines []struct {
+		SKU string `json:&quot;sku&quot;`
+		Qty int    `json:&quot;qty&quot;`
+	} `json:&quot;lines&quot;`
+}
+
+type lineJSON struct {
+	SKU   string      `json:&quot;sku&quot;`
+	Qty   int         `json:&quot;qty&quot;`
+	Price money.Paise `json:&quot;price&quot;`
+}
+
+type orderJSON struct {
+	ID           string      `json:&quot;id&quot;`
+	Status       string      `json:&quot;status&quot;`
+	Total        money.Paise `json:&quot;total&quot;`
+	TotalDisplay string      `json:&quot;total_display&quot;`
+	Lines        []lineJSON  `json:&quot;lines&quot;`
+	CreatedAt    time.Time   `json:&quot;created_at&quot;`
+}
+
+func toOrderJSON(o order.Order) orderJSON {
+	out := orderJSON{ID: o.ID, Status: string(o.Status), Total: o.Total, TotalDisplay: o.Total.String(), CreatedAt: o.CreatedAt, Lines: []lineJSON{}}
+	for _, l := range o.Lines {
+		out.Lines = append(out.Lines, lineJSON{SKU: l.SKU, Qty: l.Qty, Price: l.Price})
+	}
+	return out
+}
+
+// customerID says who is buying. There&#x27;s no login until Topic 38, so
+// for now everyone is &quot;guest&quot;.
+func customerID(r *http.Request) string { return &quot;guest&quot; }
+
+func (a *api) createOrder(w http.ResponseWriter, r *http.Request) {
+	var in createOrderJSON
+	if !decodeJSON(w, r, &amp;in) {
+		return
+	}
+	lines := make([]order.Line, len(in.Lines))
+	for i, l := range in.Lines {
+		lines[i] = order.Line{SKU: l.SKU, Qty: l.Qty}
+	}
+	// The Idempotency-Key header lets a client retry safely (Topic 43).
+	o, err := a.svc.Checkout(r.Context(), customerID(r), lines, r.Header.Get(&quot;Idempotency-Key&quot;))
+	if err != nil {
+		a.checkoutProblem(w, r, err)
+		return
+	}
+	w.Header().Set(&quot;Location&quot;, &quot;/v1/orders/&quot;+o.ID)
+	writeJSON(w, http.StatusCreated, toOrderJSON(o))
+}
+
+func (a *api) getOrder(w http.ResponseWriter, r *http.Request) {
+	o, err := a.store.GetOrder(r.Context(), r.PathValue(&quot;id&quot;))
+	// Someone else&#x27;s order looks exactly like a missing one: a 403 would
+	// tell a stranger that the ID exists.
+	if errors.Is(err, order.ErrNotFound) || err == nil &amp;&amp; o.CustomerID != customerID(r) {
+		writeProblem(w, http.StatusNotFound, &quot;no order with that ID&quot;)
+		return
+	}
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toOrderJSON(o))
+}
+
+// checkoutProblem turns each checkout error into the right status code.
+func (a *api) checkoutProblem(w http.ResponseWriter, r *http.Request, err error) {
+	if oos, ok := errors.AsType[*checkout.OutOfStockError](err); ok { // Go 1.26+
+		writeProblem(w, http.StatusConflict, fmt.Sprintf(&quot;not enough %s: want %d, have %d&quot;, oos.SKU, oos.Want, oos.Have))
+		return
+	}
+	switch {
+	case errors.Is(err, checkout.ErrEmptyCart), errors.Is(err, checkout.ErrBadQty):
+		writeProblem(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, catalog.ErrNotFound):
+		writeProblem(w, http.StatusBadRequest, &quot;the cart has a product the shop doesn&#x27;t sell&quot;)
+	case errors.Is(err, checkout.ErrPayment):
+		// 502 Bad Gateway: the shop is fine, the payment provider said no
+		// (or didn&#x27;t answer). Nothing was charged.
+		writeProblem(w, http.StatusBadGateway, &quot;the payment didn&#x27;t go through; nothing was charged&quot;)
+	default:
+		a.fail(w, r, err)
+	}
+}
+</code></pre></figure></li>
+    <li>Register the new routes in <code>New</code> in <code>httpapi/server.go</code>. The two order routes change in Topic 38, when they start needing a login:
+      <figure class="code" data-in="shop/part-07/httpapi/server.go"><pre><code class="language-go">mux.HandleFunc(&quot;GET /v1/products/{sku}&quot;, a.getProduct)
+mux.HandleFunc(&quot;GET /v1/products&quot;, a.listProducts)
+mux.HandleFunc(&quot;POST /v1/orders&quot;, a.createOrder) // changes in Topic 38
+mux.HandleFunc(&quot;GET /v1/orders/{id}&quot;, a.getOrder) // changes in Topic 38
+</code></pre></figure></li>
+    <li>Add <code>httpapi/orders_test.go</code> and run it. One test overfills the body limit, one sells more mugs than exist, one makes the payment fail:
+      <figure class="code" data-src="shop/part-07/httpapi/orders_test.go"><pre><code class="language-go">package httpapi
+
+import (
+	&#34;encoding/json&#34;
+	&#34;errors&#34;
+	&#34;net/http&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+var errDeclinedForTest = errors.New(&#34;card declined&#34;)
+
+func TestCreateOrder(t *testing.T) {
+	s := newShop(t)
+	w := s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;TEA-01&#34;,&#34;qty&#34;:2},{&#34;sku&#34;:&#34;JAR-03&#34;,&#34;qty&#34;:1}]}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf(&#34;status = %d, want 201; body %s&#34;, w.Code, w.Body)
+	}
+	var o map[string]any
+	json.Unmarshal(w.Body.Bytes(), &amp;o)
+	if o[&#34;status&#34;] != &#34;paid&#34; || o[&#34;total&#34;] != 51250.0 || o[&#34;total_display&#34;] != &#34;₹512.50&#34; {
+		t.Errorf(&#34;order = %v&#34;, o)
+	}
+	loc := w.Header().Get(&#34;Location&#34;)
+	if loc != &#34;/v1/orders/&#34;+o[&#34;id&#34;].(string) {
+		t.Errorf(&#34;Location = %q, want /v1/orders/%v&#34;, loc, o[&#34;id&#34;])
+	}
+	// The Location really does lead to the order.
+	if g := s.do(t, &#34;GET&#34;, loc, &#34;&#34;); g.Code != http.StatusOK || !strings.Contains(g.Body.String(), `&#34;status&#34;:&#34;paid&#34;`) {
+		t.Errorf(&#34;GET %s = %d %s&#34;, loc, g.Code, g.Body)
+	}
+}
+
+func TestCreateOrderOutOfStock(t *testing.T) {
+	w := newShop(t).do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;MUG-02&#34;,&#34;qty&#34;:2}]}`)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `&#34;detail&#34;:&#34;not enough MUG-02: want 2, have 1&#34;`) {
+		t.Errorf(&#34;status = %d body %s, want 409 saying what&#39;s short&#34;, w.Code, w.Body)
+	}
+}
+
+func TestCreateOrderBadInput(t *testing.T) {
+	s := newShop(t)
+	for _, c := range []struct {
+		name, body string
+		want       int
+	}{
+		{&#34;unknown field&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;TEA-01&#34;,&#34;qty&#34;:1}],&#34;price&#34;:1}`, http.StatusBadRequest},
+		{&#34;not JSON&#34;, `{&#34;lines&#34;:`, http.StatusBadRequest},
+		{&#34;two objects&#34;, `{&#34;lines&#34;:[]} {&#34;lines&#34;:[]}`, http.StatusBadRequest},
+		{&#34;empty cart&#34;, `{&#34;lines&#34;:[]}`, http.StatusBadRequest},
+		{&#34;qty 0&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;TEA-01&#34;,&#34;qty&#34;:0}]}`, http.StatusBadRequest},
+		{&#34;unknown sku&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;NOPE-1&#34;,&#34;qty&#34;:1}]}`, http.StatusBadRequest},
+	} {
+		if w := s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, c.body); w.Code != c.want {
+			t.Errorf(&#34;%s: status = %d, want %d; body %s&#34;, c.name, w.Code, c.want, w.Body)
+		}
+	}
+}
+
+func TestCreateOrderTooBig(t *testing.T) {
+	big := `{&#34;lines&#34;:[` + strings.Repeat(`{&#34;sku&#34;:&#34;TEA-01&#34;,&#34;qty&#34;:1},`, 60000) + `{&#34;sku&#34;:&#34;TEA-01&#34;,&#34;qty&#34;:1}]}`
+	if w := newShop(t).do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, big); w.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf(&#34;status = %d, want 413&#34;, w.Code)
+	}
+}
+
+func TestCreateOrderPaymentDeclined(t *testing.T) {
+	s := newShop(t)
+	s.pay.Fail = errDeclinedForTest
+	if w := s.do(t, &#34;POST&#34;, &#34;/v1/orders&#34;, `{&#34;lines&#34;:[{&#34;sku&#34;:&#34;TEA-01&#34;,&#34;qty&#34;:1}]}`); w.Code != http.StatusBadGateway {
+		t.Errorf(&#34;status = %d, want 502 (the payment provider said no)&#34;, w.Code)
+	}
+}
+
+func TestGetOrderMissing(t *testing.T) {
+	if w := newShop(t).do(t, &#34;GET&#34;, &#34;/v1/orders/ord_nope&#34;, &#34;&#34;); w.Code != http.StatusNotFound {
+		t.Errorf(&#34;status = %d, want 404&#34;, w.Code)
+	}
+}
+
+func TestListPaging(t *testing.T) {
+	s := newShop(t)
+	w := s.do(t, &#34;GET&#34;, &#34;/v1/products?offset=1&amp;limit=1&#34;, &#34;&#34;)
+	// JSON field names are lowercase, like every other field the API sends.
+	for _, key := range []string{`&#34;items&#34;:`, `&#34;offset&#34;:1`, `&#34;limit&#34;:1`, `&#34;total&#34;:3`} {
+		if !strings.Contains(w.Body.String(), key) {
+			t.Errorf(&#34;body %s is missing %s&#34;, w.Body, key)
+		}
+	}
+	var p struct {
+		Items                []map[string]any
+		Offset, Limit, Total int
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &amp;p); err != nil {
+		t.Fatalf(&#34;%v: %s&#34;, err, w.Body)
+	}
+	// Products come in SKU order: JAR-03, MUG-02, TEA-01.
+	if p.Total != 3 || p.Offset != 1 || p.Limit != 1 || len(p.Items) != 1 || p.Items[0][&#34;sku&#34;] != &#34;MUG-02&#34; {
+		t.Errorf(&#34;page = %+v&#34;, p)
+	}
+	if w := s.do(t, &#34;GET&#34;, &#34;/v1/products?limit=abc&#34;, &#34;&#34;); w.Code != http.StatusBadRequest {
+		t.Errorf(&#34;limit=abc: status = %d, want 400&#34;, w.Code)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/httpapi" data-test-run="TestCreateOrder|TestGetOrderMissing|TestListPaging">=== RUN   TestCreateOrder
+--- PASS: TestCreateOrder
+=== RUN   TestGetOrderMissing
+--- PASS: TestGetOrderMissing
+=== RUN   TestListPaging
+--- PASS: TestListPaging
+PASS
+ok  	github.com/you/dukaan/httpapi</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-07</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How do struct tags work with <code>encoding/json</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> a tag like <code>`json:"name,omitempty"`</code> sets the JSON key and options for a field; only exported fields are encoded.</p>
+    <p>A tag is a string literal after a field, <code>`json:"name,opts"`</code>, read via reflection. The first part is the JSON key (empty keeps the field name), and options include <code>omitempty</code> (skip empty values), <code>omitzero</code> (skip zero values of any type), and <code>string</code> (encode a number as a JSON string). <code>json:"-"</code> skips the field entirely. Only exported fields are considered.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between <code>json.Unmarshal</code> and <code>json.NewDecoder</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>Unmarshal</code> works on bytes you already have; <code>NewDecoder</code> reads from a stream, like an HTTP body, and has extra options.</p>
+    <p><code>Unmarshal</code> takes a complete <code>[]byte</code>. <code>Decoder</code> reads from an <code>io.Reader</code> (an HTTP body, a file), can decode a stream of multiple values, and offers <code>DisallowUnknownFields()</code>, <code>UseNumber()</code> and <code>More()</code>. For HTTP handlers, use a Decoder on <code>r.Body</code> wrapped in <code>MaxBytesReader</code>. It doesn't read the whole body first, and it lets you enforce strictness.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Which HTTP methods are idempotent, and why does it matter?</summary><div class="answer">
+    <p><b>Short answer:</b> GET, PUT and DELETE are idempotent (repeating them changes nothing more); it matters because clients and proxies retry requests.</p>
+    <p>GET, HEAD, PUT, DELETE and OPTIONS are idempotent: doing them twice leaves the server in the same state as doing them once. POST (and usually PATCH) are not. It matters because networks fail: clients, proxies and load balancers retry. Retrying a POST can create duplicate orders or charges, so for such operations APIs accept an idempotency key and return the stored result on repeats.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Which status codes would you return for create, validation error, not found and server error?</summary><div class="answer">
+    <p><b>Short answer:</b> 201 Created for create, 422 (or 400) for validation errors, 404 for not found, and 500 for server errors.</p>
+    <p>Create: <b>201 Created</b> with a <code>Location</code> header and usually the resource body (or 202 Accepted if processing is async). Malformed JSON: <b>400</b>. Well-formed but invalid fields: <b>422</b> (some APIs use 400). Missing resource: <b>404</b>. State conflict (duplicate email, version mismatch): <b>409</b>. Unexpected failure: <b>500</b>, with a generic message and the details only in logs.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you reject unknown fields, and should you?</summary><div class="answer">
+    <p><b>Short answer:</b> call <code>DisallowUnknownFields()</code> on the decoder; it's a good idea for requests, because it catches typos and wrong clients early.</p>
+    <p>v1: <code>dec := json.NewDecoder(r.Body); dec.DisallowUnknownFields()</code>. v2: the <code>json.RejectUnknownMembers(true)</code> option. Rejecting catches client typos (<code>"qantity"</code>) that would otherwise be silently dropped, which is valuable for public APIs receiving requests. The tradeoff is forward compatibility: when <em>consuming</em> other services' responses, ignore unknown fields so they can add fields without breaking you.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you implement a PATCH where "not sent" differs from "set to zero"?</summary><div class="answer">
+    <p><b>Short answer:</b> use pointer fields: nil means "not sent", and a non-nil pointer to zero means "set it to zero".</p>
+    <p>Use pointer fields in the request struct: <code>Name *string `json:"name"`</code>. A nil pointer means the field was absent (or null). A non-nil pointer to <code>""</code> means "set to empty". Apply only non-nil fields. If you must distinguish explicit <code>null</code> from absent, use a custom type with <code>UnmarshalJSON</code> that records it was called, or decode into <code>map[string]json.RawMessage</code>. JSON Merge Patch (RFC 7396) formalizes these semantics.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Offset vs cursor pagination?</summary><div class="answer">
+    <p><b>Short answer:</b> offset skips N rows and gets slow and inconsistent on big, changing data; a cursor says "after this item", which stays fast and stable.</p>
+    <p>Offset (<code>LIMIT 20 OFFSET 4000</code>) is simple and allows jumping to page N, but the database still scans and discards the skipped rows (slow on deep pages), and inserts or deletes during browsing cause duplicates or gaps. Cursor/keyset pagination (<code>WHERE id &gt; $last ORDER BY id LIMIT 20</code>) uses the index, stays fast at any depth, and is stable under writes, but you can only go next/previous. Use cursors for feeds, histories and large datasets. Return an opaque <code>next_cursor</code> and always cap the limit.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you design error responses for an API?</summary><div class="answer">
+    <p><b>Short answer:</b> one consistent JSON shape for every error, usually RFC 9457 problem details, with field errors listed and no internal details leaked.</p>
+    <p>One consistent machine-readable shape for every error, typically RFC 9457 problem details: <code>type</code> (a URI identifying the error kind), <code>title</code>, <code>status</code>, <code>detail</code>, plus extensions like an <code>errors</code> array of field messages, sent as <code>application/problem+json</code>. Include a request or trace ID for support. Map internal errors to the right status in one place, and never expose stack traces, SQL or internal hostnames.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you customize the JSON form of a type?</summary><div class="answer">
+    <p><b>Short answer:</b> implement <code>MarshalJSON</code>/<code>UnmarshalJSON</code> (or the Text versions) on the type.</p>
+    <p>Implement <code>json.Marshaler</code> (<code>MarshalJSON() ([]byte, error)</code>) and <code>json.Unmarshaler</code> (<code>UnmarshalJSON([]byte) error</code> on a pointer receiver). For string-like representations, <code>encoding.TextMarshaler</code>/<code>TextUnmarshaler</code> is simpler and also works for map keys. Common uses: money, enums as strings, custom time formats, validation on decode. Avoid infinite recursion by converting to an alias type inside the method.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What does <code>encoding/json/v2</code> change, and how would you migrate?</summary><div class="answer">
+    <p><b>Short answer:</b> v2 is faster and stricter by default; v1 is unchanged, so migrate step by step, testing behavior that the stricter defaults change.</p>
+    <p>v2 (public in Go 1.27) is faster and has stricter defaults: exact case-sensitive field matching, errors on duplicate keys and invalid UTF-8, nil slices and maps encoded as <code>[]</code>/<code>{}</code>, a narrower <code>string</code> tag option, and options instead of Decoder methods (<code>RejectUnknownMembers</code>, <code>StringifyNumbers</code>, <code>Deterministic</code>…). <code>jsontext</code> gives a low-level streaming tokenizer. Migrate gradually: golden-file test current outputs, switch a package at a time, and use the compatibility options (for example <code>MatchCaseInsensitiveNames</code>, <code>FormatNilSliceAsNull</code>) where clients depend on v1 behavior.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you implement idempotency keys for <code>POST /payments</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> store the key with the first request's result; when the same key comes again, return the stored result instead of charging again.</p>
+    <p>Require an <code>Idempotency-Key</code> header (a client-generated UUID). On the first request, atomically insert the key with status "in progress" (a unique constraint, or Redis <code>SET NX</code>), process, then store the response status and body against the key with a TTL (for example 24h). Repeats with the same key return the stored response. A concurrent duplicate while it's in progress gets 409 or waits. The same key with a different body gets 422. Scope keys per client or account. This turns client retries into safe operations.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you evolve an API without breaking clients?</summary><div class="answer">
+    <p><b>Short answer:</b> only add things, like new optional fields and new endpoints; when you must break something, make a new version and give clients time to move.</p>
+    <p>Make only additive changes within a version: new optional request fields with safe defaults, new response fields, new endpoints. Never rename, remove or change the type or meaning of a field, and never make an optional field required. Clients should ignore unknown response fields. For breaking changes, introduce <code>/v2</code> (or a versioned media type), run both, announce deprecation with <code>Deprecation</code>/<code>Sunset</code> headers, measure traffic on v1, then retire it. Contract tests or OpenAPI diffs in CI catch accidental breaks.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Tags: rename, <code>omitempty</code>, <code>omitzero</code> (times and structs), <code>-</code> for secrets. Only exported fields are encoded.</li>
+    <li>Decode requests strictly: <code>MaxBytesReader</code>, <code>DisallowUnknownFields</code>, a single object, friendly messages.</li>
+    <li>Plural resources, correct status codes, problem-details errors, cursor pagination, and idempotency keys for POST.</li>
+    <li>Money as whole numbers, times as RFC 3339 UTC, <code>UseNumber</code> for big IDs.</li>
+    <li>v2 (Go 1.27) has stricter, faster defaults. v1 behavior is unchanged.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

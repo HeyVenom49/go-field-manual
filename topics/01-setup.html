@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Setup &amp; Your First Program · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/go-toolchain.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="01-setup">
+<main class="topic">
+<header>
+  <p class="kicker">Part 0, topic 1</p>
+  <h1>Setup &amp; Your First Program</h1>
+  <p class="lede">Install Go, write your first program, and learn the few commands you'll use every day. Then see why so many companies choose Go for their backends.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p>Go is a language made at Google in 2009 for building large networked services. Two words describe it:</p>
+  <ul>
+    <li><strong>Compiled:</strong> before your program runs, a tool turns all of it into machine code, a file the computer runs directly.</li>
+    <li><strong>Statically typed:</strong> every variable has a fixed type (number, text, …), and mistakes like adding a number to text are caught when you build, not when the program runs.</li>
+  </ul>
+  <p>Go leaves many features out on purpose, so code stays easy to read. Code written by someone else usually looks just like code you would write.</p>
+
+  <aside class="hook"><p>Compiling is like translating a whole book before anyone reads it: the translator finds every mistake first, and readers get a finished copy. Most JavaScript is translated while it is being read, so some mistakes only show up on the page where they happen.</p><p><b>Remember:</b> Go checks the whole program before it ever runs.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> Node or the browser reads your JavaScript and runs it on the fly (it is interpreted, or compiled while it runs, which is called JIT). Go is compiled in advance into machine code, so type errors show up when you build, not when a user clicks something.</aside>
+
+  <h3>Why backend teams choose Go</h3>
+  <ul>
+    <li><strong>One file to deploy.</strong> <code>go build</code> makes a single file, and the server needs nothing else installed to run it. Container images can be just a few megabytes.</li>
+    <li><strong>Doing many things at once is built in.</strong> Goroutines and channels make it cheap to handle thousands of requests at the same time (Part 4).</li>
+    <li><strong>Fast enough and simple enough.</strong> It is much faster than Python or Node for heavy computing, and much simpler than C++ or Java.</li>
+    <li><strong>A great standard library.</strong> HTTP servers, JSON, encryption, testing and profiling all come built in.</li>
+    <li><strong>Fast builds and strict tools.</strong> There is one official formatter (<code>gofmt</code>), so nobody argues about code style.</li>
+  </ul>
+  <p>Docker, Kubernetes, Terraform, Prometheus and the backends of many companies (Uber, Cloudflare, Twitch, Monzo) are written in Go.</p>
+
+  <h3>Install</h3>
+  <p>On a Mac, run <code>brew install go</code>, or download the installer from <a href="https://go.dev/dl/">go.dev/dl</a>. Then check that it works:</p>
+  <figure class="code"><pre><code class="language-sh">$ go version
+go version go1.27.5 darwin/arm64</code></pre></figure>
+  <p>For an editor, use VS Code with the official <strong>Go</strong> extension, or GoLand. Both use <code>gopls</code>, Go's helper program for editors, which gives you autocomplete, go-to-definition and errors as you type.</p>
+
+  <h3>Start a project (a module)</h3>
+  <p>A <strong>module</strong> is a project: it has a name and a list of the other code it uses (its dependencies). <code>go mod init</code> creates the module's <code>go.mod</code> file. The name is usually where the code lives on GitHub.</p>
+  <aside class="hook"><p><code>go.mod</code> is the label on a moving box: the box's name (where it lives) and a list of what else must come with it.</p><p><b>Remember:</b> one <code>go.mod</code> = one project, named by where it lives.</p></aside>
+  <figure class="code"><pre><code class="language-sh">$ mkdir orders-api &amp;&amp; cd orders-api
+$ go mod init github.com/you/orders-api
+go: creating new go.mod: module github.com/you/orders-api
+
+$ cat go.mod
+module github.com/you/orders-api
+
+go 1.27</code></pre></figure>
+
+  <h3>The commands you'll use every day</h3>
+  <table>
+    <tr><th>Command</th><th>What it does</th></tr>
+    <tr><td><code>go run .</code></td><td>Builds the program into a temporary file and runs it. Great while you're developing.</td></tr>
+    <tr><td><code>go build</code></td><td>Builds a program file you can ship (<code>./orders-api</code>).</td></tr>
+    <tr><td><code>go test ./...</code></td><td>Runs every test in the module. <code>./...</code> means "this folder and every folder inside it".</td></tr>
+    <tr><td><code>go fmt ./...</code></td><td>Formats code the one official way. Editors do this when you save.</td></tr>
+    <tr><td><code>go vet ./...</code></td><td>Finds code that compiles but is probably wrong, such as a <code>Printf</code> with the wrong verb.</td></tr>
+    <tr><td><code>go get pkg@v1.2.3</code></td><td>Adds or upgrades a dependency in <code>go.mod</code>.</td></tr>
+    <tr><td><code>go mod tidy</code></td><td>Adds missing dependencies and removes unused ones. Run it before you commit.</td></tr>
+    <tr><td><code>go install pkg@latest</code></td><td>Builds a tool, such as a linter, and puts it in <code>$GOPATH/bin</code>.</td></tr>
+    <tr><td><code>go doc fmt.Println</code></td><td>Shows documentation in the terminal.</td></tr>
+    <tr><td><code>go env</code></td><td>Shows Go's settings (GOPATH, GOOS, GOARCH, GOPROXY…).</td></tr>
+  </table>
+
+  <aside class="hook"><p><code>go run</code> is tasting while you cook: quick, and nothing is kept. <code>go build</code> is packing the finished food in a tiffin box: one thing you can carry anywhere and open later.</p><p><b>Remember:</b> <code>run</code> to try it, <code>build</code> to ship it.</p></aside>
+
+  <h3>Run the examples in this guide</h3>
+  <p>Every program on these pages is in the <code>code/</code> folder next to this guide. From a terminal:</p>
+  <figure class="code"><pre><code class="language-sh">$ cd quick_guide/code
+$ go run ./01-setup/hello
+Hello, backend!</code></pre></figure>
+</section>
+
+<section id="animation">
+  <h2>Animation: what <code>go build</code> does</h2>
+  <div class="anim" data-anim="go-toolchain" aria-label="Animation of the Go build pipeline from source files to a deployed binary"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Shipping an orders service as one file</h3>
+    <p>A team runs an <code>orders-api</code> on Kubernetes. Their Dockerfile builds the Go program first, then copies <em>only that one file</em> into an empty image (Topic 46). The final image is about 10 MB and starts in milliseconds. It has almost nothing an attacker could use: no shell, no package manager, no interpreter.</p>
+    <p>When a bug is fixed, the CI pipeline runs <code>go vet</code> and <code>go test</code>, builds for Linux with <code>GOOS=linux GOARCH=amd64</code>, and rolls out the new file. Nobody has to make sure the servers have the right language version installed.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Hello, backend</h3>
+  <p>The smallest complete program. <code>package main</code> plus <code>func main()</code> makes it something you can run. <code>fmt</code> is the standard package for formatting and printing.</p>
+  <figure class="code" data-src="01-setup/hello/main.go"><pre><code class="language-go">// Every runnable Go program is a package named main with a func main.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	fmt.Println(&#34;Hello, backend!&#34;)
+}
+</code></pre><pre class="output" data-run="01-setup/hello">Hello, backend!</pre></figure>
+
+  <h3>A startup banner</h3>
+  <p>Real services print what they are and which address they listen on. <code>Printf</code> takes a format string with placeholders: <code>%s</code> for text, <code>%d</code> for whole numbers, and <code>%v</code> for "any value, shown the default way".</p>
+  <figure class="code" data-src="01-setup/banner/main.go"><pre><code class="language-go">// A service prints a startup banner: name, version and the port it listens on.
+package main
+
+import &#34;fmt&#34;
+
+const (
+	serviceName = &#34;orders-api&#34;
+	version     = &#34;1.4.2&#34;
+)
+
+func main() {
+	port := 8080
+	fmt.Printf(&#34;%s v%s starting on :%d\n&#34;, serviceName, version, port)
+	fmt.Println(&#34;ready to accept requests&#34;)
+}
+</code></pre><pre class="output" data-run="01-setup/banner">orders-api v1.4.2 starting on :8080
+ready to accept requests</pre></figure>
+
+  <h3>What the program knows about itself</h3>
+  <p>The <code>runtime</code> package tells you how the program was built. The output depends on your machine.</p>
+  <figure class="code" data-src="01-setup/buildinfo/main.go"><pre><code class="language-go">// The compiled binary knows which Go version built it and which OS/CPU it targets.
+// Cross-compile for a Linux server from a Mac with: GOOS=linux GOARCH=amd64 go build
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;runtime&#34;
+)
+
+func main() {
+	fmt.Println(&#34;built with:&#34;, runtime.Version())
+	fmt.Println(&#34;target:    &#34;, runtime.GOOS+&#34;/&#34;+runtime.GOARCH)
+	fmt.Println(&#34;CPUs seen: &#34;, runtime.NumCPU())
+}
+</code></pre><pre class="output" data-output="illustrative" data-run="01-setup/buildinfo">built with: go1.27.5
+target:     darwin/arm64
+CPUs seen:  10</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Unused imports and variables stop the build</strong><p>Go refuses to build if you import a package, or declare a variable inside a function, and never use it. That feels strict at first, but it keeps code clean. While experimenting, write <code>_ = x</code>, or let your editor's goimports tool remove the import.</p></div>
+  <div class="gotcha"><strong><code>go run main.go</code> only builds that one file</strong><p>If your package is split across several files, <code>go run main.go</code> fails with "undefined" errors. Use <code>go run .</code> to build the whole package.</p></div>
+  <div class="gotcha"><strong>The opening brace must stay on the same line</strong><p>Go adds semicolons at the end of lines for you. So if you put <code>{</code> on its own line after <code>func main()</code>, you get a syntax error. <code>gofmt</code> fixes this for you.</p></div>
+  <div class="gotcha"><strong>Commit <code>go.sum</code></strong><p><code>go.sum</code> holds a fingerprint (checksum) of every dependency, so a build can't quietly download code that someone tampered with. Keep it in git next to <code>go.mod</code>.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>From this topic to the end of the guide, you build one real project: <strong>dukaan</strong>, the backend of an online shop. Each topic adds one piece. Today you create the project and make it print its name and version.</p>
+  <ol class="build-files">
+    <li>Make a folder and turn it into a module. Use your own GitHub name instead of <code>you</code>:
+      <figure class="code"><pre><code class="language-sh">$ mkdir dukaan &amp;&amp; cd dukaan
+$ go mod init github.com/you/dukaan</code></pre></figure></li>
+    <li>Create <code>cmd/dukaan/version.go</code>. The version lives in one place, so every part of the program prints the same one:
+      <figure class="code" data-src="shop/part-00/cmd/dukaan/version.go"><pre><code class="language-go">package main
+
+// version is the shop&#39;s version. Bump it when you release.
+const version = &#34;0.1.0&#34;
+
+// banner is the first line the program prints.
+func banner() string {
+	return &#34;dukaan &#34; + version
+}
+</code></pre></figure></li>
+    <li>Create <code>cmd/dukaan/main.go</code>, then run it with <code>go run ./cmd/dukaan</code>:
+      <figure class="code" data-src="shop/part-00/cmd/dukaan/main.go"><pre><code class="language-go">// Command dukaan is the online shop backend you build through the guide.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	fmt.Println(banner())
+}
+</code></pre>
+<pre class="output" data-run="shop/part-00/cmd/dukaan">dukaan 0.1.0</pre></figure></li>
+    <li>Add a test, <code>cmd/dukaan/version_test.go</code>, and run it with <code>go test -v ./cmd/dukaan</code> (<code>-v</code> lists each test by name). Every step from now on comes with a test like this, so you always know your code works:
+      <figure class="code" data-src="shop/part-00/cmd/dukaan/version_test.go"><pre><code class="language-go">package main
+
+import &#34;testing&#34;
+
+func TestVersion(t *testing.T) {
+	if version != &#34;0.1.0&#34; {
+		t.Errorf(&#34;version = %q, want %q&#34;, version, &#34;0.1.0&#34;)
+	}
+	if got, want := banner(), &#34;dukaan 0.1.0&#34;; got != want {
+		t.Errorf(&#34;banner() = %q, want %q&#34;, got, want)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-00/cmd/dukaan">=== RUN   TestVersion
+--- PASS: TestVersion
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p><code>cmd/dukaan</code> is where Go projects usually keep the code for one program: <code>cmd/</code> holds one folder per program you can run. By Topic 55, this folder is a full shop backend you can show in interviews.</p>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-00</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>Why would a company choose Go for a backend service?</summary><div class="answer">
+    <p><b>Short answer:</b> it's simple to read, fast, easy to deploy as one file, and good at handling many requests at once.</p>
+    <p>Go builds into a single file with everything included, so deploying is simple and containers are tiny. Goroutines make it cheap to wait on many network calls at once, which suits services that handle lots of requests. It runs much faster than interpreted languages while staying easy to read, and the standard library covers HTTP, JSON, encryption and testing. Strict tools (gofmt, vet) keep large codebases consistent across teams.</p>
+    <p>The downsides: it is less expressive than some languages (no exceptions, simple generics). It also uses a garbage collector, which can pause the program briefly, so it isn't the first choice for hard real-time systems.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is the difference between <code>go run</code> and <code>go build</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>go run</code> builds and runs right away, then throws the file away; <code>go build</code> keeps the file so you can ship it.</p>
+    <p><code>go run</code> builds the package into a temporary place, runs it, and deletes it. That's handy while developing. <code>go build</code> builds the program and leaves it on disk so you can run or ship it later. Both do a full build: Go never interprets source code.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What makes a Go program executable?</summary><div class="answer">
+    <p><b>Short answer:</b> it must be in <code>package main</code> and have a <code>func main()</code>.</p>
+    <p><code>func main()</code> takes no parameters and returns nothing. A package with any other name is a library that other code imports. Command-line arguments come from <code>os.Args</code>, and you set the exit code with <code>os.Exit</code>, not through <code>main</code>.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What are <code>go.mod</code> and <code>go.sum</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>go.mod</code> lists your module's name and the versions it depends on; <code>go.sum</code> holds fingerprints of those dependencies so nobody can swap the code.</p>
+    <p><code>go.mod</code> declares the module path (the name others import it by), the Go version, and the dependency versions it needs. <code>go.sum</code> stores a cryptographic hash (a fingerprint) of each dependency's content, so every build checks it downloaded exactly the same code. Both go into version control.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why does Go refuse to compile a program with an unused import or variable?</summary><div class="answer">
+    <p><b>Short answer:</b> on purpose: unused code slows builds and often hides a bug.</p>
+    <p>Unused imports slow builds and hide dead code. An unused variable is often a mistake: you assigned something and forgot to use it, or accidentally made a new variable with the same name as the one you meant (shadowing). Making it an error keeps code clean without needing an extra tool. Note that unused variables at <em>package level</em> and unused function parameters are allowed.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What do <code>gofmt</code> and <code>go vet</code> do, and how are they different?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>gofmt</code> fixes how code looks; <code>go vet</code> looks for code that compiles but is probably a bug.</p>
+    <p><code>gofmt</code> only changes layout: indentation (tabs), spacing and alignment. There is one official style, so code reviews never argue about formatting. <code>go vet</code> checks for likely bugs that still compile: <code>Printf</code> verbs that don't match the arguments, copying a <code>sync.Mutex</code>, code that can never run, typos in struct tags. Teams usually run both in CI, plus a bigger linter like staticcheck or golangci-lint (Topic 33).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What was GOPATH, and what replaced it?</summary><div class="answer">
+    <p><b>Short answer:</b> GOPATH was one shared folder for all Go code with no versions; Go modules replaced it, giving each project its own <code>go.mod</code> with pinned versions.</p>
+    <p>Before Go 1.11, all Go code had to live in one folder, <code>$GOPATH/src</code>, and there was no built-in way to pick versions, so two projects couldn't use different versions of the same library. With <strong>Go modules</strong>, each project has its own <code>go.mod</code> with fixed versions and can live anywhere on disk. GOPATH still exists, but only as the place where downloaded modules (<code>$GOPATH/pkg/mod</code>) and installed tools (<code>$GOPATH/bin</code>) are kept.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you build a Linux binary on a Mac?</summary><div class="answer">
+    <p><b>Short answer:</b> set two environment variables: <code>GOOS=linux GOARCH=amd64 go build</code>.</p>
+    <p>For example, <code>GOOS=linux GOARCH=amd64 go build -o orders-api</code>. Building for another system (cross-compiling) is built into Go. As long as your code doesn't use cgo (calling C code), you don't need any extra compilers. For ARM servers such as AWS Graviton, use <code>GOARCH=arm64</code>.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What does "statically linked binary" mean for Go, and when is it not fully static?</summary><div class="answer">
+    <p><b>Short answer:</b> everything the program needs is inside one file, unless cgo is used, in which case it may still need the system's C library.</p>
+    <p>The Go linker puts your code, the parts of the standard library you use, and the runtime (the garbage collector, the goroutine scheduler and the memory allocator) into one file, so the server doesn't need a language runtime installed. But when cgo is involved, the program can still depend on the system's C library at run time. Examples: the <code>net</code> package's cgo DNS resolver, or <code>os/user</code> on some systems. Building with <code>CGO_ENABLED=0</code> forces the pure-Go versions and gives a fully static file that runs in an empty <code>scratch</code> or distroless image. That's the usual setting for containers.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How does Go ensure reproducible dependency resolution?</summary><div class="answer">
+    <p><b>Short answer:</b> it picks the oldest version that satisfies everyone (Minimal Version Selection), and <code>go.sum</code> checks the downloaded code hasn't changed.</p>
+    <p>With <strong>Minimal Version Selection</strong>, for each dependency Go picks the <em>lowest</em> version that every part of your project accepts, not the newest one available. So your build doesn't change just because a library published a new release. Versions only change when someone edits <code>go.mod</code> with <code>go get</code>. <code>go.sum</code> plus the public checksum database (sum.golang.org) catch tampering, and GOPROXY keeps copies of modules even if the original repository disappears. <code>go mod vendor</code> can copy all dependencies into your repo for builds with no internet.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Go is compiled and statically typed, and builds into one self-contained file.</li>
+    <li>A program you can run is <code>package main</code> with <code>func main()</code>.</li>
+    <li><code>go mod init</code> starts a module. Commit both <code>go.mod</code> and <code>go.sum</code>.</li>
+    <li>Daily commands: <code>run</code>, <code>build</code>, <code>test</code>, <code>fmt</code>, <code>vet</code>, <code>mod tidy</code>.</li>
+    <li>Unused imports and variables stop the build. Use <code>go run .</code>, not <code>go run main.go</code>.</li>
+    <li>Build for other systems with <code>GOOS</code>/<code>GOARCH</code>. Use <code>CGO_ENABLED=0</code> for fully static container builds.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

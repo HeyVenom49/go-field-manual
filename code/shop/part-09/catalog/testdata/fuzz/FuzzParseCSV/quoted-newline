@@ -1,0 +1,2 @@
+go test fuzz v1
+string("sku,name,category,price,stock\nTEA-01,\"Assam\ntea\",x,250.5,3\n")

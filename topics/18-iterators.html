@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Iterators &amp; the slices/maps Packages · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/iter-yield.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="18-iterators">
+<main class="topic">
+<header>
+  <p class="kicker">Part 2, topic 18</p>
+  <h1>Iterators &amp; the slices/maps Packages</h1>
+  <p class="lede">Since Go 1.23 you can <code>range</code> over a function. These iterators hand out values one at a time, only when asked (<em>lazily</em>), from APIs, database rows or generated sequences. The <code>slices</code> and <code>maps</code> packages are built around them.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p>The <code>iter</code> package defines two function types:</p>
+  <pre><code class="language-go">type Seq[V any]     func(yield func(V) bool)
+type Seq2[K, V any] func(yield func(K, V) bool)</code></pre>
+  <p>An iterator is a function that <strong>pushes</strong> each value to a function called <code>yield</code>. When you write <code>for v := range seq</code>, the compiler turns your loop body into that <code>yield</code> function. <code>yield</code> returns <code>true</code> to ask for more, and <code>false</code> when the loop ended early (<code>break</code>, <code>return</code>, <code>goto</code>, or a panic). After <code>yield</code> returns false, the iterator <strong>must</strong> stop calling it, or the program panics.</p>
+  <aside class="hook"><p>An iterator is a waiter bringing dishes one at a time. After each dish the waiter asks "another?" (<code>yield</code> returns <code>true</code>). Say no with <code>break</code> and <code>yield</code> returns <code>false</code>: the kitchen must stop cooking.</p><p><b>Remember:</b> When <code>yield</code> returns <code>false</code>, stop.</p></aside>
+  <pre><code class="language-go">func Countdown(n int) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		for i := n; i &gt; 0; i-- {
+			if !yield(i) {
+				return
+			}
+		}
+	}
+}</code></pre>
+
+  <h3>What you can range over</h3>
+  <table>
+    <tr><th>Form</th><th>Gives you</th></tr>
+    <tr><td><code>for i := range 10</code></td><td>0 … 9 (Go 1.22)</td></tr>
+    <tr><td><code>for v := range seq</code></td><td>values from an <code>iter.Seq[V]</code></td></tr>
+    <tr><td><code>for k, v := range seq2</code></td><td>pairs from an <code>iter.Seq2[K, V]</code></td></tr>
+    <tr><td><code>for range seq</code></td><td>just runs it (rarely useful)</td></tr>
+  </table>
+
+  <h3>Push vs pull</h3>
+  <p>Range-over-func iterators <em>push</em> values to you. Sometimes you need to <em>pull</em> values one at a time yourself, for example to walk two sequences side by side. <code>iter.Pull(seq)</code> gives you a <code>next()</code> function and a <code>stop()</code> function. Always <code>defer stop()</code>.</p>
+  <aside class="hook"><p>A push iterator is a conveyor belt: items come to you. A pull iterator is a vending machine: you press the button each time you want the next one.</p><p><b>Remember:</b> <code>range</code> pushes; <code>iter.Pull</code> lets you pull.</p></aside>
+
+  <h3>Standard library helpers</h3>
+  <ul>
+    <li><strong>Make iterators:</strong> <code>slices.All</code> (index, value), <code>slices.Values</code>, <code>slices.Backward</code>, <code>maps.Keys</code>, <code>maps.Values</code>, <code>maps.All</code>, <code>strings.Lines</code>, <code>strings.SplitSeq</code>, <code>strings.FieldsSeq</code>.</li>
+    <li><strong>Use iterators:</strong> <code>slices.Collect</code>, <code>slices.Sorted</code>, <code>slices.SortedFunc</code>, <code>slices.AppendSeq</code>, <code>maps.Collect</code>, <code>maps.Insert</code>.</li>
+    <li><strong>Classic slice functions</strong> (Go 1.21): <code>Sort</code>, <code>SortFunc</code>, <code>SortStableFunc</code>, <code>BinarySearch(Func)</code>, <code>Contains</code>, <code>Index(Func)</code>, <code>Max(Func)</code>, <code>Compact</code>, <code>Reverse</code>, <code>Equal</code>, <code>Insert</code>, <code>Delete</code>, <code>Clone</code>.</li>
+  </ul>
+
+  <aside class="js-note"><b>In JS →</b> This is like a generator: <code>function* orders() { yield o }</code> used with <code>for…of</code>. But JS generators are <em>pulled</em> (the loop calls <code>next()</code>), while Go's iterators <em>push</em> (the iterator calls your loop body). JS calls <code>return()</code> on the generator when you exit early; in Go, <code>yield</code> returns false. <code>iter.Pull</code> gives you a JS-style <code>next()</code> when you need one.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: who calls whom</h2>
+  <div class="anim" data-anim="iter-yield" aria-label="Animation of an iterator calling yield for each order and stopping on break"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Exporting a million orders without a million-element slice</h3>
+    <p>A nightly export job used to call <code>ListAllOrders() []Order</code>, which loaded every row into memory: 1.2 GB on a busy day. The container ran out of memory and was killed (an "OOM kill"). It was rewritten as <code>AllOrders(ctx) iter.Seq2[Order, error]</code>, which fetches 1,000 rows per page and yields them one by one. The CSV writer just ranges over it, so memory stays at about one page.</p>
+    <p>A correct iterator stops when <code>yield</code> returns false. So the "find the first failed payment" query stops after the first match, and the remaining pages are never fetched. Elsewhere, the team replaced hand-written key-sorting loops with <code>slices.Sorted(maps.Keys(m))</code>, so JSON output and logs always come out in the same order.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Streaming results page by page</h3>
+  <figure class="code" data-src="18-iterators/pages/main.go"><pre><code class="language-go">// An iterator streams paginated results lazily: pages are fetched only as the
+// loop needs them, and breaking out stops the fetching.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;iter&#34;
+)
+
+type Order struct {
+	ID    int
+	Total int
+}
+
+// fetchPage simulates one API or DB call returning up to 3 orders.
+func fetchPage(page int, calls *int) []Order {
+	*calls++
+	if page &gt; 3 {
+		return nil
+	}
+	var out []Order
+	for i := range 3 {
+		id := (page-1)*3 + i + 1
+		out = append(out, Order{ID: id, Total: id * 1000})
+	}
+	return out
+}
+
+// AllOrders returns an iter.Seq[Order]: a func(yield func(Order) bool).
+func AllOrders(calls *int) iter.Seq[Order] {
+	return func(yield func(Order) bool) {
+		for page := 1; ; page++ {
+			batch := fetchPage(page, calls)
+			if len(batch) == 0 {
+				return
+			}
+			for _, o := range batch {
+				if !yield(o) { // the loop body said stop (break/return)
+					return
+				}
+			}
+		}
+	}
+}
+
+func main() {
+	calls := 0
+	sum := 0
+	for o := range AllOrders(&amp;calls) { // range-over-func (Go 1.23+)
+		sum += o.Total
+	}
+	fmt.Println(&#34;all orders total:&#34;, sum, &#34;| page fetches:&#34;, calls)
+
+	calls = 0
+	for o := range AllOrders(&amp;calls) {
+		if o.Total &gt; 4000 {
+			fmt.Println(&#34;first big order:&#34;, o.ID)
+			break // yield returns false; the iterator stops fetching
+		}
+	}
+	fmt.Println(&#34;page fetches after early break:&#34;, calls)
+}
+</code></pre><pre class="output" data-run="18-iterators/pages">all orders total: 45000 | page fetches: 4
+first big order: 5
+page fetches after early break: 2</pre></figure>
+
+  <h3>Lazy pipelines: <code>Filter</code>, <code>Map</code>, <code>Take</code></h3>
+  <p>Only 3 of the 5 emails are read: <code>Take</code> stops the whole chain as soon as it has 2 results.</p>
+  <figure class="code" data-src="18-iterators/adapters/main.go"><pre><code class="language-go">// Iterators compose: generic Filter and Map adapters build a lazy pipeline.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;iter&#34;
+	&#34;slices&#34;
+	&#34;strings&#34;
+)
+
+func Filter[V any](seq iter.Seq[V], keep func(V) bool) iter.Seq[V] {
+	return func(yield func(V) bool) {
+		for v := range seq {
+			if keep(v) &amp;&amp; !yield(v) {
+				return
+			}
+		}
+	}
+}
+
+func Map[V, W any](seq iter.Seq[V], f func(V) W) iter.Seq[W] {
+	return func(yield func(W) bool) {
+		for v := range seq {
+			if !yield(f(v)) {
+				return
+			}
+		}
+	}
+}
+
+// Take stops after n values: the upstream iterators stop too.
+func Take[V any](seq iter.Seq[V], n int) iter.Seq[V] {
+	return func(yield func(V) bool) {
+		if n &lt;= 0 {
+			return
+		}
+		count := 0
+		for v := range seq {
+			if !yield(v) {
+				return
+			}
+			count++
+			if count == n {
+				return
+			}
+		}
+	}
+}
+
+func main() {
+	emails := []string{&#34;asha@x.io&#34;, &#34;bot@spam.biz&#34;, &#34;ravi@x.io&#34;, &#34;meera@x.io&#34;, &#34;dev@x.io&#34;}
+
+	seen := 0
+	src := func(yield func(string) bool) { // a hand-written Seq that counts reads
+		for _, e := range emails {
+			seen++
+			if !yield(e) {
+				return
+			}
+		}
+	}
+
+	pipeline := Take(Map(Filter(src, func(e string) bool {
+		return strings.HasSuffix(e, &#34;@x.io&#34;)
+	}), strings.ToUpper), 2)
+
+	fmt.Println(slices.Collect(pipeline))
+	fmt.Println(&#34;elements read from source:&#34;, seen, &#34;of&#34;, len(emails))
+}
+</code></pre><pre class="output" data-run="18-iterators/adapters">[ASHA@X.IO RAVI@X.IO]
+elements read from source: 3 of 5</pre></figure>
+
+  <h3>The <code>slices</code> and <code>maps</code> packages</h3>
+  <figure class="code" data-src="18-iterators/stdlib/main.go"><pre><code class="language-go">// The slices and maps packages produce and consume iterators.
+package main
+
+import (
+	&#34;cmp&#34;
+	&#34;fmt&#34;
+	&#34;maps&#34;
+	&#34;slices&#34;
+)
+
+type Product struct {
+	SKU   string
+	Price int
+}
+
+func main() {
+	stock := map[string]int{&#34;tee&#34;: 4, &#34;mug&#34;: 12, &#34;cap&#34;: 0, &#34;bag&#34;: 7}
+
+	// maps.Keys returns an iter.Seq; slices.Sorted collects and sorts it
+	fmt.Println(&#34;skus:&#34;, slices.Sorted(maps.Keys(stock)))
+
+	for i, v := range slices.All([]string{&#34;a&#34;, &#34;b&#34;}) { // iter.Seq2[int, string]
+		fmt.Print(i, &#34;=&#34;, v, &#34; &#34;)
+	}
+	fmt.Println()
+
+	for _, v := range slices.Backward([]int{1, 2, 3}) { // Seq2: index, value from the end
+		fmt.Print(v, &#34; &#34;)
+	}
+	fmt.Println()
+
+	products := []Product{{&#34;MUG&#34;, 499}, {&#34;TEE&#34;, 799}, {&#34;CAP&#34;, 299}}
+	slices.SortFunc(products, func(a, b Product) int { return cmp.Compare(a.Price, b.Price) })
+	fmt.Println(&#34;by price:&#34;, products)
+
+	i, found := slices.BinarySearchFunc(products, 499, func(p Product, price int) int {
+		return cmp.Compare(p.Price, price)
+	})
+	fmt.Println(&#34;499 at index&#34;, i, found)
+
+	fmt.Println(slices.Contains([]string{&#34;go&#34;, &#34;sql&#34;}, &#34;go&#34;), slices.Index([]int{5, 7, 9}, 9))
+	fmt.Println(&#34;max price:&#34;, slices.MaxFunc(products, func(a, b Product) int { return cmp.Compare(a.Price, b.Price) }).SKU)
+
+	inStock := maps.Collect(func(yield func(string, int) bool) {
+		for k, v := range maps.All(stock) {
+			if v &gt; 0 &amp;&amp; !yield(k, v) {
+				return
+			}
+		}
+	})
+	fmt.Println(&#34;in stock:&#34;, len(inStock), &#34;products&#34;)
+}
+</code></pre><pre class="output" data-run="18-iterators/stdlib">skus: [bag cap mug tee]
+0=a 1=b 
+3 2 1 
+by price: [{CAP 299} {MUG 499} {TEE 799}]
+499 at index 1 true
+true 2
+max price: TEE
+in stock: 3 products</pre></figure>
+
+  <h3>Pull iterators: merging two sorted streams</h3>
+  <figure class="code" data-src="18-iterators/pull/main.go"><pre><code class="language-go">// iter.Pull turns a push iterator into next()/stop() calls, which you need
+// to walk two sequences side by side, e.g. merging two sorted streams.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;iter&#34;
+	&#34;slices&#34;
+)
+
+func merge(a, b iter.Seq[int]) []int {
+	nextA, stopA := iter.Pull(a)
+	defer stopA() // always call stop, or the paused iterator is never cleaned up
+	nextB, stopB := iter.Pull(b)
+	defer stopB()
+
+	var out []int
+	va, okA := nextA()
+	vb, okB := nextB()
+	for okA || okB {
+		if okA &amp;&amp; (!okB || va &lt;= vb) {
+			out = append(out, va)
+			va, okA = nextA()
+		} else {
+			out = append(out, vb)
+			vb, okB = nextB()
+		}
+	}
+	return out
+}
+
+func main() {
+	dbIDs := slices.Values([]int{1, 4, 9, 12})
+	cacheIDs := slices.Values([]int{2, 3, 10})
+	fmt.Println(merge(dbIDs, cacheIDs))
+}
+</code></pre><pre class="output" data-run="18-iterators/pull">[1 2 3 4 9 10 12]</pre></figure>
+
+  <h3>What happens if you ignore <code>yield</code>'s result</h3>
+  <p>The panic is recovered here so you can see the message. <code>bad: 2</code> appears because <code>return n</code> had already set the named result to 2 before the iterator's next <code>yield</code> call panicked.</p>
+  <figure class="code" data-src="18-iterators/badyield/main.go"><pre><code class="language-go">// A buggy iterator that ignores yield&#39;s return value panics when the loop breaks.
+package main
+
+import &#34;fmt&#34;
+
+func badNumbers(yield func(int) bool) {
+	for i := range 5 {
+		yield(i) // BUG: result ignored, keeps calling after the loop body said stop
+	}
+}
+
+func goodNumbers(yield func(int) bool) {
+	for i := range 5 {
+		if !yield(i) {
+			return
+		}
+	}
+}
+
+func firstOver(seq func(func(int) bool), limit int) (found int) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Println(&#34;panic:&#34;, r)
+		}
+	}()
+	for n := range seq {
+		if n &gt; limit {
+			return n
+		}
+	}
+	return -1
+}
+
+func main() {
+	fmt.Println(&#34;good:&#34;, firstOver(goodNumbers, 1))
+	fmt.Println(&#34;bad:&#34;, firstOver(badNumbers, 1))
+}
+</code></pre><pre class="output" data-run="18-iterators/badyield">good: 2
+panic: runtime error: range function continued iteration after function for loop body returned false
+bad: 2</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Not checking what <code>yield</code> returns</strong><p>Every <code>yield(v)</code> call must be written <code>if !yield(v) { return }</code>. Otherwise a <code>break</code> in the caller's loop causes a panic.</p></div>
+  <div class="gotcha"><strong>Iterators you can only use once</strong><p>An iterator reading from a network stream or a <code>*sql.Rows</code> can't be looped over twice. Say in the docs whether yours can be reused (<code>slices.Values</code> can; a database cursor can't).</p></div>
+  <div class="gotcha"><strong>Forgetting <code>stop()</code> with <code>iter.Pull</code></strong><p>A paused pull iterator holds on to its resources until <code>stop</code> is called, or it runs to the end. Always <code>defer stop()</code>.</p></div>
+  <div class="gotcha"><strong>Errors in iterators</strong><p><code>iter.Seq[V]</code> has nowhere to return an error. Use <code>iter.Seq2[V, error]</code> and yield the error, or provide an <code>Err()</code> method to check after the loop, like <code>bufio.Scanner</code> does.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Let code walk through products without copying them into a new slice first. The store gets an <code>All</code> iterator, and <code>catalog.InCategory</code> wraps any product iterator to keep only one category. A <code>break</code> in the loop really stops both.</p>
+  <ol class="build-files">
+    <li>In <code>memstore/memstore.go</code>, add <code>"iter"</code> to the imports and this method at the end:
+      <figure class="code" data-in="shop/part-02/memstore/memstore.go"><pre><code class="language-go">&quot;iter&quot;
+// ...
+// All yields every product in SKU order, one at a time.
+// A loop over it can stop early with break.
+func (s *Store) All() iter.Seq[catalog.Product] {
+	return func(yield func(catalog.Product) bool) {
+		for _, sku := range slices.Sorted(maps.Keys(s.products)) {
+			if !yield(s.products[sku]) {
+				return
+			}
+		}
+	}
+}
+</code></pre></figure></li>
+    <li>Create <code>catalog/iter.go</code>:
+      <figure class="code" data-src="shop/part-02/catalog/iter.go"><pre><code class="language-go">package catalog
+
+import &#34;iter&#34;
+
+// InCategory yields only the products in category cat.
+// It wraps another sequence, so nothing is copied into a new slice.
+func InCategory(seq iter.Seq[Product], cat string) iter.Seq[Product] {
+	return func(yield func(Product) bool) {
+		for p := range seq {
+			if p.Category == cat &amp;&amp; !yield(p) {
+				return // the loop said stop (break): stop asking for more
+			}
+		}
+	}
+}
+</code></pre></figure></li>
+    <li>Add <code>catalog/iter_test.go</code> and <code>memstore/iter_test.go</code>, and run them:
+      <figure class="code" data-src="shop/part-02/catalog/iter_test.go"><pre><code class="language-go">package catalog
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func TestInCategory(t *testing.T) {
+	all := []Product{
+		{SKU: &#34;A&#34;, Category: &#34;Tea&#34;}, {SKU: &#34;B&#34;, Category: &#34;Kitchen&#34;},
+		{SKU: &#34;C&#34;, Category: &#34;Tea&#34;}, {SKU: &#34;D&#34;, Category: &#34;Tea&#34;},
+	}
+	var got []string
+	for p := range InCategory(slices.Values(all), &#34;Tea&#34;) {
+		got = append(got, p.SKU)
+		if len(got) == 2 {
+			break // the iterator must stop here, not keep going
+		}
+	}
+	if !slices.Equal(got, []string{&#34;A&#34;, &#34;C&#34;}) {
+		t.Errorf(&#34;got %v, want [A C]&#34;, got)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-02/catalog" data-test-run="TestInCategory">=== RUN   TestInCategory
+--- PASS: TestInCategory
+PASS
+ok  	github.com/you/dukaan/catalog</pre></figure>
+      <figure class="code" data-src="shop/part-02/memstore/iter_test.go"><pre><code class="language-go">package memstore
+
+import (
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+)
+
+func TestAllInSKUOrder(t *testing.T) {
+	s := New(catalog.Product{SKU: &#34;C&#34;}, catalog.Product{SKU: &#34;A&#34;}, catalog.Product{SKU: &#34;B&#34;})
+	got := &#34;&#34;
+	for p := range s.All() {
+		got += p.SKU
+	}
+	if got != &#34;ABC&#34; {
+		t.Errorf(&#34;All() order = %q, want ABC&#34;, got)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-02/memstore" data-test-run="TestAllInSKUOrder">=== RUN   TestAllInSKUOrder
+--- PASS: TestAllInSKUOrder
+PASS
+ok  	github.com/you/dukaan/memstore</pre></figure></li>
+  </ol>
+  <p>That's Part 2. The shop is now a proper Go module: small packages named after what they do, interfaces where checkout needs them, and an in-memory store that never oversells a single order. Part 3 adds clear errors and the checkout service itself.</p>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-02</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is range-over-func?</summary><div class="answer">
+    <p><b>Short answer:</b> since Go 1.23, <code>for v := range f</code> works when <code>f</code> is an iterator function that calls <code>yield</code> for each value.</p>
+    <p>Since Go 1.23, <code>for … range</code> accepts functions of the shapes <code>func(yield func() bool)</code>, <code>func(yield func(V) bool)</code> and <code>func(yield func(K, V) bool)</code>. The function produces values by calling <code>yield</code>, and the loop body runs for each one. The <code>iter</code> package names these types <code>iter.Seq</code> and <code>iter.Seq2</code>. It gives custom collections and streams the same <code>for range</code> syntax as slices and maps.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you get the sorted keys of a map?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>slices.Sorted(maps.Keys(m))</code>.</p>
+    <p><code>slices.Sorted(maps.Keys(m))</code>. <code>maps.Keys</code> returns an iterator over the keys, and <code>slices.Sorted</code> collects it into a slice and sorts it (keys must be <code>cmp.Ordered</code>). For custom ordering, use <code>slices.SortedFunc(maps.Keys(m), cmpFn)</code>. This is needed whenever output must be deterministic, because map iteration order is random.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Name some useful functions in the <code>slices</code> package.</summary><div class="answer">
+    <p><b>Short answer:</b> <code>Sort</code>, <code>SortFunc</code>, <code>Contains</code>, <code>Index</code>, <code>BinarySearch</code>, <code>Equal</code>, <code>Clone</code>, <code>Compact</code>, <code>Insert</code>, <code>Delete</code>, <code>Reverse</code>, <code>Max</code>.</p>
+    <p><code>Sort</code>/<code>SortFunc</code>/<code>SortStableFunc</code>, <code>BinarySearch</code>, <code>Contains</code>, <code>Index</code>/<code>IndexFunc</code>, <code>Max</code>/<code>Min</code>, <code>Equal</code>, <code>Compact</code> (removes consecutive duplicates), <code>Reverse</code>, <code>Insert</code>/<code>Delete</code>, <code>Clone</code>, and the iterator helpers <code>All</code>, <code>Values</code>, <code>Backward</code>, <code>Collect</code>, <code>Sorted</code>, <code>Chunk</code>. They're generic, so they work with any element type, and they replace many hand-written loops and <code>sort.Slice</code> calls.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does the boolean returned by <code>yield</code> mean, and what happens if you ignore it?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>false</code> means the loop has stopped; if the iterator keeps calling <code>yield</code> anyway, the program panics.</p>
+    <p><code>true</code> means the loop body finished normally and wants the next value. <code>false</code> means the loop is exiting early through <code>break</code>, <code>return</code>, <code>goto</code> or a panic, so the iterator must return promptly (running its defers, closing resources). If the iterator calls <code>yield</code> again after a false, the runtime panics with "range function continued iteration after function for loop body returned false". That protects the semantics of <code>break</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Push vs pull iterators: when do you need <code>iter.Pull</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> normal iterators push values into your loop; use <code>iter.Pull</code> when you need to ask for values one at a time, like merging two streams.</p>
+    <p>Range-over-func iterators push: the iterator controls the loop and calls your code. That works for consuming one sequence at a time. When you must interleave several sequences (merge, zip, compare), or hand out values on demand across function calls, you need pull semantics: <code>next, stop := iter.Pull(seq)</code>, then call <code>next()</code> whenever you want a value. Pull uses a coroutine internally, so it's slower than direct ranging, and you must call <code>stop</code> to release it.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you report errors from an iterator?</summary><div class="answer">
+    <p><b>Short answer:</b> use <code>iter.Seq2[V, error]</code> and yield the error, or offer an <code>Err()</code> method to check after the loop.</p>
+    <p>Two common designs. Yield the error as the second value of an <code>iter.Seq2[T, error]</code>, so the caller checks it in each iteration (<code>for row, err := range rows { if err != nil {…} }</code>). Or return a type with a <code>Seq</code> method plus an <code>Err()</code> method checked after the loop, like <code>bufio.Scanner</code>. Don't panic, and don't silently stop, because the caller then can't tell "done" from "failed".</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Iterator vs channel for streaming values: which and why?</summary><div class="answer">
+    <p><b>Short answer:</b> an iterator for one goroutine, because it's faster and simpler; a channel when values really come from other goroutines.</p>
+    <p>Before Go 1.23, people often streamed values over a channel from a goroutine. That costs a goroutine and synchronization on every value, and it leaks the goroutine if the consumer stops early without a cancellation signal. An iterator runs in the caller's goroutine, costs about as much as a function call per value, and handles early exit through <code>yield</code> returning false. Use channels when you actually want concurrency (a producer running in parallel, fan-out to workers), and iterators for sequential streaming.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How would you write a generic <code>Filter</code> over an iterator?</summary><div class="answer">
+    <p><b>Short answer:</b> a function that returns a new iterator, which calls the original and only yields the values that pass your test.</p>
+    <p><code>func Filter[V any](seq iter.Seq[V], keep func(V) bool) iter.Seq[V]</code> returns a new <code>func(yield func(V) bool)</code> that ranges over <code>seq</code> and, for each value passing <code>keep</code>, calls <code>yield</code>, returning as soon as <code>yield</code> returns false. Because it ranges over <code>seq</code> with a normal loop, returning early also stops the upstream iterator. Chains of such adapters are lazy: nothing runs until the final consumer ranges over the result.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How does the compiler implement range-over-func, and what does it cost?</summary><div class="answer">
+    <p><b>Short answer:</b> it turns the loop body into a function and passes it to the iterator; it's usually cheap, often inlined, but costs a function call per value.</p>
+    <p>The compiler rewrites the loop body into a closure passed as <code>yield</code>. Control flow that leaves the body (<code>break</code>, <code>continue</code>, <code>return</code> with values, labeled jumps, <code>defer</code>) is translated into state variables plus returning true or false, with the action finished after the iterator returns. Defers inside the body attach to the enclosing function, as you'd expect. When the iterator and the closure can be inlined (simple iterators like <code>slices.All</code>), the result is close to a hand-written loop. Otherwise there's an indirect call per element, which is fine for I/O-bound streams and measurable in tight numeric loops.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How should an iterator over database rows handle cleanup and cancellation?</summary><div class="answer">
+    <p><b>Short answer:</b> close the rows when the loop ends (with <code>defer</code>), stop when <code>yield</code> returns false, and pass a context so the query can be cancelled.</p>
+    <p>Open the query inside the iterator function (not when constructing it), <code>defer rows.Close()</code> right after, and return on <code>!yield(...)</code>, so early <code>break</code> closes the cursor and returns the connection to the pool. Pass a <code>context.Context</code> into the constructor so slow queries can be cancelled (Topic 25). Check <code>rows.Err()</code> after the loop and yield the error as the second value. Document that the sequence is single-use, and don't hold a transaction open across a slow consumer, since that pins a connection and locks for the whole duration.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>iter.Seq[V]</code> = <code>func(yield func(V) bool)</code>. <code>for v := range seq</code> runs the body as <code>yield</code>.</li>
+    <li>Always <code>if !yield(v) { return }</code>. Ignoring false panics at run time.</li>
+    <li>Iterators are lazy: they stream pages and rows without building big slices.</li>
+    <li><code>iter.Pull</code> gives <code>next</code>/<code>stop</code> for walking several sequences together. Always defer <code>stop</code>.</li>
+    <li><code>slices</code> and <code>maps</code>: <code>Sorted(maps.Keys(m))</code>, <code>Collect</code>, <code>SortFunc</code>, <code>BinarySearch</code>, <code>Contains</code>.</li>
+    <li>Prefer iterators to channels for sequential streaming. Use channels for real concurrency.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex32">An iterator</a></p>
+</section>
+</main>
+</body>
+</html>

@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>panic &amp; recover · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/panic-unwind.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="20-panic-recover">
+<main class="topic">
+<header>
+  <p class="kicker">Part 3, topic 20</p>
+  <h1>panic &amp; recover</h1>
+  <p class="lede">A panic is for bugs and situations that should be impossible, not for "user not found". Learn how a panic travels back up through the calling functions, where <code>recover</code> works and where it doesn't, and how servers stop one bad request from killing everything.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p><code>panic(v)</code> stops the current goroutine's normal work. Go then goes back up through the functions that called it, one at a time, running each one's deferred calls (last in, first out). This is called <strong>unwinding</strong> the stack. If nothing stops it, the program prints the panic value and a stack trace of every goroutine, then exits with status 2.</p>
+  <aside class="hook"><p>A panic is pulling the emergency cord on a train. Everything stops, and the train backs through every station it passed (each deferred call runs) until someone resets the cord (<code>recover</code>) or the line shuts down (the program crashes).</p><p><b>Remember:</b> A panic unwinds the stack, running deferred calls on the way.</p></aside>
+  <p><code>recover()</code> stops a panic, but only when it's called <strong>directly inside a deferred function</strong>, in the <strong>same goroutine</strong>, while a panic is happening. Then it returns the panic value; otherwise it returns nil. The function whose deferred call recovered then returns normally, with whatever its named results hold.</p>
+  <aside class="hook"><p><code>recover</code> is a safety net that only works when it hangs right under the act: inside a deferred function, in the same goroutine that panicked.</p><p><b>Remember:</b> <code>recover</code> works only in a deferred function, in the panicking goroutine.</p></aside>
+
+  <h3>Where panics come from</h3>
+  <ul>
+    <li><strong>The runtime</strong>: an index out of range, writing to a nil map, following a nil pointer, a failed type assertion, whole-number division by zero, closing a channel twice. These panic values implement <code>runtime.Error</code>.</li>
+    <li><strong>Your code</strong>: <code>panic("unreachable")</code> for situations that should be impossible, and <code>Must*</code> helpers at startup (<code>regexp.MustCompile</code>, <code>template.Must</code>).</li>
+  </ul>
+
+  <h3>panic vs error</h3>
+  <table>
+    <tr><th>Situation</th><th>Use</th></tr>
+    <tr><td>An expected failure: bad input, a missing row, a network timeout</td><td>return an <code>error</code></td></tr>
+    <tr><td>A programming bug: a rule that must always hold was broken, a <code>switch</code> case that can't happen</td><td><code>panic</code></td></tr>
+    <tr><td>Startup settings that can't work (a broken regex in the code, a missing embedded template)</td><td><code>panic</code> or <code>log.Fatal</code> while starting up</td></tr>
+    <tr><td>A library's public functions</td><td>almost never panic because of the caller's input; return errors</td></tr>
+  </table>
+
+  <h3>What <code>recover</code> can't save</h3>
+  <ul>
+    <li>A panic in <strong>another goroutine</strong>. Each goroutine must recover its own panics.</li>
+    <li><strong>Fatal errors</strong> from the runtime: two goroutines writing a map at once, running out of memory, a deadlock ("all goroutines are asleep"), a stack overflow from endless recursion. These aren't panics, and can't be recovered.</li>
+    <li><code>os.Exit</code> and <code>log.Fatal</code>: they end the program on the spot, <strong>without running defers</strong>.</li>
+  </ul>
+  <aside class="hook"><p>Use panic for "this can't happen" bugs, and errors for everything a customer or the network can cause. A wrong password is an error, never a panic.</p><p><b>Remember:</b> Errors for expected failures; panic only for bugs.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> <code>panic</code>/<code>recover</code> look like <code>throw</code>/<code>catch</code>, but they're used differently. In JS you throw for any failure. In Go, normal failures are returned errors (Topic 19), and a panic means "something is broken". And just as an unhandled rejection can crash a Node process, a panic nobody recovers in <em>any</em> goroutine crashes the whole Go program.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: unwinding and recovering</h2>
+  <div class="anim" data-anim="panic-unwind" aria-label="Animation of a panic unwinding stack frames, running defers, being recovered by middleware, and crashing from another goroutine"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>One bad handler, zero downtime</h3>
+    <p>A pricing endpoint had a nil-map bug that only one rare coupon code triggered. <code>net/http</code> recovers panics for each connection, so the server survived. But clients saw a dropped connection, and the logs had only a raw stack trace. So the team added recovery middleware. It logs the panic value and <code>debug.Stack()</code> with the request ID through <code>slog</code>. It adds one to a <code>panics_total</code> metric, which alerts the engineer on call. And it returns a clean JSON 500.</p>
+    <p>A week later, a nightly email job started with <code>go func()</code> panicked and <strong>took the whole API down</strong>: no middleware protects background goroutines. The fix was a small <code>safeGo</code> helper that every background task now uses. It has its own <code>defer recover()</code> that reports the error.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Unwinding, defers and recover</h3>
+  <p>The recovering defer is registered second, so it runs between "close file" and "release lock". It turns the panic into an error through the named result <code>err</code>.</p>
+  <figure class="code" data-src="20-panic-recover/unwind/main.go"><pre><code class="language-go">// A panic unwinds the stack, running deferred calls (LIFO). recover() inside a
+// deferred function stops the panic and lets the function return normally.
+package main
+
+import &#34;fmt&#34;
+
+func step(name string) { fmt.Println(&#34;defer:&#34;, name) }
+
+func process(orderID int) (err error) {
+	defer step(&#34;release lock&#34;)
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf(&#34;process order %d: recovered: %v&#34;, orderID, r) // set the named result
+		}
+	}()
+	defer step(&#34;close file&#34;)
+
+	fmt.Println(&#34;processing&#34;, orderID)
+	if orderID == 0 {
+		panic(&#34;order id must not be zero&#34;) // a bug: callers should never pass 0
+	}
+	return nil
+}
+
+func main() {
+	fmt.Println(&#34;result:&#34;, process(7))
+	fmt.Println(&#34;---&#34;)
+	fmt.Println(&#34;result:&#34;, process(0))
+	fmt.Println(&#34;main keeps running&#34;)
+}
+</code></pre><pre class="output" data-run="20-panic-recover/unwind">processing 7
+defer: close file
+defer: release lock
+result: &lt;nil&gt;
+---
+processing 0
+defer: close file
+defer: release lock
+result: process order 0: recovered: order id must not be zero
+main keeps running</pre></figure>
+
+  <h3>Runtime panics you'll meet</h3>
+  <figure class="code" data-src="20-panic-recover/runtimeerrs/main.go"><pre><code class="language-go">// The runtime panics on programmer errors. These are runtime.Error values.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;runtime&#34;
+)
+
+type User struct{ Name string }
+
+func try(name string, f func()) {
+	defer func() {
+		r := recover()
+		var re runtime.Error
+		isRuntime := false
+		if err, ok := r.(error); ok {
+			isRuntime = errors.As(err, &amp;re)
+		}
+		fmt.Printf(&#34;%-18s → %v (runtime.Error: %v)\n&#34;, name, r, isRuntime)
+	}()
+	f()
+}
+
+func main() {
+	var items []int
+	var counts map[string]int
+	var u *User
+	var v any = &#34;text&#34;
+	zero := 0
+
+	try(&#34;index&#34;, func() { _ = items[3] })
+	try(&#34;nil map write&#34;, func() { counts[&#34;a&#34;] = 1 })
+	try(&#34;nil pointer&#34;, func() { _ = u.Name })
+	try(&#34;type assertion&#34;, func() { _ = v.(int) })
+	try(&#34;divide by zero&#34;, func() { _ = 10 / zero })
+	try(&#34;explicit panic&#34;, func() { panic(errors.New(&#34;custom&#34;)) })
+}
+</code></pre><pre class="output" data-run="20-panic-recover/runtimeerrs">index              → runtime error: index out of range [3] with length 0 (runtime.Error: true)
+nil map write      → assignment to entry in nil map (runtime.Error: true)
+nil pointer        → runtime error: invalid memory address or nil pointer dereference (runtime.Error: true)
+type assertion     → interface conversion: interface {} is string, not int (runtime.Error: true)
+divide by zero     → runtime error: integer divide by zero (runtime.Error: true)
+explicit panic     → custom (runtime.Error: false)</pre></figure>
+
+  <h3>HTTP recovery middleware</h3>
+  <figure class="code" data-src="20-panic-recover/middleware/main.go"><pre><code class="language-go">// Recovery middleware: one buggy handler must not take down the whole server,
+// and the client should get a clean 500 instead of a dropped connection.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;os&#34;
+	&#34;runtime/debug&#34;
+)
+
+func recoverer(logger *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				if rec == http.ErrAbortHandler { // the documented &#34;abort quietly&#34; panic
+					panic(rec)
+				}
+				stack := debug.Stack() // full goroutine trace for the logs
+				logger.Error(&#34;panic in handler&#34;, &#34;path&#34;, r.URL.Path, &#34;panic&#34;, rec, &#34;stack_captured&#34;, len(stack) &gt; 0)
+				http.Error(w, &#34;internal server error&#34;, http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	// a logger without timestamps so the output is reproducible
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &amp;slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	}))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(&#34;GET /ok&#34;, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, &#34;fine&#34;) })
+	mux.HandleFunc(&#34;GET /buggy&#34;, func(http.ResponseWriter, *http.Request) {
+		var discounts map[string]int
+		discounts[&#34;SAVE10&#34;] = 10 // bug: nil map
+	})
+	h := recoverer(logger, mux)
+
+	for _, path := range []string{&#34;/buggy&#34;, &#34;/ok&#34;} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(&#34;GET&#34;, path, nil))
+		fmt.Printf(&#34;%s → %d %q\n&#34;, path, w.Code, w.Body.String())
+	}
+}
+</code></pre><pre class="output" data-run="20-panic-recover/middleware">level=ERROR msg=&#34;panic in handler&#34; path=/buggy panic=&#34;assignment to entry in nil map&#34; stack_captured=true
+/buggy → 500 &#34;internal server error\n&#34;
+/ok → 200 &#34;fine&#34;</pre></figure>
+
+  <h3>Background goroutines must recover by themselves</h3>
+  <figure class="code" data-src="20-panic-recover/safego/main.go"><pre><code class="language-go">// recover only works in the goroutine that panicked. A background goroutine
+// must protect itself, or its panic crashes the whole program.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sort&#34;
+	&#34;sync&#34;
+)
+
+// safeGo runs f in a goroutine and turns a panic into an error report.
+func safeGo(wg *sync.WaitGroup, report func(error), f func()) {
+	wg.Go(func() {
+		defer func() {
+			if r := recover(); r != nil {
+				report(fmt.Errorf(&#34;background job panicked: %v&#34;, r))
+			}
+		}()
+		f()
+	})
+}
+
+func main() {
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []string
+	)
+	report := func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		errs = append(errs, err.Error())
+	}
+
+	safeGo(&amp;wg, report, func() { fmt.Println(&#34;send welcome email: ok&#34;) })
+	safeGo(&amp;wg, report, func() {
+		var jobs []string
+		_ = jobs[5] // bug in a background job
+	})
+	wg.Wait()
+
+	sort.Strings(errs)
+	fmt.Println(&#34;reported:&#34;, errs)
+	fmt.Println(&#34;server still running&#34;)
+}
+</code></pre><pre class="output" data-run="20-panic-recover/safego">send welcome email: ok
+reported: [background job panicked: runtime error: index out of range [5] with length 0]
+server still running</pre></figure>
+  <p>Without a helper like that, a <code>recover</code> in <code>main</code> doesn't help at all. Here is trimmed output from a real run: <code>main</code> has a recovering defer, while a goroutine writes to a nil map (file paths shortened):</p>
+  <figure class="code"><pre><code class="language-sh">$ ./crash
+panic: assignment to entry in nil map
+
+goroutine 19 [running]:
+main.main.func2()
+	…/crash/main.go:14 +0x34
+created by main.main in goroutine 1
+	…/crash/main.go:12 +0x40
+$ echo $?
+2</code></pre></figure>
+
+  <h3><code>Must</code> at startup, and <code>os.Exit</code> skipping defers</h3>
+  <p>The deferred "flush logs" line never prints.</p>
+  <figure class="code" data-src="20-panic-recover/mustexit/main.go"><pre><code class="language-go">// Panicking is fine at startup for programmer errors (the Must pattern).
+// os.Exit ends the program immediately: deferred calls do NOT run.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;os&#34;
+	&#34;regexp&#34;
+)
+
+// Must is a generic helper for values that can only fail because of a bug.
+func Must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+// Compiled once at startup. A typo in the pattern panics on boot, not mid-request.
+var skuPattern = regexp.MustCompile(`^[A-Z]{3}-\d+$`)
+
+func main() {
+	defer fmt.Println(&#34;deferred: flush logs&#34;) // will NOT print
+
+	fmt.Println(skuPattern.MatchString(&#34;MUG-1&#34;), skuPattern.MatchString(&#34;mug1&#34;))
+	re := Must(regexp.Compile(`^\d{6}$`)) // Indian PIN code
+	fmt.Println(&#34;411001 valid:&#34;, re.MatchString(&#34;411001&#34;))
+
+	fmt.Println(&#34;exiting with os.Exit(0)&#34;)
+	os.Exit(0) // skips defers: flush or close things before calling it
+}
+</code></pre><pre class="output" data-run="20-panic-recover/mustexit">true false
+411001 valid: true
+exiting with os.Exit(0)</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong><code>recover</code> outside a deferred call</strong><p>Calling <code>recover()</code> in normal code, or in a helper that the deferred function calls, returns nil and stops nothing. The deferred function itself must call it.</p></div>
+  <div class="gotcha"><strong>Using panic like an exception</strong><p>Panicking on "invalid email" and recovering higher up hides how the code really flows, and surprises readers. Return errors.</p></div>
+  <div class="gotcha"><strong>Hiding panics silently</strong><p><code>defer func() { recover() }()</code> with no logging turns crashes into mysterious wrong results. Always log the value and the stack, and count them.</p></div>
+  <div class="gotcha"><strong><code>log.Fatal</code> inside request code</strong><p>It calls <code>os.Exit(1)</code>: the whole server dies and no defers run. Keep it for <code>main</code>, during startup.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>One bad request must never take the whole shop down. <code>safe.Do</code> runs a function and turns a panic into an ordinary error, with the stack trace kept for the logs. Topic 36 uses the same idea for every web request.</p>
+  <ol class="build-files">
+    <li>Create <code>internal/safe/safe.go</code>. The named result <code>err</code> lets the deferred function replace what <code>Do</code> returns:
+      <figure class="code" data-src="shop/part-03/internal/safe/safe.go"><pre><code class="language-go">// Package safe stops a panic in one piece of work from crashing the
+// whole shop.
+package safe
+
+import (
+	&#34;fmt&#34;
+	&#34;runtime/debug&#34;
+)
+
+// PanicError is a panic turned into an ordinary error. Stack shows where
+// it happened, so it can be logged and fixed.
+type PanicError struct {
+	Value any
+	Stack []byte
+}
+
+func (e *PanicError) Error() string {
+	return fmt.Sprintf(&#34;panic: %v&#34;, e.Value)
+}
+
+// Do runs fn and returns its error. If fn panics, Do recovers and returns
+// a *PanicError instead, so the caller keeps running.
+func Do(fn func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = &amp;PanicError{Value: r, Stack: debug.Stack()}
+		}
+	}()
+	return fn()
+}
+</code></pre></figure></li>
+    <li>Add <code>internal/safe/safe_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-03/internal/safe/safe_test.go"><pre><code class="language-go">package safe
+
+import (
+	&#34;errors&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+func TestDoTurnsPanicIntoError(t *testing.T) {
+	err := Do(func() error {
+		var m map[string]int
+		m[&#34;boom&#34;] = 1 // writing to a nil map panics
+		return nil
+	})
+	var pe *PanicError
+	if !errors.As(err, &amp;pe) {
+		t.Fatalf(&#34;err = %v, want a *PanicError&#34;, err)
+	}
+	if !strings.Contains(err.Error(), &#34;nil map&#34;) {
+		t.Errorf(&#34;message %q should say what panicked&#34;, err)
+	}
+	if !strings.Contains(string(pe.Stack), &#34;safe_test.go&#34;) {
+		t.Error(&#34;Stack should show where the panic happened&#34;)
+	}
+}
+
+func TestDoPassesErrorsThrough(t *testing.T) {
+	want := errors.New(&#34;ordinary failure&#34;)
+	if err := Do(func() error { return want }); err != want {
+		t.Errorf(&#34;err = %v, want the function&#39;s own error&#34;, err)
+	}
+	if err := Do(func() error { return nil }); err != nil {
+		t.Errorf(&#34;err = %v, want nil&#34;, err)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-03/internal/safe" data-test-run="TestDoTurnsPanicIntoError|TestDoPassesErrorsThrough">=== RUN   TestDoTurnsPanicIntoError
+--- PASS: TestDoTurnsPanicIntoError
+=== RUN   TestDoPassesErrorsThrough
+--- PASS: TestDoPassesErrorsThrough
+PASS
+ok  	github.com/you/dukaan/internal/safe</pre></figure></li>
+  </ol>
+  <p>That's Part 3. Checkout works end to end in memory, every failure has a clear error, and a panic can't crash the program. Part 4 makes the shop safe when many customers buy at the same moment.</p>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-03</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is a panic in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> a sudden stop of the current goroutine, used for bugs; it runs deferred calls on the way up and, if nothing recovers it, crashes the program.</p>
+    <p>A run-time failure that stops normal execution of the current goroutine. The stack unwinds, running deferred functions, and if nothing recovers it, the program crashes with the panic message, a stack trace and exit status 2. Panics come from the runtime (nil map write, index out of range, nil dereference) or from an explicit <code>panic(v)</code> call.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>When should you panic instead of returning an error?</summary><div class="answer">
+    <p><b>Short answer:</b> when something that should be impossible happens (a bug), or when the program can't even start; for expected failures, return an error.</p>
+    <p>Only for programmer errors and truly unrecoverable situations: an impossible state that means the code is wrong, or invalid static configuration at startup (a bad regex literal via <code>MustCompile</code>). Anything that can legitimately happen at run time, like bad user input, missing records or network failures, should be a returned error. Libraries in particular shouldn't panic on caller input.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Do deferred functions run when a panic happens?</summary><div class="answer">
+    <p><b>Short answer:</b> yes; every function's deferred calls run as the panic travels up the stack.</p>
+    <p>Yes. As the panic unwinds each frame, that frame's deferred calls run in LIFO order. That's why <code>defer mu.Unlock()</code> and <code>defer f.Close()</code> are safe even when something panics. The exceptions are <code>os.Exit</code> and <code>log.Fatal</code>, which terminate immediately without running defers, and fatal runtime errors.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How does <code>recover</code> work, and what are its restrictions?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>recover()</code> stops a panic, but only if it's called directly in a deferred function, in the same goroutine.</p>
+    <p><code>recover()</code> returns the current panic value and stops the panic, but only if it's called directly by a deferred function while the goroutine is panicking. Anywhere else it returns nil. After recovery, the function containing that defer returns normally, so use named results to turn the panic into an error. It only affects the goroutine it runs in, and it can't catch fatal errors such as concurrent map writes or out of memory.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Can you recover from a panic in another goroutine?</summary><div class="answer">
+    <p><b>Short answer:</b> no; each goroutine must recover its own panics, or the whole program crashes.</p>
+    <p>No. Each goroutine has its own stack, and an unrecovered panic in any goroutine terminates the entire program, regardless of recovers in <code>main</code> or elsewhere. Every goroutine you start that might panic (especially long-lived workers and background jobs) needs its own <code>defer func() { if r := recover(); r != nil { … } }()</code>. Libraries like <code>errgroup</code> don't do this for you. Wrapping goroutine launches in a helper keeps it consistent.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Does <code>net/http</code> crash if a handler panics?</summary><div class="answer">
+    <p><b>Short answer:</b> no; the server recovers a panicking handler and drops that one connection, but you should add your own middleware to log it and return a 500.</p>
+    <p>No. The server recovers panics in each connection's goroutine, logs a stack trace through the server's error log, and closes the connection, so the client sees a reset instead of a response. That's why apps add their own recovery middleware: it returns a proper 500, logs with request context and structured fields, and records metrics. <code>panic(http.ErrAbortHandler)</code> is the documented way to abort a response quietly, and middleware should re-panic it.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you convert a panic into an error?</summary><div class="answer">
+    <p><b>Short answer:</b> recover in a deferred function and set a named <code>err</code> result to an error built from the panic value.</p>
+    <p>Use a named error result and a deferred recover: <code>func safe() (err error) { defer func() { if r := recover(); r != nil { err = fmt.Errorf("panic: %v", r) } }(); … }</code>. If <code>r</code> is already an error, wrap it with <code>%w</code> so callers can inspect it. Do this at boundaries such as plugin calls, job runners or parsing untrusted input with code you don't fully trust, not around every function.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What's the difference between <code>panic</code>, <code>log.Fatal</code> and <code>os.Exit</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>panic</code> unwinds and runs defers, and can be recovered; <code>log.Fatal</code> logs then calls <code>os.Exit(1)</code>; <code>os.Exit</code> stops at once without running defers.</p>
+    <p><code>panic</code> unwinds the stack running defers, can be recovered, and if not recovered prints a stack trace and exits with code 2. <code>os.Exit(code)</code> ends the process immediately with the given code: no defers, no trace. <code>log.Fatal</code> logs a message and then calls <code>os.Exit(1)</code>. Use <code>os.Exit</code>/<code>log.Fatal</code> only in <code>main</code>, typically for startup failures, and flush buffers first, because deferred flushes won't run.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Which failures can't be recovered, and how do you protect a service from them?</summary><div class="answer">
+    <p><b>Short answer:</b> fatal runtime errors (like two goroutines writing a map at once), out of memory, and <code>os.Exit</code>; prevent them with tests, the race detector and limits, and run several copies of the service.</p>
+    <p>Fatal runtime errors bypass <code>recover</code>: concurrent map read/write, out of memory, stack exhaustion from unbounded recursion, deadlock detection, and some corrupted-runtime conditions. Protection is preventive: run tests with <code>-race</code> and guard shared maps, bound recursion and input sizes, set memory limits (<code>GOMEMLIMIT</code>, container limits) with load shedding, and run several replicas behind a load balancer with health checks so a crashing instance gets restarted. In production, collect crash output with <code>GOTRACEBACK=all</code> or <code>crash</code> for post-mortems.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What does re-panicking mean, and when should middleware do it?</summary><div class="answer">
+    <p><b>Short answer:</b> calling <code>panic</code> again after recovering; middleware does it for the special <code>http.ErrAbortHandler</code> value and for panics it shouldn't hide.</p>
+    <p>Recovering a panic, inspecting it, and calling <code>panic(r)</code> again to let it continue. Middleware does this for sentinel panics with special meaning, like <code>http.ErrAbortHandler</code> (the server should abort the response silently). Code also does it when the panic happened in a state it can't safely continue from, for example after partially writing a response or in the middle of a transaction. In current Go the crash output marks this case, for example <code>panic: boom [recovered, repanicked]</code>, so the original panic value is still visible and you don't lose the root cause.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Panic for bugs and impossible states; return errors for everything expected.</li>
+    <li>A panic unwinds the stack running defers in LIFO order, so cleanup still happens.</li>
+    <li><code>recover</code> works only directly in a deferred function, in the same goroutine.</li>
+    <li>Every goroutine you start must recover its own panics, or the whole program dies.</li>
+    <li>Fatal errors (concurrent map writes, OOM) and <code>os.Exit</code>/<code>log.Fatal</code> skip recovery and defers.</li>
+    <li>Servers use recovery middleware: log the value and stack, return a 500, count it.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex35">Recover from a panic</a></p>
+</section>
+</main>
+</body>
+</html>

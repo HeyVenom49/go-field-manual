@@ -1,0 +1,15 @@
+# Test files that a later checkpoint replaced on purpose (moved or rewritten).
+# One per line: <checkpoint> <path inside the earlier checkpoint>
+part-02 cmd/dukaan/price_test.go
+part-02 cmd/dukaan/tax_test.go
+part-02 cmd/dukaan/coupon_test.go
+part-02 cmd/dukaan/line_test.go
+part-02 cmd/dukaan/lines_test.go
+part-02 cmd/dukaan/stock_test.go
+part-02 cmd/dukaan/sku_test.go
+part-02 cmd/dukaan/take_test.go
+part-02 cmd/dukaan/receipt_test.go
+part-02 cmd/dukaan/ordertime_test.go
+part-02 cmd/dukaan/category_test.go
+part-02 cmd/dukaan/catalogcsv_test.go
+part-02 cmd/dukaan/sortprod_test.go

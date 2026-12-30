@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Program Structure &amp; Packages · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/program-start.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="02-program-structure">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1, topic 2</p>
+  <h1>Program Structure &amp; Packages</h1>
+  <p class="lede">How Go code is split into packages, how a single capital letter decides what other code can use, and the exact order in which a program starts.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Every file belongs to a package</h3>
+  <p>The first line of every Go file is <code>package name</code>. A <strong>package</strong> is a folder of <code>.go</code> files that are built together and share everything. For example, a function in <code>orders.go</code> can call a helper in <code>db.go</code> without any import, as long as both files say <code>package orders</code>.</p>
+  <ul>
+    <li><strong>One folder = one package.</strong> All files in a folder must use the same package name (test files may use <code>name_test</code>).</li>
+    <li>The <strong>import path</strong> is the module name plus the folder, for example <code>github.com/you/orders-api/internal/store</code>. The <strong>package name</strong> is usually the last part: <code>store</code>.</li>
+    <li><code>package main</code> is special: it builds a program you can run, not a library.</li>
+  </ul>
+  <aside class="hook"><p>A package is a drawer in a filing cabinet. Every file in the drawer has the same label on its first line, and other code asks for the drawer by where it sits in the cabinet (its folder path).</p><p><b>Remember:</b> one folder = one package, and the first line of each file names it.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> In JS, each <em>file</em> is a module and you <code>export</code> names one at a time. In Go, the <em>folder</em> is the unit, and a capital letter does the job of <code>export</code>.</aside>
+
+  <h3>Exported = starts with a capital letter</h3>
+  <p>Go has no <code>public</code>, <code>private</code> or <code>export</code> keywords. A name that starts with a capital letter (<code>Store</code>, <code>New</code>, <code>Name</code>) is <strong>exported</strong>: other packages can use it. A name that starts with a lowercase letter (<code>items</code>, <code>audit</code>) can only be used inside its own package. This works the same for types, functions, methods, struct fields, constants and variables.</p>
+  <aside class="hook"><p>A capital letter is the shop window: anything in the window, people outside the package can see and use. Lowercase names stay in the back room, for that package only.</p><p><b>Remember:</b> Capital first letter = visible outside the package.</p></aside>
+
+  <h3>Imports</h3>
+  <figure class="code"><pre><code class="language-go">import (
+	"context"            // standard library first
+	"fmt"
+
+	"github.com/jackc/pgx/v5" // then third-party
+
+	"github.com/you/orders-api/internal/store" // then your own packages
+	pgdriver "github.com/lib/pq"                // an alias, used when names clash
+	_ "github.com/jackc/pgx/v5/stdlib"          // blank import: only run its init()
+)</code></pre></figure>
+  <p>An import you don't use stops the build. <code>goimports</code> (built into editors) adds and removes imports for you and groups them like this.</p>
+
+  <h3>Start-up order</h3>
+  <ol>
+    <li>Imported packages are set up first, starting with the ones that others depend on. Each package is set up <strong>exactly once</strong>.</li>
+    <li>Inside a package, <strong>package-level variables</strong> get their values. A variable that uses another one waits for it.</li>
+    <li>Then every <code>init()</code> function runs. A package can have several, even in one file.</li>
+    <li>Then <code>main()</code> runs. When it returns, the program ends.</li>
+  </ol>
+  <div class="tip"><strong>Use <code>init()</code> only for small things</strong><p>It runs without you calling it, it can't return an error, and it makes tests harder because it runs whenever the package is imported. Good uses: registering a database driver or plugin, or building a lookup table. Loading settings, connecting to a database or reading environment variables belongs in <code>main()</code>, where you can handle errors and pass the results along.</p></div>
+
+  <h3>Packages can't import each other in a circle</h3>
+  <p>If package <code>orders</code> imports <code>users</code>, then <code>users</code> may not import <code>orders</code>, neither directly nor through other packages. The compiler stops with <code>import cycle not allowed</code>. This rule keeps the structure clean and builds fast. The usual fix is to move the shared types into a third package, or to define a small interface in the package that uses the other one (Topic 14).</p>
+</section>
+
+<section id="animation">
+  <h2>Animation: from launch to <code>main()</code></h2>
+  <div class="anim" data-anim="program-start" aria-label="Animation of the Go program start-up order"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Plugging in a database driver</h3>
+    <p>The standard <code>database/sql</code> package doesn't know about any particular database. Each driver package calls <code>sql.Register("pgx", driver)</code> in its <code>init()</code>. Your service imports the driver with a <em>blank import</em>, <code>_ "github.com/jackc/pgx/v5/stdlib"</code>, which runs its <code>init()</code> without using any of its names. Then you call <code>sql.Open("pgx", url)</code>. To switch databases, you change one import and one string.</p>
+    <p>The same trick registers image decoders (<code>_ "image/png"</code>), pprof debug pages (<code>_ "net/http/pprof"</code>) and time-zone data (<code>_ "time/tzdata"</code>).</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Initialization order</h3>
+  <p><code>dbURL</code> uses <code>config</code>, so <code>config</code> gets its value first. Both happen before any <code>init()</code>, and <code>main()</code> runs last.</p>
+  <figure class="code" data-src="02-program-structure/initorder/main.go"><pre><code class="language-go">// Initialization order inside one package:
+// package-level variables first (in dependency order), then init() functions
+// in the order they appear, then main().
+package main
+
+import &#34;fmt&#34;
+
+var config = load(&#34;config&#34;) // runs before any init()
+
+var dbURL = build(config) // depends on config, so it is initialized after it
+
+func load(name string) string {
+	fmt.Println(&#34;1. package var:&#34;, name)
+	return &#34;prod&#34;
+}
+
+func build(env string) string {
+	fmt.Println(&#34;2. package var: dbURL for&#34;, env)
+	return &#34;postgres://&#34; + env + &#34;-db:5432&#34;
+}
+
+func init() {
+	fmt.Println(&#34;3. first init()&#34;)
+}
+
+func init() { // a package may have several init functions
+	fmt.Println(&#34;4. second init()&#34;)
+}
+
+func main() {
+	fmt.Println(&#34;5. main() runs with&#34;, dbURL)
+}
+</code></pre><pre class="output" data-run="02-program-structure/initorder">1. package var: config
+2. package var: dbURL for prod
+3. first init()
+4. second init()
+5. main() runs with postgres://prod-db:5432</pre></figure>
+
+  <h3>Exported and unexported names</h3>
+  <p>The <code>store</code> package hides its map and only offers exported methods. Code outside can't reach <code>items</code> at all, so it can't put the store into a broken state.</p>
+  <figure class="code" data-src="02-program-structure/visibility/store/store.go"><pre><code class="language-go">// Package store shows Go&#39;s visibility rule: Capitalized names are exported
+// (usable from other packages); lowercase names are private to this package.
+package store
+
+// Store is exported: other packages can use it.
+type Store struct {
+	Name  string         // exported field
+	items map[string]int // unexported: only code in package store can touch it
+}
+
+// New is the conventional constructor name. It initializes the private map.
+func New(name string) *Store {
+	return &amp;Store{Name: name, items: map[string]int{}}
+}
+
+// Add is an exported method.
+func (s *Store) Add(sku string, qty int) {
+	s.items[sku] += qty
+	s.audit(sku)
+}
+
+// Count is exported; it reads the private map for callers.
+func (s *Store) Count(sku string) int { return s.items[sku] }
+
+// audit is unexported: a helper only this package can call.
+func (s *Store) audit(sku string) { _ = sku }
+</code></pre></figure>
+  <figure class="code" data-src="02-program-structure/visibility/main.go"><pre><code class="language-go">package main
+
+import (
+	&#34;fmt&#34;
+
+	&#34;goguide/02-program-structure/visibility/store&#34;
+)
+
+func main() {
+	s := store.New(&#34;warehouse-1&#34;)
+	s.Add(&#34;SKU-42&#34;, 3)
+	s.Add(&#34;SKU-42&#34;, 2)
+	fmt.Println(s.Name, &#34;has&#34;, s.Count(&#34;SKU-42&#34;), &#34;of SKU-42&#34;)
+
+	// s.items[&#34;SKU-42&#34;] = 100 // compile error: s.items undefined (cannot refer to unexported field)
+	// s.audit(&#34;x&#34;)            // compile error: s.audit undefined (cannot refer to unexported method)
+}
+</code></pre><pre class="output" data-run="02-program-structure/visibility">warehouse-1 has 5 of SKU-42</pre></figure>
+
+  <h3>The blank import pattern</h3>
+  <p>A tiny version of <code>database/sql</code>: the <code>postgres</code> package registers itself in <code>init()</code>, and <code>main</code> imports it with <code>_</code> only so that <code>init()</code> runs. Notice that <code>postgres</code>'s <code>init()</code> runs before <code>main</code>'s.</p>
+  <figure class="code" data-src="02-program-structure/drivers/registry/registry.go"><pre><code class="language-go">// Package registry is a tiny version of how database/sql keeps track of drivers.
+package registry
+
+import &#34;sort&#34;
+
+var drivers = map[string]string{}
+
+// Register is called by driver packages from their init() functions.
+func Register(name, description string) { drivers[name] = description }
+
+// Names lists the registered drivers in sorted order.
+func Names() []string {
+	names := make([]string, 0, len(drivers))
+	for n := range drivers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+</code></pre></figure>
+  <figure class="code" data-src="02-program-structure/drivers/postgres/postgres.go"><pre><code class="language-go">// Package postgres registers itself as soon as it is imported.
+package postgres
+
+import (
+	&#34;fmt&#34;
+
+	&#34;goguide/02-program-structure/drivers/registry&#34;
+)
+
+func init() {
+	fmt.Println(&#34;postgres: init() registering driver&#34;)
+	registry.Register(&#34;postgres&#34;, &#34;PostgreSQL wire protocol&#34;)
+}
+</code></pre></figure>
+  <figure class="code" data-src="02-program-structure/drivers/main.go"><pre><code class="language-go">// The blank import (_) runs a package&#39;s init() without using any of its names.
+// This is exactly how `import _ &#34;github.com/jackc/pgx/v5/stdlib&#34;` works.
+package main
+
+import (
+	&#34;fmt&#34;
+
+	_ &#34;goguide/02-program-structure/drivers/postgres&#34; // imported only for its side effect
+
+	&#34;goguide/02-program-structure/drivers/registry&#34;
+)
+
+func init() {
+	fmt.Println(&#34;main: init()&#34;)
+}
+
+func main() {
+	fmt.Println(&#34;main: available drivers:&#34;, registry.Names())
+}
+</code></pre><pre class="output" data-run="02-program-structure/drivers">postgres: init() registering driver
+main: init()
+main: available drivers: [postgres]</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>A lowercase struct field is invisible to <code>encoding/json</code></strong><p><code>type User struct { name string }</code> turns into <code>{}</code> as JSON. The JSON code lives in another package, so it can't see unexported fields. Capitalize the field and use a tag for the JSON name: <code>Name string `json:"name"`</code>. Nearly every Go beginner hits this once.</p></div>
+  <div class="gotcha"><strong>Package-level variables are shared by every request</strong><p>A package-level <code>var cache = map[string]User{}</code> is shared by all goroutines. If several HTTP handlers write to it at the same time, that's a data race and can crash the program (Topic 10). Pass what a function needs as arguments instead, or protect shared data with a mutex.</p></div>
+  <div class="gotcha"><strong>Name packages after what they provide</strong><p>Avoid <code>utils</code>, <code>common</code> or <code>helpers</code>. Callers write <code>store.New()</code> and <code>http.Get()</code>, so the package name is part of every call. Don't repeat it either: <code>store.NewStore</code> says "store" twice, while <code>store.New</code> reads well.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Split the program into two files in the same package. <code>welcome.go</code> builds the greeting and <code>main.go</code> prints it. Both start with <code>package main</code>, so <code>main</code> can call <code>welcome</code> without importing anything.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/welcome.go</code>:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/welcome.go"><pre><code class="language-go">package main
+
+// welcome is what the shop says when it starts.
+// It lives in its own file, but in the same package (main) as main.go,
+// so main can call it without importing anything.
+func welcome() string {
+	return banner() + &#34; is open for orders&#34;
+}
+</code></pre></figure></li>
+    <li>Change <code>main.go</code> to print <code>welcome()</code> instead of <code>banner()</code>, then run it with <code>go run ./cmd/dukaan</code>:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/main.go"><pre><code class="language-go">// Command dukaan is the online shop backend you build through the guide.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	fmt.Println(welcome())
+}
+</code></pre>
+<pre class="output" data-run="shop/part-01/cmd/dukaan">dukaan 0.1.0 is open for orders</pre></figure></li>
+    <li>Add <code>cmd/dukaan/welcome_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/welcome_test.go"><pre><code class="language-go">package main
+
+import (
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+func TestWelcome(t *testing.T) {
+	got := welcome()
+	for _, want := range []string{&#34;dukaan 0.1.0&#34;, &#34;open for orders&#34;} {
+		if !strings.Contains(got, want) {
+			t.Errorf(&#34;welcome() = %q, want it to contain %q&#34;, got, want)
+		}
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01/cmd/dukaan" data-test-run="TestWelcome">=== RUN   TestWelcome
+--- PASS: TestWelcome
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How does Go decide whether a name is public or private?</summary><div class="answer">
+    <p><b>Short answer:</b> by the first letter: capital means exported (public), lowercase means private to the package.</p>
+    <p>There are no keywords like <code>public</code> or <code>private</code>. The rule works the same for types, functions, methods, constants, variables and struct fields. Privacy is per <em>package</em>, not per type or file: any file in the same package can use a lowercase name.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is a package, and how does it relate to folders and files?</summary><div class="answer">
+    <p><b>Short answer:</b> a package is one folder of <code>.go</code> files that share the same package name and are built together.</p>
+    <p>Files in a package can use each other's names without importing anything. The import path is the module name plus the folder. By convention, the package name is the last part of that path.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is special about <code>package main</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> it builds a program you can run, and it must contain <code>func main()</code>, where the program starts.</p>
+    <p>No other package can import a <code>main</code> package. Projects usually put each runnable program in <code>cmd/&lt;name&gt;/main.go</code> and keep the real logic in packages that can be imported and tested.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What does <code>init()</code> do? Can a package have more than one?</summary><div class="answer">
+    <p><b>Short answer:</b> it runs automatically once, before <code>main()</code>; and yes, a package can have several.</p>
+    <p><code>init()</code> runs after the package's variables get their values. It takes no arguments, returns nothing, and you can't call it yourself. A package can have any number of <code>init</code> functions, even several in one file. They run in the order they appear (and files in the order they are given to the compiler).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is a blank import (<code>import _ "pkg"</code>) and when would you use it?</summary><div class="answer">
+    <p><b>Short answer:</b> it imports a package only so its setup code (<code>init()</code>) runs, without using any of its names.</p>
+    <p>Because you don't use any names from it, the underscore stops the "unused import" error. Classic uses: SQL drivers registering themselves with <code>database/sql</code>, image decoders registering with <code>image</code>, and <code>net/http/pprof</code> adding debug pages to the default HTTP router (<code>DefaultServeMux</code>). Be careful with that last one: it makes those debug pages reachable on any server that uses the default router.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why are import cycles not allowed, and how do you fix one?</summary><div class="answer">
+    <p><b>Short answer:</b> Go needs a clear order to set packages up and build them; break the circle with a shared package or an interface.</p>
+    <p>Go sets up each package exactly once, dependencies first, and builds packages separately and in parallel. A circle would make that order unclear and builds slower. To break one: move the shared types into a separate, lower-level package; or let the lower-level package define an interface that the higher-level one satisfies (this is called dependency inversion); or merge the two packages if they are really one idea.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>In what order are package-level variables initialized?</summary><div class="answer">
+    <p><b>Short answer:</b> a variable gets its value after the variables it uses; otherwise in the order they are written.</p>
+    <p>If a variable's starting value uses other variables (even through a function it calls), those get their values first. Variables that don't depend on each other go in the order they are declared. Across files, the order the files are given to the compiler matters. A circle of variables that depend on each other is a compile error. Only after all package variables have values do the <code>init()</code> functions run.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why is putting setup logic in <code>init()</code> often considered bad practice?</summary><div class="answer">
+    <p><b>Short answer:</b> it can't return errors, it runs even when you don't want it to (like in tests), and it hides setup in global state.</p>
+    <p>Inside <code>init()</code> you can only panic, not return an error. It runs whenever the package is imported, even in tests that don't need it. Code that opens connections or reads environment variables there makes tests slow and unreliable, and services hard to configure. Doing that work in <code>main()</code> and passing the results to the code that needs them (constructor injection) keeps things testable. Keep <code>init()</code> for quick registration that can't fail.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What happens to running goroutines when <code>main()</code> returns, and how does that affect servers?</summary><div class="answer">
+    <p><b>Short answer:</b> the program ends right away and all other goroutines are killed, so servers must finish their open requests before <code>main</code> returns.</p>
+    <p>The other goroutines are stopped without running their deferred functions. For an HTTP server, requests still being handled would be cut off. Real services listen for the stop signal (SIGTERM), call <code>server.Shutdown(ctx)</code> to stop taking new connections and wait for the current requests (with a time limit), wait for background workers (with a WaitGroup or errgroup), and only then return from <code>main</code>. This is called a graceful shutdown. Note that <code>os.Exit</code> and <code>log.Fatal</code> also skip deferred calls.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What is the <code>internal</code> directory and why do large codebases use it?</summary><div class="answer">
+    <p><b>Short answer:</b> packages inside an <code>internal</code> folder can only be imported by code in the same project tree, so you can change them freely.</p>
+    <p>The compiler enforces it: only code inside the folder that contains <code>internal</code> may import it. For example, <code>github.com/you/api/internal/store</code> can be imported from <code>github.com/you/api/...</code> but not from another module. So you can export names for your own packages to use without turning them into a public API that other teams might start relying on. It's a key tool for organizing Go projects (Topic 17).</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>A package is a folder of files with one package name. The files share all their names.</li>
+    <li>A capital first letter means exported. Lowercase means private to the package.</li>
+    <li>Start-up: imported packages first, then package variables, then <code>init()</code>s, then <code>main()</code>.</li>
+    <li>A blank import <code>_ "pkg"</code> runs a package's <code>init()</code> without using its names, as SQL drivers need.</li>
+    <li>Packages importing each other in a circle is a compile error. Break it with a shared package or an interface.</li>
+    <li>When <code>main()</code> returns, all goroutines stop. Servers must shut down gracefully.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

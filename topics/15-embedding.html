@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embedding &amp; Composition · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/embed-promote.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="15-embedding">
+<main class="topic">
+<header>
+  <p class="kicker">Part 2, topic 15</p>
+  <h1>Embedding &amp; Composition</h1>
+  <p class="lede">Go has no inheritance. You build bigger types out of smaller ones (<em>composition</em>). Embedding makes that easy by letting the outer type use the inner type's fields and methods directly. Learn exactly where it stops acting like a parent class.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p>A struct field written with only a type, and no name, is <strong>embedded</strong>:</p>
+  <pre><code class="language-go">type User struct {
+	BaseModel        // embedded struct: field name is "BaseModel"
+	Email     string
+}</code></pre>
+  <p>The fields and methods of <code>BaseModel</code> are <strong>promoted</strong> to the outer type: <code>u.ID</code> means <code>u.BaseModel.ID</code>, and <code>u.Age()</code> means <code>u.BaseModel.Age()</code>. Promoted methods count as <code>User</code>'s own methods, so <code>User</code> satisfies every interface that <code>BaseModel</code> satisfies.</p>
+  <aside class="hook"><p>Embedding is a car with a built-in radio. You press the radio's buttons from the dashboard, but the radio still does the work, and the car is not a radio.</p><p><b>Remember:</b> Embedding promotes fields and methods; it is not inheritance.</p></aside>
+
+  <h3>What you can embed</h3>
+  <ul>
+    <li><strong>A struct</strong> (<code>BaseModel</code>), or <strong>a pointer to one</strong> (<code>*Logger</code>). A pointer must be set before use, or calls panic.</li>
+    <li><strong>An interface inside a struct</strong> (<code>http.ResponseWriter</code>). The struct then satisfies that interface by passing calls on to whatever value you put in the field. You only write the methods you want to change. This is the classic way to wrap something (the <em>decorator</em> pattern) and to build middleware.</li>
+    <li><strong>An interface inside an interface</strong>: <code>type ReadCloser interface { Reader; Closer }</code>.</li>
+  </ul>
+
+  <h3>Rules</h3>
+  <ul>
+    <li><strong>The shallowest name wins.</strong> A field or method on the outer type hides a promoted one with the same name.</li>
+    <li><strong>Same-level clashes are ambiguous.</strong> Two embedded types that both have <code>Prefix</code> are fine, until you write <code>s.Prefix</code>. That's a compile error.</li>
+    <li><strong>No "virtual" methods.</strong> Inside a promoted method, the receiver is the inner value. It can't call the outer type's versions of methods.</li>
+    <li><strong>No "is-a".</strong> A <code>User</code> is not a <code>BaseModel</code>: you can't pass a <code>User</code> where a <code>BaseModel</code> is expected. Only interfaces let different types be used in the same place.</li>
+  </ul>
+  <aside class="hook"><p>If the car has its own volume knob, that's the one you turn. The radio's knob is still there behind it, if you reach for it by name.</p><p><b>Remember:</b> The outer type's own name wins over a promoted one.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> This isn't <code>class User extends BaseModel</code>. There's no <code>super</code>, no prototype chain, and the parent's methods never see your replacements. It's closer to an <code>Object.assign</code> of a helper object's fields, done by the compiler, with the helper still there as a named field.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: promotion and its limits</h2>
+  <div class="anim" data-anim="embed-promote" aria-label="Animation of embedded struct field and method promotion, shadowing and lack of virtual dispatch"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Logging the status code of every HTTP response</h3>
+    <p>An API team wants one log line per request: method, path, status and how long it took. Go's <code>http.ResponseWriter</code> doesn't let you read the status after it's been written. The standard fix is a tiny wrapper that <strong>embeds</strong> the real <code>ResponseWriter</code>. It replaces only <code>WriteHeader</code>, to remember the code, and gets <code>Header()</code> and <code>Write()</code> for free through promotion. The middleware passes the wrapper to the next handler, which never knows the difference.</p>
+    <p>The same team embeds a <code>BaseModel{ID, CreatedAt, UpdatedAt}</code> in every database record type. They also build a caching <code>UserStore</code> by embedding the real store and replacing only <code>Get</code>.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Promoted fields and methods</h3>
+  <figure class="code" data-src="15-embedding/promote/main.go"><pre><code class="language-go">// Embedding a struct promotes its fields and methods to the outer type.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+type BaseModel struct {
+	ID        int
+	CreatedAt time.Time
+}
+
+func (b BaseModel) Age(now time.Time) time.Duration { return now.Sub(b.CreatedAt) }
+
+type User struct {
+	BaseModel // embedded: no field name, just the type
+	Email     string
+}
+
+type Order struct {
+	BaseModel
+	TotalCents int
+}
+
+func main() {
+	created := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+
+	u := User{BaseModel: BaseModel{ID: 7, CreatedAt: created}, Email: &#34;asha@x.io&#34;}
+	o := Order{BaseModel: BaseModel{ID: 1001, CreatedAt: now}, TotalCents: 49900}
+
+	fmt.Println(u.ID, u.Email)           // promoted field: same as u.BaseModel.ID
+	fmt.Println(&#34;user age:&#34;, u.Age(now)) // promoted method
+	fmt.Println(&#34;order id:&#34;, o.ID, &#34;age:&#34;, o.Age(now))
+
+	// The embedded value is still there under its type name
+	fmt.Printf(&#34;%+v\n&#34;, u.BaseModel)
+}
+</code></pre><pre class="output" data-run="15-embedding/promote">7 asha@x.io
+user age: 648h0m0s
+order id: 1001 age: 0s
+{ID:7 CreatedAt:2026-12-01 09:00:00 +0000 UTC}</pre></figure>
+
+  <h3>Hiding, ambiguity, and why it isn't inheritance</h3>
+  <figure class="code" data-src="15-embedding/notinherit/main.go"><pre><code class="language-go">// Embedding is composition, not inheritance: there is no virtual dispatch
+// from the embedded type back to the outer type.
+package main
+
+import &#34;fmt&#34;
+
+type Notifier struct{}
+
+func (Notifier) Channel() string { return &#34;email&#34; }
+
+// Send calls n.Channel(): it always means Notifier.Channel.
+func (n Notifier) Send(msg string) string { return &#34;[&#34; + n.Channel() + &#34;] &#34; + msg }
+
+type SMSNotifier struct {
+	Notifier
+}
+
+// Channel shadows the promoted Notifier.Channel on SMSNotifier...
+func (SMSNotifier) Channel() string { return &#34;sms&#34; }
+
+type Logger struct{ Prefix string }
+type Metrics struct{ Prefix string }
+
+type Service struct {
+	Logger
+	Metrics
+}
+
+func main() {
+	s := SMSNotifier{}
+	fmt.Println(s.Channel())          // sms: the outer method wins
+	fmt.Println(s.Notifier.Channel()) // email: the embedded one is still reachable
+	// ...but Send was promoted from Notifier, and inside it the receiver is a Notifier:
+	fmt.Println(s.Send(&#34;order shipped&#34;)) // [email], not [sms]!
+
+	svc := Service{Logger{&#34;log:&#34;}, Metrics{&#34;metric:&#34;}}
+	// fmt.Println(svc.Prefix) // compile error: ambiguous selector svc.Prefix
+	fmt.Println(svc.Logger.Prefix, svc.Metrics.Prefix)
+}
+</code></pre><pre class="output" data-run="15-embedding/notinherit">sms
+email
+[email] order shipped
+log: metric:</pre></figure>
+
+  <h3>Middleware: wrapping <code>http.ResponseWriter</code></h3>
+  <p><code>httptest</code> runs the handlers in memory. Topic 34 covers HTTP servers properly.</p>
+  <figure class="code" data-src="15-embedding/middleware/main.go"><pre><code class="language-go">// Embedding an interface in a struct: wrap http.ResponseWriter to record the
+// status code while forwarding everything else automatically.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+)
+
+type statusRecorder struct {
+	http.ResponseWriter // all methods promoted: Header, Write, WriteHeader
+	status              int
+}
+
+// WriteHeader is overridden to remember the code, then forwards it.
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func logStatus(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		rec := &amp;statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, req)
+		fmt.Printf(&#34;%s %s → %d\n&#34;, req.Method, req.URL.Path, rec.status)
+	})
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc(&#34;GET /orders/{id}&#34;, func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue(&#34;id&#34;) == &#34;404&#34; {
+			http.Error(w, &#34;order not found&#34;, http.StatusNotFound)
+			return
+		}
+		fmt.Fprintln(w, &#34;order&#34;, r.PathValue(&#34;id&#34;))
+	})
+	h := logStatus(mux)
+
+	for _, path := range []string{&#34;/orders/42&#34;, &#34;/orders/404&#34;} {
+		w := httptest.NewRecorder() // an in-memory ResponseWriter, no network needed
+		h.ServeHTTP(w, httptest.NewRequest(&#34;GET&#34;, path, nil))
+	}
+}
+</code></pre><pre class="output" data-run="15-embedding/middleware">GET /orders/42 → 200
+GET /orders/404 → 404</pre></figure>
+
+  <h3>Changing one method of an interface</h3>
+  <figure class="code" data-src="15-embedding/decorator/main.go"><pre><code class="language-go">// Embed an interface to decorate one method and keep the rest unchanged.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+)
+
+type UserStore interface {
+	Get(id int) (string, error)
+	Save(id int, name string) error
+}
+
+type memStore struct{ data map[int]string }
+
+func (m *memStore) Get(id int) (string, error) {
+	name, ok := m.data[id]
+	if !ok {
+		return &#34;&#34;, errors.New(&#34;not found&#34;)
+	}
+	return name, nil
+}
+
+func (m *memStore) Save(id int, name string) error { m.data[id] = name; return nil }
+
+// cachedStore overrides Get with a cache. Save is promoted from the embedded store.
+type cachedStore struct {
+	UserStore
+	cache map[int]string
+	hits  int
+}
+
+func (c *cachedStore) Get(id int) (string, error) {
+	if name, ok := c.cache[id]; ok {
+		c.hits++
+		return name, nil
+	}
+	name, err := c.UserStore.Get(id)
+	if err == nil {
+		c.cache[id] = name
+	}
+	return name, err
+}
+
+func main() {
+	var store UserStore = &amp;cachedStore{
+		UserStore: &amp;memStore{data: map[int]string{}},
+		cache:     map[int]string{},
+	}
+	_ = store.Save(1, &#34;asha&#34;) // promoted from memStore
+	for range 3 {
+		name, _ := store.Get(1)
+		fmt.Print(name, &#34; &#34;)
+	}
+	fmt.Println(&#34;| cache hits:&#34;, store.(*cachedStore).hits)
+}
+</code></pre><pre class="output" data-run="15-embedding/decorator">asha asha asha | cache hits: 2</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Expecting the inner type to call your replacement</strong><p>The <code>[email]</code> output above is the classic surprise. If the inner code needs a step you can swap, give it an interface field or a function field instead.</p></div>
+  <div class="gotcha"><strong>Embedding <code>sync.Mutex</code> in an exported type</strong><p>It promotes <code>Lock</code>/<code>Unlock</code> into your public API, so other code can lock your internals. Use a named, lowercase field: <code>mu sync.Mutex</code>.</p></div>
+  <div class="gotcha"><strong>A nil embedded pointer or interface</strong><p>A <code>statusRecorder{}</code> without its <code>ResponseWriter</code> set panics on the first promoted call. Build wrappers through a function that sets the field.</p></div>
+  <div class="gotcha"><strong>Wrappers hide optional interfaces</strong><p>A wrapped <code>ResponseWriter</code> no longer satisfies <code>http.Flusher</code> or <code>http.Hijacker</code>, even if the inner one does. That breaks streaming and websockets. Add an <code>Unwrap() http.ResponseWriter</code> method so <code>http.ResponseController</code> can reach the original.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Orders need to know when they were created and last changed, and later other types will too. Write that once as a <code>Timestamps</code> struct and embed it in <code>Order</code>. <code>o.CreatedAt</code> and <code>o.Touch(now)</code> then work straight on an order.</p>
+  <ol class="build-files">
+    <li>Create <code>order/timestamps.go</code>:
+      <figure class="code" data-src="shop/part-02/order/timestamps.go"><pre><code class="language-go">package order
+
+import &#34;time&#34;
+
+// Timestamps records when something was created and last changed.
+// Embed it in any struct that needs it.
+type Timestamps struct {
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// Touch marks a change at now. The first Touch also sets CreatedAt.
+func (t *Timestamps) Touch(now time.Time) {
+	if t.CreatedAt.IsZero() {
+		t.CreatedAt = now
+	}
+	t.UpdatedAt = now
+}
+</code></pre></figure></li>
+    <li>In <code>order/order.go</code>, add the embedded field as the first line of <code>Order</code>:
+      <figure class="code" data-in="shop/part-02/order/order.go"><pre><code class="language-go">type Order struct {
+	Timestamps // embedded: CreatedAt, UpdatedAt and Touch come with it
+	ID         string
+	// ...
+}
+</code></pre></figure></li>
+    <li>Add <code>order/timestamps_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-02/order/timestamps_test.go"><pre><code class="language-go">package order
+
+import (
+	&#34;testing&#34;
+	&#34;time&#34;
+)
+
+func TestTouch(t *testing.T) {
+	t1 := time.Date(2026, 3, 7, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	var o Order
+	o.Touch(t1) // promoted from the embedded Timestamps
+	o.Touch(t2)
+	if !o.CreatedAt.Equal(t1) {
+		t.Errorf(&#34;CreatedAt = %v, want %v (set once)&#34;, o.CreatedAt, t1)
+	}
+	if !o.UpdatedAt.Equal(t2) {
+		t.Errorf(&#34;UpdatedAt = %v, want %v (every Touch)&#34;, o.UpdatedAt, t2)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-02/order" data-test-run="TestTouch">=== RUN   TestTouch
+--- PASS: TestTouch
+PASS
+ok  	github.com/you/dukaan/order</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-02</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>Does Go support inheritance?</summary><div class="answer">
+    <p><b>Short answer:</b> no; Go builds types by composition, and embedding makes composition convenient.</p>
+    <p>No. Go deliberately leaves out class hierarchies. You reuse code by <strong>composition</strong>: putting one type inside another, often by embedding so its fields and methods are promoted. You get polymorphism through <strong>interfaces</strong>. This avoids fragile base classes and deep hierarchies, and it keeps types decoupled.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is struct embedding?</summary><div class="answer">
+    <p><b>Short answer:</b> a struct field with a type but no name; the inner type's fields and methods can then be used directly on the outer type.</p>
+    <p>Declaring a field with just a type and no name, like <code>BaseModel</code> inside <code>User</code>. The embedded type's exported and unexported fields and methods are promoted, so you can access them directly on the outer value (<code>u.ID</code>). The embedded value is still a real field, accessible by its type name (<code>u.BaseModel</code>), and promoted methods help the outer type satisfy interfaces.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What happens when the outer struct has a field or method with the same name as the embedded one?</summary><div class="answer">
+    <p><b>Short answer:</b> the outer one wins and hides the inner one; you can still reach the inner one through its type name, like <code>u.BaseModel.ID</code>.</p>
+    <p>The outer one wins: it <strong>shadows</strong> the promoted name, since selectors resolve at the shallowest depth. The embedded version is still reachable explicitly, as <code>u.BaseModel.Name</code>. If two embedded types at the same depth have the same name, using it unqualified is a compile error (ambiguous selector). The conflict only matters if you actually use that name.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why isn't embedding the same as inheritance?</summary><div class="answer">
+    <p><b>Short answer:</b> the outer type isn't a kind of the inner type, and the inner type's methods never call the outer type's replacements.</p>
+    <p>Three key differences. There's no subtype relationship: a <code>User</code> can't be used where a <code>BaseModel</code> is expected, only through interfaces. There's no virtual dispatch: when a promoted method calls another method, it calls the embedded type's version, never the outer override, because its receiver is the inner value. And there's no <code>super</code>: you call the inner method explicitly by its field name. Embedding is syntactic convenience for delegation.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why embed an interface inside a struct?</summary><div class="answer">
+    <p><b>Short answer:</b> to satisfy that interface by passing calls on to a wrapped value, while replacing only the methods you care about.</p>
+    <p>To make a decorator: the struct satisfies the interface by delegating every method to the embedded value, and you override only what you need. Examples are a <code>ResponseWriter</code> wrapper that records status, a store that caches <code>Get</code>, or a test fake that overrides one method and leaves the rest nil (calls to them panic, which is acceptable in tests). The embedded value must be set, or promoted calls panic with a nil dereference.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Should you embed <code>sync.Mutex</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> not in an exported type, because it makes <code>Lock</code> and <code>Unlock</code> part of your public API; use a named field instead.</p>
+    <p>Usually not in exported types: it promotes <code>Lock</code> and <code>Unlock</code> into your public API, so outside code can lock your internals and break your invariants. Prefer an unexported named field (<code>mu sync.Mutex</code>) next to the data it protects. Embedding it is acceptable in small unexported types. Either way, the containing struct must not be copied after first use, so use pointer receivers.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Embedding <code>T</code> vs <code>*T</code>: what's the difference?</summary><div class="answer">
+    <p><b>Short answer:</b> embedding <code>T</code> stores a copy inside the struct; <code>*T</code> stores a pointer, which can be shared but must not be nil.</p>
+    <p>Embedding <code>T</code> stores the value inline, and the outer type's value method set gets only <code>T</code>'s value-receiver methods; <code>*Outer</code> gets both. Embedding <code>*T</code> stores a pointer, so all of <code>T</code>'s methods are promoted to both <code>Outer</code> and <code>*Outer</code>, and several outer values can share one inner value. But the pointer can be nil (a panic on use) and copying the outer value shares the inner one. Choose a pointer when the inner thing has identity (a shared logger or client) and a value for plain data.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do HTTP middleware wrappers break streaming or websockets, and how do you fix it?</summary><div class="answer">
+    <p><b>Short answer:</b> the wrapper hides extra interfaces like <code>http.Flusher</code>; add an <code>Unwrap()</code> method so <code>http.ResponseController</code> can reach the original.</p>
+    <p>A wrapper struct embedding <code>http.ResponseWriter</code> only exposes the methods of that interface. Optional interfaces the underlying writer implements (<code>http.Flusher</code> for server-sent events, <code>http.Hijacker</code> for websockets, <code>io.ReaderFrom</code> for sendfile) disappear, so type assertions downstream fail. Fixes: implement <code>Unwrap() http.ResponseWriter</code> so <code>http.NewResponseController(w).Flush()</code> can find the original (Go 1.20+), or explicitly implement and forward the optional methods. Libraries like <code>httpsnoop</code> generate all the combinations.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you get a "template method" hook without inheritance?</summary><div class="answer">
+    <p><b>Short answer:</b> pass the changeable step in as an interface or a function field.</p>
+    <p>Make the variable step a dependency instead of an override. Give the struct an interface field (<code>type Exporter struct { Formatter Formatter }</code>) or a function field (<code>Format func(Row) []byte</code>), and have the shared algorithm call it. The outer type, or the caller, supplies the behavior when constructing the value. This is explicit, testable, and avoids the "override that never gets called" trap of embedding. It's the strategy pattern, and it's idiomatic Go.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Do embedded fields affect JSON encoding and API compatibility?</summary><div class="answer">
+    <p><b>Short answer:</b> yes; the embedded struct's fields are flattened into the outer JSON object, and any field added later changes your API too.</p>
+    <p>Yes. <code>encoding/json</code> flattens the exported fields of embedded structs into the outer object, so <code>User</code> with <code>BaseModel</code> encodes as <code>{"ID":…,"CreatedAt":…,"Email":…}</code>. If you give the embedded field a JSON tag, it's nested instead. Name conflicts follow Go's depth rules, and same-depth conflicts are silently dropped. For API compatibility, adding a field or method to an embedded type changes every outer type: a new promoted method can collide with or shadow something, and a new field can change JSON output. Embedding a type from another module ties your public API to theirs, so prefer named fields across package boundaries.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Embedding = a field with only a type. Its fields and methods are promoted to the outer type.</li>
+    <li>The shallowest name wins, and same-depth duplicates are ambiguous.</li>
+    <li>It's composition, not inheritance: no subtype relationship and no virtual dispatch.</li>
+    <li>Embed an interface to decorate: override one method and promote the rest.</li>
+    <li>Don't embed mutexes in exported types. Beware nil embedded pointers and hidden optional interfaces.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex29">Embedding</a></p>
+</section>
+</main>
+</body>
+</html>

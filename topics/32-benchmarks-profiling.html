@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Benchmarks &amp; Profiling · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/pprof-flame.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="32-benchmarks-profiling">
+<main class="topic">
+<header>
+  <p class="kicker">Part 6, topic 32</p>
+  <h1>Benchmarks &amp; Profiling</h1>
+  <p class="lede">Don't guess where a program is slow: measure. Benchmarks are built into <code>go test</code>, and the runtime has a built-in profiler (<code>pprof</code>) and execution tracer. The same tools work on a laptop and on a live production service.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>The loop: measure → find → fix → measure</h3>
+  <ol>
+    <li><strong>Benchmark</strong> the code (<code>go test -bench</code>) to get a starting point: time per call (ns/op), bytes allocated per call (B/op), and allocations per call (allocs/op).</li>
+    <li><strong>Profile</strong> to see <em>where</em> the time or memory goes: CPU, heap or allocation profiles.</li>
+    <li><strong>Fix</strong> the biggest cost, with a test proving the behavior didn't change.</li>
+    <li><strong>Benchmark again</strong> and compare (<code>benchstat</code>), with several runs, on a quiet machine.</li>
+  </ol>
+  <aside class="hook"><p>Optimizing without measuring is dieting without a scale: you feel busy but can't tell what worked. Benchmark, change one thing, benchmark again.</p><p><b>Remember:</b> Measure, find, fix, measure again.</p></aside>
+
+  <h3>Profiles you can collect</h3>
+  <p>A <em>profile</em> is a record of where a program spends its time or memory, built by taking many quick samples.</p>
+  <aside class="hook"><p>A fuzz test is a toddler let loose on your form: it types random nonsense, very fast, millions of times. Anything that makes your code panic gets saved, and that input becomes a normal test forever.</p><p><b>Remember:</b> Fuzzing finds the inputs you didn't think of.</p></aside>
+  <table>
+    <tr><th>Profile</th><th>Answers</th><th>How</th></tr>
+    <tr><td>CPU</td><td>Where is CPU time spent?</td><td><code>go test -cpuprofile</code>, <code>/debug/pprof/profile?seconds=30</code></td></tr>
+    <tr><td>Heap (<code>inuse_space</code>)</td><td>What memory is in use right now?</td><td><code>-memprofile</code>, <code>/debug/pprof/heap</code></td></tr>
+    <tr><td>Allocs (<code>alloc_space</code>)</td><td>What allocates the most over time (making work for the GC)?</td><td><code>/debug/pprof/allocs</code></td></tr>
+    <tr><td>Goroutine</td><td>What is every goroutine doing? (leaks, Topic 27)</td><td><code>/debug/pprof/goroutine?debug=1</code></td></tr>
+    <tr><td>Block / Mutex</td><td>Where do goroutines wait on channels or locks?</td><td>switch on with <code>runtime.SetBlockProfileRate</code> / <code>SetMutexProfileFraction</code></td></tr>
+    <tr><td>Execution trace</td><td>A timeline per goroutine: waiting to be scheduled, GC pauses, system calls</td><td><code>-trace</code>, <code>/debug/pprof/trace</code>, flight recorder (1.25)</td></tr>
+  </table>
+
+  <h3>Profile-guided optimization (PGO)</h3>
+  <p>Put a typical CPU profile from production at <code>default.pgo</code> in the main package's folder. <code>go build</code> then uses it to optimize the busiest code harder, for example by pasting more functions in place (inlining). PGO has been fully supported since Go 1.21. The Go team reports typical gains of a few percent of CPU. It's free speed once you're collecting profiles anyway.</p>
+
+  <aside class="js-note"><b>In JS →</b> Chrome DevTools' Performance tab and Node's <code>--prof</code>/<code>--cpu-prof</code> do the job of <code>pprof</code>, and <code>benchmark.js</code>/<code>vitest bench</code> do the job of <code>go test -bench</code>. The big difference: Go's profiler is built into every program, and one import makes it available over HTTP on a running production server.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: from samples to a flame graph</h2>
+  <div class="anim" data-anim="pprof-flame" aria-label="Animation of CPU profile samples being merged into a flame graph and the hot spot shrinking after a fix"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>The product list endpoint at 40% CPU</h3>
+    <p>A catalogue service's <code>GET /products</code> endpoint got slower as the catalogue grew, and it kept needing more servers. The team took a 30-second CPU profile from production through the internal pprof port. The <em>flame graph</em> (a picture where wider boxes mean more time) showed 35% of CPU in <code>regexp.MustCompile</code>. It was being called inside <code>slugify</code>, for every product, on every request.</p>
+    <p>They wrote a benchmark to record the starting point. Then they rewrote <code>slugify</code> as a loop over bytes with a builder sized up front, with a test proving the output was identical. The benchmark showed it was 16× faster, with 54 → 1 allocations per call. After the deploy, CPU dropped by a third. They also saved the new profile in the repo as <code>default.pgo</code>.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Two versions, one test, two benchmarks</h3>
+  <figure class="code" data-src="32-benchmarks-profiling/slug/slug.go"><pre><code class="language-go">// Package slug turns product names into URL slugs: &#34;Blue Shirt (XL)!&#34; → &#34;blue-shirt-xl&#34;.
+// Two versions: a slow first draft and an optimized one, compared by benchmarks.
+package slug
+
+import (
+	&#34;regexp&#34;
+	&#34;strings&#34;
+)
+
+// Naive is the first draft: it compiles a regexp on every call and builds the
+// result with repeated string concatenation.
+func Naive(s string) string {
+	re := regexp.MustCompile(`[^a-z0-9]+`) // recompiled every call!
+	out := &#34;&#34;
+	for _, part := range re.Split(strings.ToLower(s), -1) {
+		if part == &#34;&#34; {
+			continue
+		}
+		if out != &#34;&#34; {
+			out += &#34;-&#34;
+		}
+		out += part
+	}
+	return out
+}
+
+// Fast walks the bytes once and writes into a pre-sized strings.Builder.
+func Fast(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	dash := false
+	for i := 0; i &lt; len(s); i++ {
+		c := s[i]
+		if &#39;A&#39; &lt;= c &amp;&amp; c &lt;= &#39;Z&#39; {
+			c += &#39;a&#39; - &#39;A&#39;
+		}
+		if (&#39;a&#39; &lt;= c &amp;&amp; c &lt;= &#39;z&#39;) || (&#39;0&#39; &lt;= c &amp;&amp; c &lt;= &#39;9&#39;) {
+			if dash &amp;&amp; b.Len() &gt; 0 {
+				b.WriteByte(&#39;-&#39;)
+			}
+			b.WriteByte(c)
+			dash = false
+		} else {
+			dash = true
+		}
+	}
+	return b.String()
+}
+</code></pre></figure>
+  <figure class="code" data-src="32-benchmarks-profiling/slug/slug_test.go"><pre><code class="language-go">package slug
+
+import &#34;testing&#34;
+
+var cases = []struct{ in, want string }{
+	{&#34;Blue Shirt (XL)!&#34;, &#34;blue-shirt-xl&#34;},
+	{&#34;  Go  Programming  &#34;, &#34;go-programming&#34;},
+	{&#34;iPhone 17 Pro&#34;, &#34;iphone-17-pro&#34;},
+	{&#34;&#34;, &#34;&#34;},
+}
+
+// Optimizing is only safe if both versions agree, so test them the same way.
+func TestSlugVersionsAgree(t *testing.T) {
+	for _, c := range cases {
+		for name, f := range map[string]func(string) string{&#34;Naive&#34;: Naive, &#34;Fast&#34;: Fast} {
+			if got := f(c.in); got != c.want {
+				t.Errorf(&#34;%s(%q) = %q, want %q&#34;, name, c.in, got, c.want)
+			}
+		}
+	}
+}
+
+const product = &#34;Men&#39;s Classic Fit Oxford Shirt - Light Blue (Size XL) 2026 Edition&#34;
+
+// b.Loop (Go 1.24+) runs the body as many times as needed for a stable
+// measurement and keeps the compiler from optimizing the call away.
+func BenchmarkNaive(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		Naive(product)
+	}
+}
+
+func BenchmarkFast(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		Fast(product)
+	}
+}
+</code></pre><pre class="output" data-test="32-benchmarks-profiling/slug">=== RUN   TestSlugVersionsAgree
+--- PASS: TestSlugVersionsAgree
+PASS
+ok  	goguide/32-benchmarks-profiling/slug</pre></figure>
+  <p>Plain <code>go test</code> runs only the test (output above, timings removed). The benchmarks run with <code>-bench</code>. Benchmark numbers depend on the machine, so these are from one real run:</p>
+  <figure class="code"><pre><code class="language-sh">$ go test -run '^$' -bench . -benchmem ./32-benchmarks-profiling/slug
+goos: darwin
+goarch: arm64
+pkg: goguide/32-benchmarks-profiling/slug
+cpu: Apple M4
+BenchmarkNaive-10    	  638871	      1889 ns/op	    3310 B/op	      54 allocs/op
+BenchmarkFast-10     	 9769341	       120.1 ns/op	      80 B/op	       1 allocs/op
+PASS
+ok  	goguide/32-benchmarks-profiling/slug	2.471s</code></pre></figure>
+  <ul>
+    <li><code>-run '^$'</code> skips the tests, <code>-bench .</code> runs every benchmark, and <code>-benchmem</code> adds the memory columns.</li>
+    <li><code>-10</code> is <code>GOMAXPROCS</code>. The second column is how many times the framework decided to run it.</li>
+    <li><strong>1889 → 120 ns/op</strong> (about 16× faster) and <strong>54 → 1 allocations</strong>. In a busy server, the allocation count often matters more, because it decides how much work the GC has (Topic 29).</li>
+  </ul>
+  <p>To compare fairly, run each version several times and use <code>benchstat</code> (from <code>golang.org/x/perf</code>). It reports the change and whether it's real or just noise: <code>go test -bench . -count=10 &gt; old.txt</code>, make the change, repeat into <code>new.txt</code>, then <code>benchstat old.txt new.txt</code>.</p>
+
+  <h3>Finding the cause with <code>pprof</code></h3>
+  <p>Here is real output from profiling the slow benchmark. The allocation profile points straight at <code>Naive</code> and the regexp work inside it:</p>
+  <figure class="code"><pre><code class="language-sh">$ go test -run '^$' -bench Naive -memprofile mem.out ./32-benchmarks-profiling/slug
+$ go tool pprof -sample_index=alloc_space -top -nodecount=5 mem.out
+Type: alloc_space
+Showing nodes accounting for 1601.75MB, 83.61% of 1915.76MB total
+      flat  flat%   sum%        cum   cum%
+  477.52MB 24.93% 24.93%  1913.75MB 99.90%  goguide/32-benchmarks-profiling/slug.Naive
+  444.11MB 23.18% 48.11%   444.11MB 23.18%  slices.AppendSeq[…] (inline)
+  282.58MB 14.75% 62.86%   865.67MB 45.19%  regexp.(*Regexp).Split
+  171.02MB  8.93% 71.79%   171.02MB  8.93%  regexp/syntax.(*compiler).inst (inline)
+  114.50MB  5.98% 77.76%   558.61MB 29.16%  regexp.(*Regexp).allStringIndex.func1 (inline)
+
+$ go test -run '^$' -bench Naive -cpuprofile cpu.out ./32-benchmarks-profiling/slug
+$ go tool pprof -list 'slug.Naive' cpu.out      # time per source line (trimmed)
+         .       10ms     13:	re := regexp.MustCompile(`[^a-z0-9]+`) // recompiled every call!
+         .       50ms     15:	for _, part := range re.Split(strings.ToLower(s), -1) {
+         .       10ms     22:		out += part</code></pre></figure>
+  <ul>
+    <li><strong>flat</strong> is the cost inside the function itself. <strong>cum</strong> (cumulative) also counts everything it calls. <code>Naive</code> is behind (cum) 99.9% of the allocations.</li>
+    <li><code>regexp/syntax.(*compiler)</code> showing up at all is the clue: we compile a regexp on every call.</li>
+    <li><code>go tool pprof -http=:8080 cpu.out</code> opens an interactive page with a flame graph, the source code and a call graph.</li>
+  </ul>
+
+  <h3>Profiles from a running service</h3>
+  <figure class="code" data-src="32-benchmarks-profiling/pprofserver/main.go"><pre><code class="language-go">// Exposing profiles from a running service with net/http/pprof. In production,
+// serve this on a separate, internal-only port, never on the public listener.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;net/http/pprof&#34;
+	&#34;strings&#34;
+)
+
+func main() {
+	debug := http.NewServeMux() // a dedicated mux, not http.DefaultServeMux
+	debug.HandleFunc(&#34;/debug/pprof/&#34;, pprof.Index)
+	debug.HandleFunc(&#34;/debug/pprof/profile&#34;, pprof.Profile) // CPU profile (?seconds=30)
+	debug.HandleFunc(&#34;/debug/pprof/trace&#34;, pprof.Trace)     // execution trace
+
+	srv := httptest.NewServer(debug) // stands in for an internal :6060 listener
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + &#34;/debug/pprof/&#34;)
+	if err != nil {
+		panic(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+
+	fmt.Println(&#34;status:&#34;, resp.StatusCode)
+	for _, p := range []string{&#34;goroutine&#34;, &#34;heap&#34;, &#34;allocs&#34;, &#34;block&#34;, &#34;mutex&#34;, &#34;profile&#34;, &#34;trace&#34;} {
+		fmt.Printf(&#34;  %-9s listed: %v\n&#34;, p, strings.Contains(string(body), p))
+	}
+	fmt.Println(&#34;fetch one with: go tool pprof http://localhost:6060/debug/pprof/heap&#34;)
+}
+</code></pre><pre class="output" data-run="32-benchmarks-profiling/pprofserver">status: 200
+  goroutine listed: true
+  heap      listed: true
+  allocs    listed: true
+  block     listed: true
+  mutex     listed: true
+  profile   listed: true
+  trace     listed: true
+fetch one with: go tool pprof http://localhost:6060/debug/pprof/heap</pre></figure>
+
+  <h3>The flight recorder (Go 1.25+)</h3>
+  <figure class="code" data-src="32-benchmarks-profiling/flight/main.go"><pre><code class="language-go">// A flight recorder (Go 1.25+) keeps the last few seconds of execution trace
+// in memory. When something goes wrong (a slow request, a timeout), you dump
+// that window to a file and open it with `go tool trace`.
+package main
+
+import (
+	&#34;bytes&#34;
+	&#34;fmt&#34;
+	&#34;runtime/trace&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+func handleRequest(id int) time.Duration {
+	start := time.Now()
+	var wg sync.WaitGroup
+	for range 4 { // some concurrent work worth tracing
+		wg.Go(func() {
+			sum := 0
+			for i := range 200_000 {
+				sum += i % (id + 1)
+			}
+			_ = sum
+		})
+	}
+	wg.Wait()
+	return time.Since(start)
+}
+
+func main() {
+	fr := trace.NewFlightRecorder(trace.FlightRecorderConfig{
+		MinAge:   5 * time.Second, // keep at least the last 5s
+		MaxBytes: 4 &lt;&lt; 20,         // but no more than ~4 MiB
+	})
+	if err := fr.Start(); err != nil {
+		panic(err)
+	}
+	defer fr.Stop()
+
+	const slow = time.Hour // pretend threshold; real code uses e.g. 500ms
+	dumped := false
+	for id := range 20 {
+		if d := handleRequest(id); d &gt; slow || id == 19 { // dump on the last one for the demo
+			var buf bytes.Buffer // real code writes to a file
+			if _, err := fr.WriteTo(&amp;buf); err != nil {
+				panic(err)
+			}
+			dumped = buf.Len() &gt; 0
+		}
+	}
+	fmt.Println(&#34;flight recorder enabled:&#34;, fr.Enabled())
+	fmt.Println(&#34;trace snapshot written:&#34;, dumped)
+	fmt.Println(&#34;inspect with: go tool trace snapshot.trace&#34;)
+}
+</code></pre><pre class="output" data-run="32-benchmarks-profiling/flight">flight recorder enabled: true
+trace snapshot written: true
+inspect with: go tool trace snapshot.trace</pre></figure>
+  <p>A normal execution trace has to be running <em>before</em> the problem happens. The flight recorder instead keeps the last few seconds in memory, all the time. So a service can save "the last 5 seconds" right after it notices a slow request. <code>go tool trace</code> then shows each goroutine's timeline, scheduling delays, GC pauses and waits.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>The compiler deleting your benchmark</strong><p>With the old <code>for i := 0; i &lt; b.N; i++ { f() }</code> loop, a result you never used could be optimized away, so people stored it in a global "sink" variable. <code>b.Loop()</code> (Go 1.24+) prevents that, and leaves setup before the loop out of the timing.</p></div>
+  <div class="gotcha"><strong>Noisy measurements</strong><p>Laptops slow down when hot, and background apps and single runs give misleading numbers. Use <code>-count=10</code> and <code>benchstat</code>, close other work, and compare on the same machine.</p></div>
+  <div class="gotcha"><strong>Making pprof public</strong><p><code>import _ "net/http/pprof"</code> adds handlers to <code>http.DefaultServeMux</code>. If that serves public traffic, anyone can download profiles (which reveal internals) or start expensive traces. Serve pprof on a separate internal port, or behind a login.</p></div>
+  <div class="gotcha"><strong>Optimizing the wrong thing</strong><p>Making a function 10× faster when it's 1% of request time changes nothing. Profile the real workload first.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Two tests a team expects. A benchmark for the whole checkout, so a later change that makes it slower shows up as a number. And a fuzz test for the catalog file reader, the one piece of the shop that reads a file a person wrote by hand.</p>
+  <ol class="build-files">
+    <li>Add <code>checkout/bench_test.go</code>. Stock is huge so the loop never runs out:
+      <figure class="code" data-src="shop/part-06/checkout/bench_test.go"><pre><code class="language-go">package checkout_test
+
+import (
+	&#34;context&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/memstore&#34;
+	&#34;github.com/you/dukaan/order&#34;
+	&#34;github.com/you/dukaan/payment&#34;
+)
+
+// BenchmarkCheckout measures a whole checkout against the memory store:
+// pricing, reserving stock, payment and marking the order paid.
+func BenchmarkCheckout(b *testing.B) {
+	store := memstore.New(
+		catalog.Product{SKU: &#34;TEA-01&#34;, Price: 25000, Stock: 1 &lt;&lt; 30},
+		catalog.Product{SKU: &#34;MUG-02&#34;, Price: 19900, Stock: 1 &lt;&lt; 30},
+	)
+	svc := &amp;checkout.Service{Store: store, Payments: &amp;payment.Fake{}}
+	lines := []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 2}, {SKU: &#34;MUG-02&#34;, Qty: 1}}
+	ctx := context.Background()
+	for b.Loop() {
+		if _, err := svc.Checkout(ctx, &#34;cust_1&#34;, lines, &#34;&#34;); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+</code></pre></figure></li>
+    <li>Run it. Your numbers will differ from mine; what matters is comparing before and after a change on the same machine:
+      <figure class="code"><pre><code class="language-sh">$ go test -run &#x27;^$&#x27; -bench Checkout -benchmem ./checkout</code></pre></figure></li>
+    <li>Add <code>catalog/fuzz_test.go</code>. Refusing bad input is fine; panicking, a negative price, or an unnormalized SKU is a bug:
+      <figure class="code" data-src="shop/part-06/catalog/fuzz_test.go"><pre><code class="language-go">package catalog
+
+import (
+	&#34;strings&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/internal/sku&#34;
+)
+
+// FuzzParseCSV feeds the catalog reader random files. Whatever it gets,
+// it must not panic, and every product it accepts must be sane.
+func FuzzParseCSV(f *testing.F) {
+	f.Add(&#34;sku,name,category,price,stock\nTEA-01,Assam tea,Groceries/Tea,250.00,40\n&#34;)
+	f.Add(&#34;sku,name,category,price,stock\n tea-01 ,\&#34;Tea, Assam\&#34;,x,0.05,0\n&#34;)
+	f.Add(&#34;sku,name,category,price,stock\nTEA-01,a,b,-1.00,1\n&#34;)
+	f.Add(&#34;sku,name\n&#34;)
+	f.Add(&#34;&#34;)
+	f.Fuzz(func(t *testing.T, data string) {
+		products, err := ParseCSV(strings.NewReader(data))
+		if err != nil {
+			return // refusing bad input is fine; panicking isn&#39;t
+		}
+		for _, p := range products {
+			if p.Price &lt; 0 {
+				t.Errorf(&#34;accepted negative price %d for %q&#34;, p.Price, p.SKU)
+			}
+			if p.Stock &lt; 0 {
+				t.Errorf(&#34;accepted negative stock %d&#34;, p.Stock)
+			}
+			if n, err := sku.Normalize(p.SKU); err != nil || n != p.SKU {
+				t.Errorf(&#34;SKU %q is not normalized&#34;, p.SKU)
+			}
+		}
+	})
+}
+</code></pre></figure></li>
+    <li>Add one seed file in Go's corpus format. Every file in <code>testdata/fuzz/FuzzParseCSV</code> runs as a normal test, and that's also where <code>go test -fuzz</code> saves any input that fails:
+      <figure class="code" data-src="shop/part-06/catalog/testdata/fuzz/FuzzParseCSV/quoted-newline"><pre><code class="language-text">go test fuzz v1
+string(&#34;sku,name,category,price,stock\nTEA-01,\&#34;Assam\ntea\&#34;,x,250.5,3\n&#34;)
+</code></pre></figure></li>
+    <li>Run the seeds as normal tests:
+      <figure class="code" data-src="shop/part-06/catalog/fuzz_test.go"><pre><code class="language-go">package catalog
+
+import (
+	&#34;strings&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/internal/sku&#34;
+)
+
+// FuzzParseCSV feeds the catalog reader random files. Whatever it gets,
+// it must not panic, and every product it accepts must be sane.
+func FuzzParseCSV(f *testing.F) {
+	f.Add(&#34;sku,name,category,price,stock\nTEA-01,Assam tea,Groceries/Tea,250.00,40\n&#34;)
+	f.Add(&#34;sku,name,category,price,stock\n tea-01 ,\&#34;Tea, Assam\&#34;,x,0.05,0\n&#34;)
+	f.Add(&#34;sku,name,category,price,stock\nTEA-01,a,b,-1.00,1\n&#34;)
+	f.Add(&#34;sku,name\n&#34;)
+	f.Add(&#34;&#34;)
+	f.Fuzz(func(t *testing.T, data string) {
+		products, err := ParseCSV(strings.NewReader(data))
+		if err != nil {
+			return // refusing bad input is fine; panicking isn&#39;t
+		}
+		for _, p := range products {
+			if p.Price &lt; 0 {
+				t.Errorf(&#34;accepted negative price %d for %q&#34;, p.Price, p.SKU)
+			}
+			if p.Stock &lt; 0 {
+				t.Errorf(&#34;accepted negative stock %d&#34;, p.Stock)
+			}
+			if n, err := sku.Normalize(p.SKU); err != nil || n != p.SKU {
+				t.Errorf(&#34;SKU %q is not normalized&#34;, p.SKU)
+			}
+		}
+	})
+}
+</code></pre>
+<pre class="output" data-test="shop/part-06/catalog" data-test-run="FuzzParseCSV">=== RUN   FuzzParseCSV
+=== RUN   FuzzParseCSV/seed#0
+=== RUN   FuzzParseCSV/seed#1
+=== RUN   FuzzParseCSV/seed#2
+=== RUN   FuzzParseCSV/seed#3
+=== RUN   FuzzParseCSV/seed#4
+=== RUN   FuzzParseCSV/quoted-newline
+--- PASS: FuzzParseCSV
+    --- PASS: FuzzParseCSV/seed#0
+    --- PASS: FuzzParseCSV/seed#1
+    --- PASS: FuzzParseCSV/seed#2
+    --- PASS: FuzzParseCSV/seed#3
+    --- PASS: FuzzParseCSV/seed#4
+    --- PASS: FuzzParseCSV/quoted-newline
+PASS
+ok  	github.com/you/dukaan/catalog</pre></figure></li>
+    <li>Then fuzz for real. On my machine 30 seconds tried about 4.9 million inputs and found nothing; if yours finds a failure, the test prints the input and saves it:
+      <figure class="code"><pre><code class="language-sh">$ go test -run &#x27;^$&#x27; -fuzz FuzzParseCSV -fuzztime 30s ./catalog</code></pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-06</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How do you write a benchmark in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> write <code>func BenchmarkXxx(b *testing.B)</code> with <code>for b.Loop() { … }</code> in a <code>_test.go</code> file, and run <code>go test -bench . -benchmem</code>.</p>
+    <p>In a <code>_test.go</code> file, write <code>func BenchmarkXxx(b *testing.B)</code> and put the code to measure inside <code>for b.Loop() { … }</code> (Go 1.24+, previously <code>for i := 0; i &lt; b.N; i++</code>). Run <code>go test -bench . -benchmem</code>. The framework picks the iteration count and reports ns/op, and with <code>-benchmem</code> or <code>b.ReportAllocs()</code> also bytes and allocations per op.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What do ns/op, B/op and allocs/op mean?</summary><div class="answer">
+    <p><b>Short answer:</b> time per call, bytes allocated per call, and number of allocations per call.</p>
+    <p>Average time per operation, bytes allocated on the heap per operation, and the number of heap allocations per operation. Fewer allocations usually means less GC work, which matters a lot in servers handling many requests. A change can improve ns/op in a micro-benchmark but still hurt the service if it allocates more.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is pprof?</summary><div class="answer">
+    <p><b>Short answer:</b> Go's built-in profiler: it samples where CPU time and memory go, and <code>go tool pprof</code> shows the results.</p>
+    <p>Go's built-in profiler and the <code>go tool pprof</code> viewer. It can collect CPU, heap, allocation, goroutine, block and mutex profiles from tests (<code>-cpuprofile</code>, <code>-memprofile</code>) or from a running program through <code>net/http/pprof</code>, and shows them as top lists, annotated source, call graphs or flame graphs.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you profile a production service safely?</summary><div class="answer">
+    <p><b>Short answer:</b> serve the pprof endpoints on an internal port or behind a login, and collect short profiles (like 30 seconds of CPU) when needed.</p>
+    <p>Register <code>net/http/pprof</code> handlers on a separate mux served on an internal-only port (or behind authentication), never on the public listener. Fetch a profile on demand: <code>go tool pprof http://host:6060/debug/pprof/profile?seconds=30</code>. CPU profiling costs a few percent while running, and heap profiles are sampled and cheap. Continuous profiling platforms collect these periodically from every instance. For rare latency spikes, use the execution trace flight recorder (1.25+) to dump the moments right after a slow request.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What's the difference between flat and cum in pprof?</summary><div class="answer">
+    <p><b>Short answer:</b> flat is the cost inside the function itself; cum also includes everything it calls.</p>
+    <p>Flat is the time (or memory) attributed to the function's own code. Cum (cumulative) includes everything called from it. A function with high cum but low flat is a coordinator whose callees are expensive, so drill down with <code>-list</code> or the graph. High flat means the function itself is the hot spot.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Heap profile: inuse vs alloc, and which do you look at?</summary><div class="answer">
+    <p><b>Short answer:</b> inuse shows memory still in use now (for leaks); alloc shows everything allocated over time (for GC pressure).</p>
+    <p><code>inuse_space</code>/<code>inuse_objects</code> show memory live at the time of the snapshot, which is what you look at for memory growth and leaks. <code>alloc_space</code>/<code>alloc_objects</code> show everything allocated since the program started, including memory already freed, which is what you look at for GC pressure and CPU spent allocating. Compare two heap profiles with <code>-base</code> to see what grew.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you compare two benchmark results reliably?</summary><div class="answer">
+    <p><b>Short answer:</b> run each version about 10 times with <code>-count=10</code> and compare them with <code>benchstat</code>.</p>
+    <p>Run each version multiple times (<code>-count=10</code> or more) on the same quiet machine, save the outputs, and compare with <code>benchstat old.txt new.txt</code>. It reports the mean change and whether it's statistically significant (a p-value), and flags high variance. A single run or eyeballing numbers is not enough: differences under about 5% are often noise.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>When would you use the execution tracer instead of pprof?</summary><div class="answer">
+    <p><b>Short answer:</b> when the problem is waiting rather than working: scheduling delays, GC pauses, lock waits, or one slow request.</p>
+    <p>When the problem is latency or concurrency rather than total CPU: goroutines waiting for a P (scheduling latency), GC stop-the-world pauses or mark assists hurting request latency, blocking syscalls, lock convoys, or poor parallelism (only one P busy). The trace shows a per-P, per-goroutine timeline. CPU profiles aggregate and lose timing. Collect it with <code>go test -trace</code>, <code>/debug/pprof/trace?seconds=5</code>, or a flight recorder snapshot, and open it with <code>go tool trace</code>.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What is PGO and how do you use it?</summary><div class="answer">
+    <p><b>Short answer:</b> profile-guided optimization: save a production CPU profile as <code>default.pgo</code>, and <code>go build</code> uses it to optimize the busiest code.</p>
+    <p>Profile-guided optimization: <code>go build</code> uses a CPU profile (<code>default.pgo</code> in the main package, or <code>-pgo=file</code>) to make better inlining and devirtualization decisions for hot code paths. Collect a representative profile from production, commit it, rebuild, and refresh it periodically. Gains are typically a few percent of CPU, and stale profiles still mostly help. It doesn't replace fixing algorithmic problems found by profiling.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you find lock contention or channel waits?</summary><div class="answer">
+    <p><b>Short answer:</b> turn on the block and mutex profiles, then look at where goroutines wait the longest.</p>
+    <p>Enable the mutex profile (<code>runtime.SetMutexProfileFraction(n)</code>) and the block profile (<code>runtime.SetBlockProfileRate(ns)</code>), both off by default because of overhead, then fetch <code>/debug/pprof/mutex</code> and <code>/debug/pprof/block</code>. They show where goroutines waited and for how long in total. Combine this with the execution trace to see convoys over time. Fixes: shorter critical sections, sharding, atomics, or fewer goroutines contending (Topic 24).</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Benchmarks: <code>for b.Loop()</code> (1.24+), <code>-benchmem</code>, several runs plus <code>benchstat</code>.</li>
+    <li>pprof: CPU, heap (inuse vs alloc), goroutine, block and mutex. Read flat vs cum, and use <code>-list</code> and <code>-http</code>.</li>
+    <li>Serve pprof on an internal port. Use traces and the flight recorder for slow-request problems.</li>
+    <li>PGO with <code>default.pgo</code> gives a few free percent.</li>
+    <li>Measure, fix the biggest thing, measure again.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

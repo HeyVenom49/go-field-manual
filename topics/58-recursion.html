@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recursion · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/call-stack.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="58-recursion">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1B, topic 58</p>
+  <h1>Recursion</h1>
+  <p class="lede">A recursive function solves a problem by calling itself on a smaller piece of the same problem. It's the natural way to handle anything shaped like a tree: folders inside folders, replies to replies, JSON inside JSON, an org chart. Coding interviews lean on it heavily. This topic shows how the call stack makes recursion work, why it can be slow or crash, and how to turn it into a loop when you need to.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Two parts every recursive function needs</h3>
+  <ul>
+    <li><b>A base case</b>: an input small enough to answer directly, without another call. <code>fact(1)</code> is 1; an empty tree has size 0; a nil node has nothing to visit.</li>
+    <li><b>A recursive case</b>: break the input into a smaller version of the same problem, call yourself on it, and combine the answer. <code>fact(n) = n * fact(n-1)</code>; a folder's size is its own size plus each child's size.</li>
+  </ul>
+  <p>Every call must move <em>toward</em> the base case. If it doesn't, the function calls itself forever.</p>
+  <aside class="hook"><p>Recursion is a set of nesting dolls: open a doll and find a smaller one inside, again and again, until you reach the solid little doll that doesn't open. That last doll is the base case.</p><p><b>Remember:</b> A base case, and every call one step closer to it.</p></aside>
+
+  <h3>The call stack</h3>
+  <p>Each call gets a <b>stack frame</b> holding its parameters and local variables. A recursive call pushes a new frame while the caller's frame waits. When the base case returns, frames are popped one by one, newest first, and each finishes its work. The animation steps through <code>fact(4)</code>.</p>
+  <aside class="hook"><p>Each call adds a plate to a stack. The plates come off in reverse order as the calls return, and if the pile grows too high it falls over: a stack overflow.</p><p><b>Remember:</b> Every recursive call holds a stack frame until it returns.</p></aside>
+  <p>Go's goroutine stacks start small (a few KB) and grow as needed (Topic 28), so recursion thousands of levels deep is fine. But there's a ceiling: 1 GB on 64-bit systems by default. Past it, the program dies with <code>fatal error: stack overflow</code>, which <code>recover</code> can't catch. Go also doesn't do <b>tail-call optimization</b>. Some languages reuse the frame when the recursive call is the very last step. Go doesn't, so every call keeps its frame, and you can't rely on that trick.</p>
+
+  <h3>Recursion vs loops</h3>
+  <ul>
+    <li><b>Linear problems</b> (factorial, sum of a list, Fibonacci) are usually clearer and faster as loops. Recursion adds a function call per step and uses stack memory.</li>
+    <li><b>Branching problems</b> (trees, nested data, backtracking, divide and conquer like merge sort) are where recursion is clearer, because the code mirrors the shape of the data.</li>
+    <li><b>Repeated subproblems</b> (naive <code>fib(30)</code> computes <code>fib(2)</code> over half a million times): add <b>memoization</b>, a map of answers already computed, or rewrite it as a loop that builds up from the smallest case. (That second approach is called <em>dynamic programming</em>.)</li>
+    <li><b>Unknown or untrusted depth</b> (a user-uploaded JSON or a crawled link graph): use an explicit stack (a slice) and a loop, so depth is limited by memory, not the goroutine stack.</li>
+  </ul>
+
+  <aside class="js-note"><b>In JS →</b> Recursion reads the same in both languages. The difference is the limit: a browser or Node throws a catchable <code>RangeError: Maximum call stack size exceeded</code> after some thousands of frames (the exact limit depends on the engine), while Go's stacks grow to 1 GB but overflow is a fatal error that ends the program. Neither language optimizes tail calls in practice.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: the call stack for fact(4)</h2>
+  <div class="anim" data-anim="call-stack" aria-label="Animation of stack frames being pushed for fact(4), fact(3), fact(2) and fact(1), then popped as each returns"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Folders, comment threads and permission trees</h3>
+    <ul>
+      <li><strong>Storage usage:</strong> a file-sharing service shows each folder's total size. The function is <code>TotalSize</code> below: a folder's size is its files plus each subfolder's total. The same code walks <code>fs.WalkDir</code> results (Topic 51), which also recurse internally.</li>
+      <li><strong>Nested comments:</strong> a discussion API returns replies as a tree. Rendering, counting replies and finding the deepest thread are each a few lines of recursion.</li>
+      <li><strong>Org charts and permissions:</strong> "can this manager approve this expense?" walks up the reporting chain; "who reports to this VP?" walks down. A role that inherits from other roles is resolved recursively, with a <code>visited</code> set so a misconfigured cycle doesn't loop forever.</li>
+      <li><strong>Defending against hostile input:</strong> an API accepting arbitrary JSON once recursed into it with no depth limit, and a 100 000-level nested array crashed the process. The fix was an explicit depth limit (reject past 64 levels) plus an iterative walk for the rest.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Watching the calls nest and unwind</h3>
+  <figure class="code" data-src="58-recursion/factorial/main.go"><pre><code class="language-go">// A recursive function calls itself on a smaller input until it reaches a
+// base case. The indentation shows each call waiting for the one below it.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+)
+
+func fact(n, depth int) int {
+	pad := strings.Repeat(&#34;  &#34;, depth)
+	fmt.Printf(&#34;%sfact(%d) called\n&#34;, pad, n)
+	if n &lt;= 1 { // base case: stops the recursion
+		fmt.Printf(&#34;%sfact(%d) returns 1 (base case)\n&#34;, pad, n)
+		return 1
+	}
+	r := n * fact(n-1, depth+1) // recursive case: a smaller problem
+	fmt.Printf(&#34;%sfact(%d) returns %d\n&#34;, pad, n, r)
+	return r
+}
+
+// sumDigits is another classic: the last digit plus the sum of the rest.
+func sumDigits(n int) int {
+	if n &lt; 10 {
+		return n
+	}
+	return n%10 + sumDigits(n/10)
+}
+
+func main() {
+	fmt.Println(&#34;result:&#34;, fact(4, 0))
+	fmt.Println(&#34;sumDigits(98765) =&#34;, sumDigits(98765))
+}
+</code></pre><pre class="output" data-run="58-recursion/factorial">fact(4) called
+  fact(3) called
+    fact(2) called
+      fact(1) called
+      fact(1) returns 1 (base case)
+    fact(2) returns 2
+  fact(3) returns 6
+fact(4) returns 24
+result: 24
+sumDigits(98765) = 35</pre></figure>
+
+  <h3>Memoization: from millions of calls to dozens</h3>
+  <figure class="code" data-src="58-recursion/memo/main.go"><pre><code class="language-go">// Naive recursive Fibonacci recomputes the same values over and over.
+// Remembering answers (memoization) turns exponential work into linear.
+package main
+
+import &#34;fmt&#34;
+
+var calls int
+
+func fib(n int) int {
+	calls++
+	if n &lt; 2 {
+		return n
+	}
+	return fib(n-1) + fib(n-2)
+}
+
+func fibMemo(n int, memo map[int]int) int {
+	calls++
+	if n &lt; 2 {
+		return n
+	}
+	if v, ok := memo[n]; ok {
+		return v
+	}
+	v := fibMemo(n-1, memo) + fibMemo(n-2, memo)
+	memo[n] = v
+	return v
+}
+
+// fibLoop needs no recursion at all: often the best answer.
+func fibLoop(n int) int {
+	a, b := 0, 1
+	for range n {
+		a, b = b, a+b
+	}
+	return a
+}
+
+func main() {
+	for _, n := range []int{10, 20, 30} {
+		calls = 0
+		v := fib(n)
+		naive := calls
+		calls = 0
+		fibMemo(n, map[int]int{})
+		fmt.Printf(&#34;fib(%d) = %-7d naive calls: %-8d memoized calls: %d\n&#34;, n, v, naive, calls)
+	}
+	fmt.Println(&#34;fib(90) with a loop:&#34;, fibLoop(90))
+}
+</code></pre><pre class="output" data-run="58-recursion/memo">fib(10) = 55      naive calls: 177      memoized calls: 19
+fib(20) = 6765    naive calls: 21891    memoized calls: 39
+fib(30) = 832040  naive calls: 2692537  memoized calls: 59
+fib(90) with a loop: 2880067194370816120</pre></figure>
+  <p>Naive <code>fib(30)</code> makes 2.7 million calls because each call branches into two and most branches repeat work. Remembering each answer means every <code>n</code> is computed once. The loop version needs no memory and no recursion, which is why it's the usual answer when an interviewer asks for the efficient solution.</p>
+
+  <h3>Walking a tree, recursively and with an explicit stack</h3>
+  <figure class="code" data-src="58-recursion/walk/walk.go"><pre><code class="language-go">// Package walk shows recursion over a tree (folders and files, a comment
+// thread, an org chart) and the same walk done with an explicit stack.
+package walk
+
+// Node is a folder or file: Size is its own size, Children are its contents.
+type Node struct {
+	Name     string
+	Size     int
+	Children []*Node
+}
+
+// TotalSize adds up n and everything below it.
+func TotalSize(n *Node) int {
+	if n == nil { // base case: nothing to add
+		return 0
+	}
+	total := n.Size
+	for _, c := range n.Children {
+		total += TotalSize(c) // recursive case: same problem, smaller tree
+	}
+	return total
+}
+
+// Paths lists every node&#39;s path, depth first, in child order.
+func Paths(n *Node) []string {
+	var out []string
+	var visit func(n *Node, prefix string) // declared first so it can call itself
+	visit = func(n *Node, prefix string) {
+		path := prefix + n.Name
+		out = append(out, path)
+		for _, c := range n.Children {
+			visit(c, path+&#34;/&#34;)
+		}
+	}
+	if n != nil {
+		visit(n, &#34;&#34;)
+	}
+	return out
+}
+
+// TotalSizeIter does the same work as TotalSize with a slice as the stack,
+// so depth is limited only by memory, not by the goroutine&#39;s stack.
+func TotalSizeIter(n *Node) int {
+	if n == nil {
+		return 0
+	}
+	total := 0
+	stack := []*Node{n}
+	for len(stack) &gt; 0 {
+		top := stack[len(stack)-1]
+		stack = stack[:len(stack)-1] // pop
+		total += top.Size
+		stack = append(stack, top.Children...) // push the children
+	}
+	return total
+}
+</code></pre></figure>
+  <p>Note how <code>Paths</code> defines a recursive closure: declare the variable first (<code>var visit func(…)</code>), then assign the function, so its body can refer to <code>visit</code>. <code>visit := func(…) { visit(…) }</code> doesn't compile, because the name doesn't exist yet inside its own definition.</p>
+  <figure class="code" data-src="58-recursion/walk/walk_test.go"><pre><code class="language-go">package walk
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func fixture() *Node {
+	return &amp;Node{Name: &#34;root&#34;, Size: 4, Children: []*Node{
+		{Name: &#34;a&#34;, Size: 30, Children: []*Node{{Name: &#34;x&#34;, Size: 200}}},
+		{Name: &#34;b&#34;, Size: 1000},
+	}}
+}
+
+func TestTotalSize(t *testing.T) {
+	if got := TotalSize(fixture()); got != 1234 {
+		t.Fatalf(&#34;TotalSize = %d, want 1234&#34;, got)
+	}
+	if got := TotalSize(nil); got != 0 {
+		t.Fatalf(&#34;TotalSize(nil) = %d, want 0&#34;, got)
+	}
+}
+
+func TestPaths(t *testing.T) {
+	want := []string{&#34;root&#34;, &#34;root/a&#34;, &#34;root/a/x&#34;, &#34;root/b&#34;}
+	if got := Paths(fixture()); !slices.Equal(got, want) {
+		t.Fatalf(&#34;Paths = %q, want %q&#34;, got, want)
+	}
+}
+
+func TestIterativeAgreesWithRecursive(t *testing.T) {
+	// A 10 000-deep chain: fine for both, since goroutine stacks grow.
+	chain := &amp;Node{Name: &#34;n0&#34;, Size: 1}
+	for i, cur := 1, chain; i &lt; 10_000; i++ {
+		next := &amp;Node{Name: &#34;n&#34;, Size: 1}
+		cur.Children = []*Node{next}
+		cur = next
+	}
+	for _, n := range []*Node{fixture(), chain, nil} {
+		if r, it := TotalSize(n), TotalSizeIter(n); r != it {
+			t.Fatalf(&#34;TotalSize = %d but TotalSizeIter = %d&#34;, r, it)
+		}
+	}
+	if got := TotalSizeIter(chain); got != 10_000 {
+		t.Fatalf(&#34;TotalSizeIter(chain) = %d, want 10000&#34;, got)
+	}
+}
+</code></pre><pre class="output" data-test="58-recursion/walk">=== RUN   TestTotalSize
+--- PASS: TestTotalSize
+=== RUN   TestPaths
+--- PASS: TestPaths
+=== RUN   TestIterativeAgreesWithRecursive
+--- PASS: TestIterativeAgreesWithRecursive
+PASS
+ok  	goguide/58-recursion/walk</pre></figure>
+
+  <h3>Recursing into folders and JSON</h3>
+  <figure class="code" data-src="58-recursion/tree/main.go"><pre><code class="language-go">// Trees are where recursion shines: a folder holds folders, a comment holds
+// replies, a JSON object holds objects. Each level is the same problem again.
+package main
+
+import (
+	&#34;encoding/json&#34;
+	&#34;fmt&#34;
+	&#34;slices&#34;
+	&#34;strings&#34;
+
+	&#34;goguide/58-recursion/walk&#34;
+)
+
+func main() {
+	site := &amp;walk.Node{Name: &#34;site&#34;, Children: []*walk.Node{
+		{Name: &#34;index.html&#34;, Size: 12},
+		{Name: &#34;assets&#34;, Children: []*walk.Node{
+			{Name: &#34;app.js&#34;, Size: 240},
+			{Name: &#34;img&#34;, Children: []*walk.Node{{Name: &#34;logo.png&#34;, Size: 80}}},
+		}},
+	}}
+	fmt.Println(strings.Join(walk.Paths(site), &#34;\n&#34;))
+	fmt.Println(&#34;total size:&#34;, walk.TotalSize(site), &#34;| iterative:&#34;, walk.TotalSizeIter(site))
+
+	// Recursing into decoded JSON: count every key at any depth.
+	var doc any
+	json.Unmarshal([]byte(`{&#34;user&#34;:{&#34;name&#34;:&#34;Asha&#34;,&#34;tags&#34;:[&#34;a&#34;,&#34;b&#34;],&#34;address&#34;:{&#34;city&#34;:&#34;Pune&#34;,&#34;pin&#34;:&#34;411001&#34;}},&#34;ok&#34;:true}`), &amp;doc)
+	keys := collectKeys(doc, &#34;&#34;)
+	slices.Sort(keys)
+	fmt.Println(keys)
+}
+
+func collectKeys(v any, prefix string) []string {
+	var out []string
+	switch x := v.(type) {
+	case map[string]any:
+		for k, child := range x {
+			out = append(out, prefix+k)
+			out = append(out, collectKeys(child, prefix+k+&#34;.&#34;)...)
+		}
+	case []any:
+		for i, child := range x {
+			out = append(out, collectKeys(child, fmt.Sprintf(&#34;%s%d.&#34;, prefix, i))...)
+		}
+	}
+	return out // strings, numbers and bools: base case, no keys
+}
+</code></pre><pre class="output" data-run="58-recursion/tree">site
+site/index.html
+site/assets
+site/assets/app.js
+site/assets/img
+site/assets/img/logo.png
+total size: 332 | iterative: 332
+[ok user user.address user.address.city user.address.pin user.name user.tags]</pre></figure>
+
+  <h3>When there's no base case</h3>
+  <figure class="code" data-src="58-recursion/testdata/overflow/main.go"><pre><code class="language-go">// Recursion without a base case never stops. Go has no tail-call
+// optimization, so every call keeps its frame until the stack limit
+// (1 GB on 64-bit systems) is reached. SetMaxStack lowers it to fail fast.
+package main
+
+import &#34;runtime/debug&#34;
+
+func countDown(n int) int {
+	return countDown(n-1) + 1 // forgot: if n == 0 { return 0 }
+}
+
+func main() {
+	debug.SetMaxStack(1 &lt;&lt; 20) // 1 MB, so the crash comes quickly
+	countDown(10)
+}
+</code></pre></figure>
+  <p>Real output, trimmed (the full trace is 279 lines of repeated frames):</p>
+  <pre class="output">runtime: goroutine stack exceeds 1048576-byte limit
+fatal error: stack overflow
+
+goroutine 1 gp=0x555fb87a41e0 m=0 mp=0x1005c55c0 [running]:
+main.countDown(0xffffffffffff005b?)
+main.countDown(...)
+main.countDown(0x0?)
+...
+exit status 2</pre>
+  <p>With the default 1 GB limit the same program takes longer and uses far more memory before dying the same way. It's a <code>fatal error</code>, not a panic, so a deferred <code>recover</code> in an HTTP handler won't save the server.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <ul>
+    <li><b>Missing or unreachable base case.</b> <code>countDown(n-1)</code> with a base case of <code>n == 0</code> never stops if called with a negative number. Use <code>n &lt;= 0</code>, and make sure every path makes progress.</li>
+    <li><b>Stack overflow is fatal.</b> It can't be recovered. Limit depth on untrusted input, or use an explicit stack.</li>
+    <li><b>Exponential blow-up.</b> Two recursive calls per step without memoization means about 2<sup>n</sup> calls. <code>fib(50)</code> naively makes about 40 billion calls.</li>
+    <li><b>Cycles.</b> Graphs (followers, links, role inheritance) aren't trees. Recursing without a <code>visited</code> set loops until the stack overflows (Topic 54's BFS uses one).</li>
+    <li><b>Appending to a shared slice.</b> Passing a slice down and appending in each call can let sibling branches overwrite each other's data through the shared array (Topic 9). Clone it before recursing, as the permutations code in Topic 54 does.</li>
+    <li><b>Recursive closures need a declared variable</b>: <code>var f func(int) int</code>, then <code>f = func(n int) int { … f(n-1) … }</code>.</li>
+    <li><b>Recursion in a goroutine per call.</b> Spawning a goroutine for every recursive call (a "parallel" tree walk) creates millions of goroutines on big trees. Parallelize only the top level, or use a worker pool (Topic 26).</li>
+  </ul>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Shop categories form a tree: Food holds Tea, and Tea holds Green. Each category is a <code>category</code> with a slice of children, and a recursive function lists every path.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/category.go</code>:
+      <figure class="code" data-src="shop/part-01b/cmd/dukaan/category.go"><pre><code class="language-go">package main
+
+// category is one shelf of the shop. A shelf can hold smaller shelves:
+// Food holds Tea, Tea holds Green. That&#39;s a tree.
+type category struct {
+	name     string
+	children []category
+}
+
+// categoryPaths lists every shelf as a path: &#34;Food&#34;, &#34;Food/Tea&#34;, ...
+// It calls itself for each child. The base case is a shelf with no
+// children: the loop runs zero times and the function just returns.
+func categoryPaths(c category, prefix string) []string {
+	path := c.name
+	if prefix != &#34;&#34; {
+		path = prefix + &#34;/&#34; + c.name
+	}
+	out := []string{path}
+	for _, child := range c.children {
+		out = append(out, categoryPaths(child, path)...)
+	}
+	return out
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/category_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-01b/cmd/dukaan/category_test.go"><pre><code class="language-go">package main
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func TestCategoryPaths(t *testing.T) {
+	food := category{name: &#34;Food&#34;, children: []category{
+		{name: &#34;Tea&#34;, children: []category{
+			{name: &#34;Green&#34;, children: []category{{name: &#34;Matcha&#34;}}},
+			{name: &#34;Black&#34;},
+		}},
+		{name: &#34;Snacks&#34;},
+	}}
+	got := categoryPaths(food, &#34;&#34;)
+	want := []string{&#34;Food&#34;, &#34;Food/Tea&#34;, &#34;Food/Tea/Green&#34;, &#34;Food/Tea/Green/Matcha&#34;, &#34;Food/Tea/Black&#34;, &#34;Food/Snacks&#34;}
+	if !slices.Equal(got, want) {
+		t.Fatalf(&#34;got %q\nwant %q&#34;, got, want)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01b/cmd/dukaan" data-test-run="TestCategoryPaths">=== RUN   TestCategoryPaths
+--- PASS: TestCategoryPaths
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01b</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is recursion, and what are the two parts every recursive function needs?</summary><div class="answer">
+    <p><b>Short answer:</b> a function that calls itself on a smaller version of the same problem; it needs a base case and a recursive case.</p>
+    <p>A function that calls itself to solve a smaller instance of the same problem. It needs a base case, which answers directly without recursing, and a recursive case, which reduces the input and combines the sub-answer. Every call must move toward the base case, or the recursion never ends.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What happens on the call stack when <code>fact(3)</code> runs?</summary><div class="answer">
+    <p><b>Short answer:</b> three frames pile up (<code>fact(3)</code>, <code>fact(2)</code>, <code>fact(1)</code>), then they finish newest first: 1, then 2 × 1 = 2, then 3 × 2 = 6.</p>
+    <p>Frames are pushed for <code>fact(3)</code>, <code>fact(2)</code> and <code>fact(1)</code>, each with its own <code>n</code>, while the earlier ones wait. <code>fact(1)</code> is the base case and returns 1; its frame is popped. <code>fact(2)</code> computes 2 × 1 = 2 and returns; then <code>fact(3)</code> computes 3 × 2 = 6. Frames finish last in, first out.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Write a recursive function that reverses a string.</summary><div class="answer">
+    <p><b>Short answer:</b> take the first character off, reverse the rest, and add the first character on the end; work on runes so non-English characters survive.</p>
+    <p>Work on runes so multi-byte characters survive: <code>func rev(r []rune) string { if len(r) &lt;= 1 { return string(r) }; return rev(r[1:]) + string(r[0]) }</code>, called as <code>rev([]rune(s))</code>. Mention that it's O(n²) because of the string concatenation, and that the idiomatic version swaps runes in a loop.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why is naive recursive Fibonacci slow, and how do you fix it?</summary><div class="answer">
+    <p><b>Short answer:</b> it recomputes the same values over and over, so the calls grow exponentially; remember answers in a map (memoization) or use a loop.</p>
+    <p>Each call makes two more calls, and the same values are recomputed again and again, so the number of calls grows exponentially (about 2.7 million for <code>fib(30)</code>). Memoization stores each computed value in a map so every <code>n</code> is computed once, making it linear. Better still is a bottom-up loop that keeps the last two values: linear time, constant memory, no recursion.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Does Go have tail-call optimization? What does that mean in practice?</summary><div class="answer">
+    <p><b>Short answer:</b> no; every recursive call keeps its own stack frame, so write loops as loops.</p>
+    <p>No. Even when the recursive call is the last thing a function does, Go keeps its stack frame. So deep recursion always costs stack memory proportional to the depth, and the classic functional-language trick of writing loops as tail recursion doesn't make them safe in Go. Write loops as loops.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How deep can recursion go in Go, and what happens when it goes too deep?</summary><div class="answer">
+    <p><b>Short answer:</b> until the goroutine's stack reaches 1 GB (on 64-bit, by default); past that, the program dies with a fatal stack overflow that <code>recover</code> can't catch.</p>
+    <p>Goroutine stacks start at a few KB and grow automatically, up to a maximum of 1 GB on 64-bit systems by default (adjustable with <code>debug.SetMaxStack</code>). Exceeding it is <code>fatal error: stack overflow</code>, which kills the whole program and can't be recovered with <code>recover</code>. That's much deeper than JavaScript allows, but it means a runaway recursion first consumes a lot of memory and then takes the process down.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you convert a recursive tree traversal into an iterative one?</summary><div class="answer">
+    <p><b>Short answer:</b> use your own stack, a slice: push the root, then pop a node, process it and push its children until the stack is empty.</p>
+    <p>Replace the call stack with your own: a slice used as a stack. Push the root; while the stack isn't empty, pop a node, process it, and push its children (in reverse if you need the same order as the recursive version). Use a queue instead for breadth-first order. Depth is then limited by heap memory rather than the goroutine stack, and you can add limits or cancellation checks inside the loop.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Your service accepts nested JSON from clients and walks it recursively. What could go wrong, and how do you protect it?</summary><div class="answer">
+    <p><b>Short answer:</b> deeply nested input can drive the recursion until the stack overflows and the process dies; cap the body size and the depth, or walk with your own stack.</p>
+    <p>A malicious or buggy client can send deeply nested input (thousands of nested arrays) that drives recursion until the stack overflows, killing the process: a cheap way to knock your service offline (a <em>denial-of-service</em> attack). Defenses: cap the request body size (<code>http.MaxBytesReader</code>), enforce a maximum depth in the walker and reject the request when exceeded, or walk iteratively with an explicit stack and a depth counter. <code>encoding/json</code> itself refuses input nested more than 10 000 levels deep, but your own walker, or any other parser you use, needs its own limit.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you parallelize a recursive tree walk safely?</summary><div class="answer">
+    <p><b>Short answer:</b> don't start a goroutine per node; split the work only near the top, or use a worker pool with a limit, and combine the results at the end.</p>
+    <p>Not with a goroutine per node: on a large tree that creates millions of goroutines and heavy contention. Instead, fan out only near the top (for example one goroutine per top-level child) or feed subtrees into a bounded worker pool, using <code>errgroup.SetLimit</code> or a semaphore channel. Accumulate per-goroutine results and combine them at the end rather than sharing a counter, or use an atomic. Pass a <code>context.Context</code> so the walk stops early on error or cancellation. Measure: for in-memory trees, the sequential walk is often fast enough.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Recursion vs iteration: how do you decide in production code?</summary><div class="answer">
+    <p><b>Short answer:</b> recursion when the data is shaped like a tree and its depth is small and known; a loop when the depth can be large or comes from user input.</p>
+    <p>Prefer recursion when the data is recursive (trees, ASTs, nested configs) and depth is bounded and known to be small, because the code mirrors the structure and is easier to verify. Prefer iteration when the problem is linear, when depth can be large or controlled by input, when you need to pause, resume or cancel mid-walk, or in hot paths where function-call overhead matters. Whichever you choose, test the base cases (nil, empty, single node) and a deep case.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Base case plus recursive case, and every call must move toward the base case.</li>
+    <li>Each call pushes a stack frame; frames return last in, first out.</li>
+    <li>Go stacks grow up to 1 GB, there's no tail-call optimization, and stack overflow is a fatal error.</li>
+    <li>Memoize repeated subproblems, or loop bottom-up.</li>
+    <li>Recursion fits trees and nested data; use an explicit stack for deep or untrusted input, and a <code>visited</code> set for graphs.</li>
+    <li>Recursive closures: declare <code>var f func(…)</code> first, then assign.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex19">Fast power</a>, <a href="../practice.html#ex20">Tree depth</a></p>
+</section>
+</main>
+</body>
+</html>

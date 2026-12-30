@@ -1,0 +1,785 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Testing · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/test-table.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="31-testing">
+<main class="topic">
+<header>
+  <p class="kicker">Part 6, topic 31</p>
+  <h1>Testing</h1>
+  <p class="lede">Go's test framework comes in the standard library: <code>go test</code>, the <code>testing</code> package and <code>httptest</code>. Table-driven tests, small interfaces with fake versions, and <code>-race</code> cover most of what a backend team needs, without any third-party framework.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>The rules <code>go test</code> follows</h3>
+  <ul>
+    <li>Test files end in <code>_test.go</code>. Only <code>go test</code> compiles them.</li>
+    <li>A test function looks like <code>func TestXxx(t *testing.T)</code>. There are also <code>BenchmarkXxx(b *testing.B)</code> (Topic 32), <code>FuzzXxx(f *testing.F)</code>, and <code>ExampleXxx()</code>, whose <code>// Output:</code> comment is checked.</li>
+    <li><code>package orders</code> in a test file is a <em>white-box</em> test: it can see lowercase (private) names. <code>package orders_test</code> is a <em>black-box</em> test, using only the public API.</li>
+    <li>The go tool ignores folders named <code>testdata</code>. Test files and expected outputs live there.</li>
+  </ul>
+  <aside class="hook"><p>A test is a receipt you can check again any time: "on this input, the shop said this". <code>go test</code> re-checks every receipt in seconds, so you find out the moment a change breaks one.</p><p><b>Remember:</b> <code>_test.go</code> file, <code>TestXxx(t *testing.T)</code>, run <code>go test ./...</code>.</p></aside>
+
+  <table>
+    <tr><th>Tool</th><th>Use</th></tr>
+    <tr><td><code>t.Error</code>/<code>t.Errorf</code></td><td>Record a failure and keep going.</td></tr>
+    <tr><td><code>t.Fatal</code>/<code>t.Fatalf</code></td><td>Record a failure and stop this test (or subtest) now.</td></tr>
+    <tr><td><code>t.Run(name, f)</code></td><td>Subtests: one per table row, which you can pick with <code>-run 'TestPrice/gold'</code>.</td></tr>
+    <tr><td><code>t.Helper()</code></td><td>Report failures at the line that called the helper, not inside the helper.</td></tr>
+    <tr><td><code>t.Cleanup(f)</code></td><td>Tidy-up code that runs after the test and its subtests.</td></tr>
+    <tr><td><code>t.Parallel()</code></td><td>Run this test at the same time as other parallel tests.</td></tr>
+    <tr><td><code>t.Context()</code> (1.24)</td><td>A context that's cancelled just before the test's cleanups run.</td></tr>
+    <tr><td><code>t.TempDir()</code>, <code>t.Setenv()</code>, <code>t.Chdir()</code> (1.24)</td><td>A private temp folder, environment variables and working folder, all put back automatically.</td></tr>
+  </table>
+
+  <h3>Fakes, stubs and mocks</h3>
+  <p>Make your code depend on <strong>small interfaces written by the code that uses them</strong> (Topic 14). In tests, pass in a <strong>fake</strong>: a simple version that really works, like a store backed by a map. Fakes test behavior ("the handler returns 404 for a missing order"). <em>Mocks</em> check "method X was called with Y". That tests how the code is built, so they break on every refactor. Use mocks rarely, for calls that really matter (for example, "the payment API was called exactly once").</p>
+  <aside class="hook"><p>A contract test is one driving test for every car. Petrol, electric or hired: if it passes the same test, you can drive it the same way. Every store the shop uses must pass the same store tests.</p><p><b>Remember:</b> Write the behavior once as a suite; run it on every implementation.</p></aside>
+
+  <h3>Useful commands</h3>
+  <figure class="code"><pre><code class="language-sh">go test ./...                       # every package
+go test -run 'TestPrice/gold' ./discount   # one subtest (regexp per level)
+go test -v -count=1 ./...           # verbose, bypass the test cache
+go test -race ./...                 # with the race detector (Topic 27)
+go test -cover ./...                # coverage percentage
+go test -coverprofile=c.out ./... &amp;&amp; go tool cover -html=c.out
+go test -fuzz=FuzzParsePercent -fuzztime=30s ./coupon
+go test -shuffle=on ./...           # random test order, catches hidden coupling</code></pre></figure>
+
+  <aside class="js-note"><b>In JS →</b> Jest or Vitest give you <code>describe</code>/<code>it</code>, <code>expect(…).toBe</code> matchers and built-in mocking. Go's standard library deliberately has no assertion library and no mocking. You write plain <code>if got != want { t.Errorf(…) }</code>, and use interfaces plus fakes. Table-driven tests do the job of <code>it.each</code>.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: a table of cases, and swapping in a fake</h2>
+  <div class="anim" data-anim="test-table" aria-label="Animation of table-driven test rows running as subtests, one failing, and a fake store replacing a real database"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Tests a team can run 50 times a day</h3>
+    <p>A checkout team's tests needed a running Postgres and took 6 minutes. So people stopped running them on their own machines, and pricing bugs reached production. They split the work up:</p>
+    <ul>
+      <li>Pure logic (discounts, taxes) got <strong>table-driven unit tests</strong>. A bug report now becomes one new row in the table.</li>
+      <li>HTTP handlers depend on a small <code>Store</code> interface, and are tested with <code>httptest</code> and an in-memory <strong>fake</strong>.</li>
+      <li>Retry and timeout code is tested with <code>testing/synctest</code>, so a test of a 7-second wait runs in milliseconds.</li>
+      <li>A smaller set of <em>integration tests</em> (tests against the real database) runs only in CI, against a real Postgres, behind a build tag (Topic 33).</li>
+    </ul>
+    <p>The local tests now run in under 3 seconds, and CI runs them with <code>-race</code> on every pull request.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <p>For every passing test package below, the output is from a real <code>go test -v</code> run made when the guide is built, with the <strong>timings removed</strong>.</p>
+
+  <h3>Table-driven tests with subtests</h3>
+  <figure class="code" data-src="31-testing/discount/discount.go"><pre><code class="language-go">// Package discount computes checkout prices. Amounts are in paise (₹1 = 100).
+package discount
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+)
+
+type Tier int
+
+const (
+	Regular Tier = iota
+	Gold
+)
+
+var ErrNegative = errors.New(&#34;amount must not be negative&#34;)
+
+// Price applies the tier discount (Gold: 10%) and then a flat coupon
+// (SAVE100: ₹100 off). The result never goes below zero.
+func Price(amount int, tier Tier, coupon string) (int, error) {
+	if amount &lt; 0 {
+		return 0, fmt.Errorf(&#34;price %d: %w&#34;, amount, ErrNegative)
+	}
+	if tier == Gold {
+		amount -= amount / 10
+	}
+	switch coupon {
+	case &#34;&#34;:
+	case &#34;SAVE100&#34;:
+		amount -= 100_00
+	default:
+		return 0, fmt.Errorf(&#34;unknown coupon %q&#34;, coupon)
+	}
+	return max(amount, 0), nil
+}
+</code></pre></figure>
+  <figure class="code" data-src="31-testing/discount/discount_test.go"><pre><code class="language-go">package discount
+
+import (
+	&#34;errors&#34;
+	&#34;testing&#34;
+)
+
+func TestPrice(t *testing.T) {
+	tests := []struct {
+		name   string
+		amount int
+		tier   Tier
+		coupon string
+		want   int
+	}{
+		{&#34;regular, no coupon&#34;, 500_00, Regular, &#34;&#34;, 500_00},
+		{&#34;gold gets 10% off&#34;, 500_00, Gold, &#34;&#34;, 450_00},
+		{&#34;coupon after tier discount&#34;, 500_00, Gold, &#34;SAVE100&#34;, 350_00},
+		{&#34;never below zero&#34;, 50_00, Regular, &#34;SAVE100&#34;, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := Price(tt.amount, tt.tier, tt.coupon)
+			if err != nil {
+				t.Fatalf(&#34;unexpected error: %v&#34;, err)
+			}
+			if got != tt.want {
+				t.Errorf(&#34;Price(%d, %v, %q) = %d, want %d&#34;, tt.amount, tt.tier, tt.coupon, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPriceErrors(t *testing.T) {
+	if _, err := Price(-1, Regular, &#34;&#34;); !errors.Is(err, ErrNegative) {
+		t.Errorf(&#34;negative amount: got %v, want ErrNegative&#34;, err)
+	}
+	if _, err := Price(100, Regular, &#34;FREE&#34;); err == nil {
+		t.Error(&#34;unknown coupon: want an error, got nil&#34;)
+	}
+}
+</code></pre><pre class="output" data-test="31-testing/discount">=== RUN   TestPrice
+=== RUN   TestPrice/regular,_no_coupon
+=== RUN   TestPrice/gold_gets_10%_off
+=== RUN   TestPrice/coupon_after_tier_discount
+=== RUN   TestPrice/never_below_zero
+--- PASS: TestPrice
+    --- PASS: TestPrice/regular,_no_coupon
+    --- PASS: TestPrice/gold_gets_10%_off
+    --- PASS: TestPrice/coupon_after_tier_discount
+    --- PASS: TestPrice/never_below_zero
+=== RUN   TestPriceErrors
+--- PASS: TestPriceErrors
+PASS
+ok  	goguide/31-testing/discount</pre></figure>
+
+  <h3>What a failure looks like</h3>
+  <p>This package is buggy on purpose and lives under <code>testdata/</code>, so <code>go test ./...</code> skips it. Below is the output of a real run.</p>
+  <figure class="code" data-src="31-testing/testdata/failing/total.go"><pre><code class="language-go">// Package failing is deliberately buggy, to show what a failing test prints.
+// It lives under testdata/ so `go test ./...` skips it.
+package failing
+
+// Total should add the line items, but it forgets the last one.
+func Total(items []int) int {
+	sum := 0
+	for i := 0; i &lt; len(items)-1; i++ { // BUG: off by one
+		sum += items[i]
+	}
+	return sum
+}
+</code></pre></figure>
+  <figure class="code" data-src="31-testing/testdata/failing/total_test.go"><pre><code class="language-go">package failing
+
+import &#34;testing&#34;
+
+func TestTotal(t *testing.T) {
+	tests := []struct {
+		name  string
+		items []int
+		want  int
+	}{
+		{&#34;empty&#34;, nil, 0},
+		{&#34;one item&#34;, []int{250}, 250},
+		{&#34;three items&#34;, []int{100, 200, 300}, 600},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Total(tt.items); got != tt.want {
+				t.Errorf(&#34;Total(%v) = %d, want %d&#34;, tt.items, got, tt.want)
+			}
+		})
+	}
+}
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ go test ./31-testing/testdata/failing
+--- FAIL: TestTotal (0.00s)
+    --- FAIL: TestTotal/one_item (0.00s)
+        total_test.go:18: Total([250]) = 0, want 250
+    --- FAIL: TestTotal/three_items (0.00s)
+        total_test.go:18: Total([100 200 300]) = 300, want 600
+FAIL
+FAIL	goguide/31-testing/testdata/failing	0.351s
+FAIL</code></pre></figure>
+  <p>The "empty" row passed, so it isn't listed. Each failing row names its inputs, so the off-by-one bug is obvious without a debugger.</p>
+
+  <h3>HTTP handlers with <code>httptest</code>, a fake store and a golden file</h3>
+  <figure class="code" data-src="31-testing/orders/orders.go"><pre><code class="language-go">// Package orders serves GET /orders/{id}. The store is an interface so tests
+// can swap the real database for a small in-memory fake.
+package orders
+
+import (
+	&#34;context&#34;
+	&#34;encoding/json&#34;
+	&#34;errors&#34;
+	&#34;net/http&#34;
+)
+
+type Order struct {
+	ID     string `json:&#34;id&#34;`
+	Status string `json:&#34;status&#34;`
+	Total  int    `json:&#34;total&#34;`
+}
+
+var ErrNotFound = errors.New(&#34;order not found&#34;)
+
+// Store is the one method the handler needs. Defined here, by the consumer.
+type Store interface {
+	Order(ctx context.Context, id string) (Order, error)
+}
+
+func Handler(s Store) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc(&#34;GET /orders/{id}&#34;, func(w http.ResponseWriter, r *http.Request) {
+		o, err := s.Order(r.Context(), r.PathValue(&#34;id&#34;))
+		switch {
+		case errors.Is(err, ErrNotFound):
+			http.Error(w, &#34;order not found&#34;, http.StatusNotFound)
+			return
+		case err != nil:
+			http.Error(w, &#34;internal error&#34;, http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set(&#34;Content-Type&#34;, &#34;application/json&#34;)
+		enc := json.NewEncoder(w)
+		enc.SetIndent(&#34;&#34;, &#34;  &#34;)
+		enc.Encode(o)
+	})
+	return mux
+}
+</code></pre></figure>
+  <figure class="code" data-src="31-testing/orders/orders_test.go"><pre><code class="language-go">package orders
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;os&#34;
+	&#34;testing&#34;
+)
+
+// fakeStore is a fake: a tiny working implementation, not a script of expected calls.
+type fakeStore map[string]Order
+
+func (f fakeStore) Order(_ context.Context, id string) (Order, error) {
+	if o, ok := f[id]; ok {
+		return o, nil
+	}
+	return Order{}, ErrNotFound
+}
+
+// brokenStore always fails, to test the error path.
+type brokenStore struct{}
+
+func (brokenStore) Order(context.Context, string) (Order, error) {
+	return Order{}, errors.New(&#34;connection refused&#34;)
+}
+
+func get(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {
+	t.Helper() // failures are reported at the caller&#39;s line
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	return rec
+}
+
+func TestGetOrder(t *testing.T) {
+	h := Handler(fakeStore{&#34;A1&#34;: {ID: &#34;A1&#34;, Status: &#34;shipped&#34;, Total: 450_00}})
+
+	t.Run(&#34;found matches golden file&#34;, func(t *testing.T) {
+		rec := get(t, h, &#34;/orders/A1&#34;)
+		if rec.Code != http.StatusOK {
+			t.Fatalf(&#34;status = %d, want 200&#34;, rec.Code)
+		}
+		want, err := os.ReadFile(&#34;testdata/order_A1.golden.json&#34;)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Body.String() != string(want) {
+			t.Errorf(&#34;body mismatch\n got: %s\nwant: %s&#34;, rec.Body, want)
+		}
+	})
+	t.Run(&#34;missing is 404&#34;, func(t *testing.T) {
+		if rec := get(t, h, &#34;/orders/ZZ&#34;); rec.Code != http.StatusNotFound {
+			t.Errorf(&#34;status = %d, want 404&#34;, rec.Code)
+		}
+	})
+	t.Run(&#34;store failure is 500&#34;, func(t *testing.T) {
+		if rec := get(t, Handler(brokenStore{}), &#34;/orders/A1&#34;); rec.Code != http.StatusInternalServerError {
+			t.Errorf(&#34;status = %d, want 500&#34;, rec.Code)
+		}
+	})
+}
+
+// A real HTTP round trip through a test server on localhost.
+func TestGetOrderOverHTTP(t *testing.T) {
+	srv := httptest.NewServer(Handler(fakeStore{&#34;A1&#34;: {ID: &#34;A1&#34;}}))
+	defer srv.Close()
+
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+&#34;/orders/A1&#34;, nil) // t.Context: Go 1.24+
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got := resp.Header.Get(&#34;Content-Type&#34;); got != &#34;application/json&#34; {
+		t.Errorf(&#34;Content-Type = %q&#34;, got)
+	}
+}
+</code></pre><pre class="output" data-test="31-testing/orders">=== RUN   TestGetOrder
+=== RUN   TestGetOrder/found_matches_golden_file
+=== RUN   TestGetOrder/missing_is_404
+=== RUN   TestGetOrder/store_failure_is_500
+--- PASS: TestGetOrder
+    --- PASS: TestGetOrder/found_matches_golden_file
+    --- PASS: TestGetOrder/missing_is_404
+    --- PASS: TestGetOrder/store_failure_is_500
+=== RUN   TestGetOrderOverHTTP
+--- PASS: TestGetOrderOverHTTP
+PASS
+ok  	goguide/31-testing/orders</pre></figure>
+  <p>The <em>golden file</em> <code>testdata/order_A1.golden.json</code> holds the exact response body we expect. Many teams add an <code>-update</code> flag that rewrites golden files when a change is on purpose.</p>
+
+  <h3>Testing time-based code with <code>testing/synctest</code> (Go 1.25+)</h3>
+  <figure class="code" data-src="31-testing/retry/retry.go"><pre><code class="language-go">// Package retry retries an operation with exponential backoff.
+package retry
+
+import (
+	&#34;context&#34;
+	&#34;time&#34;
+)
+
+// Do calls fn up to attempts times, sleeping base, 2*base, 4*base, ... between
+// failures. It stops early if ctx is cancelled.
+func Do(ctx context.Context, attempts int, base time.Duration, fn func() error) error {
+	var err error
+	delay := base
+	for i := range attempts {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if i == attempts-1 {
+			break
+		}
+		select {
+		case &lt;-time.After(delay):
+			delay *= 2
+		case &lt;-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return err
+}
+</code></pre></figure>
+  <figure class="code" data-src="31-testing/retry/retry_test.go"><pre><code class="language-go">package retry
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;testing&#34;
+	&#34;testing/synctest&#34;
+	&#34;time&#34;
+)
+
+// Inside synctest.Test the clock is fake: 7 seconds of backoff take no real
+// time, and the measured duration is exact, so the test is fast and stable.
+func TestBackoffSchedule(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		start := time.Now()
+		err := Do(context.Background(), 4, time.Second, func() error {
+			calls++
+			return errors.New(&#34;temporarily unavailable&#34;)
+		})
+		if err == nil || calls != 4 {
+			t.Fatalf(&#34;calls = %d, err = %v; want 4 calls and an error&#34;, calls, err)
+		}
+		if got := time.Since(start); got != 7*time.Second { // 1s + 2s + 4s
+			t.Errorf(&#34;waited %v, want exactly 7s&#34;, got)
+		}
+	})
+}
+
+func TestCancelStopsWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error)
+		go func() { done &lt;- Do(ctx, 10, time.Minute, func() error { return errors.New(&#34;down&#34;) }) }()
+
+		synctest.Wait() // Do is now blocked in its first backoff wait
+		cancel()
+		if err := &lt;-done; !errors.Is(err, context.Canceled) {
+			t.Errorf(&#34;err = %v, want context.Canceled&#34;, err)
+		}
+	})
+}
+</code></pre><pre class="output" data-test="31-testing/retry">=== RUN   TestBackoffSchedule
+--- PASS: TestBackoffSchedule
+=== RUN   TestCancelStopsWaiting
+--- PASS: TestCancelStopsWaiting
+PASS
+ok  	goguide/31-testing/retry</pre></figure>
+  <p>Inside the bubble, <code>time.After</code> and <code>time.Sleep</code> use a fake clock. It jumps forward whenever every goroutine in the bubble is waiting. <code>synctest.Wait()</code> waits until that's true. Go 1.27 added <code>synctest.Sleep(d)</code>, which is <code>time.Sleep(d)</code> followed by <code>synctest.Wait()</code>.</p>
+
+  <h3>Fuzzing</h3>
+  <p><em>Fuzzing</em> means the test tool invents lots of random inputs to find ones that break your code.</p>
+  <figure class="code" data-src="31-testing/coupon/coupon.go"><pre><code class="language-go">// Package coupon parses discount codes like &#34;PCT15&#34; (15% off).
+package coupon
+
+import (
+	&#34;fmt&#34;
+	&#34;strconv&#34;
+	&#34;strings&#34;
+)
+
+// ParsePercent returns the percentage in a &#34;PCT&lt;n&gt;&#34; code, 1 to 90.
+func ParsePercent(code string) (int, error) {
+	digits, ok := strings.CutPrefix(code, &#34;PCT&#34;)
+	if !ok {
+		return 0, fmt.Errorf(&#34;coupon %q: missing PCT prefix&#34;, code)
+	}
+	n, err := strconv.Atoi(digits)
+	if err != nil || n &lt; 1 || n &gt; 90 {
+		return 0, fmt.Errorf(&#34;coupon %q: percent must be 1-90&#34;, code)
+	}
+	return n, nil
+}
+</code></pre></figure>
+  <figure class="code" data-src="31-testing/coupon/coupon_test.go"><pre><code class="language-go">package coupon
+
+import &#34;testing&#34;
+
+// A fuzz test. With plain `go test` it runs only the seed inputs below;
+// `go test -fuzz=FuzzParsePercent` generates new inputs for as long as you let it.
+func FuzzParsePercent(f *testing.F) {
+	for _, seed := range []string{&#34;PCT15&#34;, &#34;PCT0&#34;, &#34;PCT91&#34;, &#34;pct10&#34;, &#34;PCT&#34;, &#34;PCT-5&#34;, &#34;&#34;} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, code string) {
+		n, err := ParsePercent(code)
+		if err == nil &amp;&amp; (n &lt; 1 || n &gt; 90) { // the property that must always hold
+			t.Errorf(&#34;ParsePercent(%q) = %d: accepted out-of-range percent&#34;, code, n)
+		}
+	})
+}
+</code></pre><pre class="output" data-test="31-testing/coupon">=== RUN   FuzzParsePercent
+=== RUN   FuzzParsePercent/seed#0
+=== RUN   FuzzParsePercent/seed#1
+=== RUN   FuzzParsePercent/seed#2
+=== RUN   FuzzParsePercent/seed#3
+=== RUN   FuzzParsePercent/seed#4
+=== RUN   FuzzParsePercent/seed#5
+=== RUN   FuzzParsePercent/seed#6
+--- PASS: FuzzParsePercent
+    --- PASS: FuzzParsePercent/seed#0
+    --- PASS: FuzzParsePercent/seed#1
+    --- PASS: FuzzParsePercent/seed#2
+    --- PASS: FuzzParsePercent/seed#3
+    --- PASS: FuzzParsePercent/seed#4
+    --- PASS: FuzzParsePercent/seed#5
+    --- PASS: FuzzParsePercent/seed#6
+PASS
+ok  	goguide/31-testing/coupon</pre></figure>
+  <p>A real fuzzing run depends on the machine, so here's one real 3-second run, shown as a fixed figure. When the fuzzer finds an input that fails, it saves it under <code>testdata/fuzz/FuzzParsePercent/</code>, and that file becomes a permanent test case for plain <code>go test</code>.</p>
+  <figure class="code"><pre><code class="language-sh">$ go test -fuzz=FuzzParsePercent -fuzztime=3s ./31-testing/coupon
+fuzz: elapsed: 0s, gathering baseline coverage: 7/7 completed, now fuzzing with 10 workers
+fuzz: elapsed: 3s, execs: 788273 (262722/sec), new interesting: 77 (total: 84)
+PASS
+ok  	goguide/31-testing/coupon	4.374s
+
+$ go test -cover ./31-testing/...
+ok  	goguide/31-testing/discount	0.337s	coverage: 100.0% of statements
+ok  	goguide/31-testing/orders	0.380s	coverage: 100.0% of statements
+ok  	goguide/31-testing/retry	0.321s	coverage: 90.9% of statements
+ok  	goguide/31-testing/coupon	0.326s	coverage: 100.0% of statements</code></pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Sleeping in tests</strong><p><code>time.Sleep(100*time.Millisecond)</code> "to let the goroutine finish" is slow, and sometimes fails at random (it's <em>flaky</em>). Wait properly with channels or WaitGroups, or use <code>synctest</code>.</p></div>
+  <div class="gotcha"><strong>Parallel subtests and loop variables</strong><p>Before Go 1.22, <code>t.Parallel()</code> inside a loop gave every subtest the last <code>tt</code>. Go 1.22's fresh variable per loop round fixed this, but old code still has <code>tt := tt</code> lines that you can now delete.</p></div>
+  <div class="gotcha"><strong>Chasing 100% coverage</strong><p>Coverage shows which lines ran, not whether their results were checked. A test with no checks at all can reach 100%. Use coverage to find <em>untested</em> areas, not as a goal.</p></div>
+  <div class="gotcha"><strong>Mocking everything</strong><p>Tests that check every internal call break on harmless refactors. Prefer fakes and checking outputs, and keep interfaces small.</p></div>
+  <div class="gotcha"><strong>Cached results</strong><p><code>go test</code> remembers passing results when nothing changed. That's handy, but tests that read environment variables or outside state may need <code>-count=1</code> to really run again.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>The shop has one store now (memory) and gets a second in Part 7 (Postgres). Both must behave the same: refuse to oversell, give stock back on cancel, never give it back twice. Write those rules once, as a test suite any store can run.</p>
+  <ol class="build-files">
+    <li>Create <code>internal/storetest/storetest.go</code>. <code>Run</code> takes a function that makes a fresh store, so every case starts clean. Each case is a subtest, so a failure names exactly which rule broke:
+      <figure class="code" data-src="shop/part-06/internal/storetest/storetest.go"><pre><code class="language-go">// Package storetest is one set of tests that every checkout.Store must
+// pass. The memory store runs it now; the Postgres store runs the same
+// tests in Part 7. If both pass, the shop behaves the same on either.
+package storetest
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;sync&#34;
+	&#34;sync/atomic&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/order&#34;
+)
+
+// NewStore makes a fresh, empty store holding only the seed products.
+type NewStore func(t *testing.T, seed ...catalog.Product) checkout.Store
+
+var (
+	tea = catalog.Product{SKU: &#34;TEA-01&#34;, Name: &#34;Assam tea&#34;, Category: &#34;Groceries/Tea&#34;, Price: 25000, Stock: 5}
+	mug = catalog.Product{SKU: &#34;MUG-02&#34;, Name: &#34;Steel mug&#34;, Category: &#34;Kitchen&#34;, Price: 19900, Stock: 1}
+)
+
+func newOrder(id string, lines ...order.Line) order.Order {
+	o := order.Order{ID: id, CustomerID: &#34;cust_1&#34;, Lines: lines, Status: order.Pending}
+	o.Total = o.Sum()
+	return o
+}
+
+func stock(t *testing.T, s checkout.Store, sku string) int {
+	t.Helper()
+	p, err := s.GetProduct(context.Background(), sku)
+	if err != nil {
+		t.Fatalf(&#34;GetProduct(%s): %v&#34;, sku, err)
+	}
+	return p.Stock
+}
+
+// Run runs every case as a subtest, each on its own fresh store.
+func Run(t *testing.T, newStore NewStore) {
+	ctx := context.Background()
+
+	t.Run(&#34;GetMissing&#34;, func(t *testing.T) {
+		s := newStore(t, tea)
+		if _, err := s.GetProduct(ctx, &#34;NOPE-1&#34;); !errors.Is(err, catalog.ErrNotFound) {
+			t.Errorf(&#34;err = %v, want catalog.ErrNotFound&#34;, err)
+		}
+		if _, err := s.GetOrder(ctx, &#34;ord_missing&#34;); !errors.Is(err, order.ErrNotFound) {
+			t.Errorf(&#34;err = %v, want order.ErrNotFound&#34;, err)
+		}
+	})
+
+	t.Run(&#34;PlaceAndGet&#34;, func(t *testing.T) {
+		s := newStore(t, tea, mug)
+		o := newOrder(&#34;ord_1&#34;, order.Line{SKU: &#34;TEA-01&#34;, Qty: 2, Price: 25000}, order.Line{SKU: &#34;MUG-02&#34;, Qty: 1, Price: 19900})
+		if err := s.PlaceOrder(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.GetOrder(ctx, &#34;ord_1&#34;)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Total != 69900 || len(got.Lines) != 2 || got.Status != order.Pending || got.CustomerID != &#34;cust_1&#34; {
+			t.Errorf(&#34;order = %+v&#34;, got)
+		}
+		if n := stock(t, s, &#34;TEA-01&#34;); n != 3 {
+			t.Errorf(&#34;tea stock = %d, want 3&#34;, n)
+		}
+	})
+
+	t.Run(&#34;OutOfStockLeavesStockAlone&#34;, func(t *testing.T) {
+		s := newStore(t, tea, mug)
+		o := newOrder(&#34;ord_1&#34;, order.Line{SKU: &#34;TEA-01&#34;, Qty: 1, Price: 25000}, order.Line{SKU: &#34;MUG-02&#34;, Qty: 2, Price: 19900})
+		err := s.PlaceOrder(ctx, o)
+		var oos *checkout.OutOfStockError
+		if !errors.As(err, &amp;oos) || oos.SKU != &#34;MUG-02&#34; || oos.Want != 2 || oos.Have != 1 {
+			t.Fatalf(&#34;err = %v, want OutOfStockError for MUG-02 (want 2, have 1)&#34;, err)
+		}
+		if n := stock(t, s, &#34;TEA-01&#34;); n != 5 {
+			t.Errorf(&#34;tea stock = %d, want 5: nothing may be taken when any line fails&#34;, n)
+		}
+		if _, err := s.GetOrder(ctx, &#34;ord_1&#34;); !errors.Is(err, order.ErrNotFound) {
+			t.Errorf(&#34;a refused order was saved: err = %v&#34;, err)
+		}
+	})
+
+	t.Run(&#34;CancelRestoresStock&#34;, func(t *testing.T) {
+		s := newStore(t, tea)
+		if err := s.PlaceOrder(ctx, newOrder(&#34;ord_1&#34;, order.Line{SKU: &#34;TEA-01&#34;, Qty: 4, Price: 25000})); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetStatus(ctx, &#34;ord_1&#34;, order.Cancelled); err != nil {
+			t.Fatal(err)
+		}
+		if n := stock(t, s, &#34;TEA-01&#34;); n != 5 {
+			t.Errorf(&#34;stock = %d, want 5 after cancel&#34;, n)
+		}
+		if o, _ := s.GetOrder(ctx, &#34;ord_1&#34;); o.Status != order.Cancelled {
+			t.Errorf(&#34;status = %s, want cancelled&#34;, o.Status)
+		}
+	})
+
+	t.Run(&#34;CancelTwiceRestoresOnce&#34;, func(t *testing.T) {
+		s := newStore(t, tea)
+		if err := s.PlaceOrder(ctx, newOrder(&#34;ord_1&#34;, order.Line{SKU: &#34;TEA-01&#34;, Qty: 4, Price: 25000})); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetStatus(ctx, &#34;ord_1&#34;, order.Cancelled); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetStatus(ctx, &#34;ord_1&#34;, order.Cancelled); err == nil {
+			t.Error(&#34;second cancel: want an error&#34;)
+		}
+		if n := stock(t, s, &#34;TEA-01&#34;); n != 5 {
+			t.Errorf(&#34;stock = %d, want 5: stock came back twice&#34;, n)
+		}
+	})
+
+	t.Run(&#34;ConcurrentNeverOversells&#34;, func(t *testing.T) {
+		s := newStore(t, catalog.Product{SKU: &#34;KETL-05&#34;, Name: &#34;Kettle&#34;, Price: 129900, Stock: 10})
+		var ok atomic.Int32
+		var wg sync.WaitGroup
+		for i := range 50 {
+			wg.Go(func() {
+				o := newOrder(fmt.Sprintf(&#34;ord_%d&#34;, i), order.Line{SKU: &#34;KETL-05&#34;, Qty: 1, Price: 129900})
+				err := s.PlaceOrder(ctx, o)
+				switch {
+				case err == nil:
+					ok.Add(1)
+				case !errors.Is(err, checkout.ErrOutOfStock):
+					t.Errorf(&#34;unexpected error: %v&#34;, err)
+				}
+			})
+		}
+		wg.Wait()
+		if ok.Load() != 10 {
+			t.Errorf(&#34;%d orders succeeded, want exactly 10&#34;, ok.Load())
+		}
+		if n := stock(t, s, &#34;KETL-05&#34;); n != 0 {
+			t.Errorf(&#34;stock = %d, want 0&#34;, n)
+		}
+	})
+}
+</code></pre></figure></li>
+    <li>Add <code>memstore/contract_test.go</code> and run it. When I broke the memory store on purpose (cancel restoring stock twice, a missing stock check, a missing lock), each break failed one of these cases:
+      <figure class="code" data-src="shop/part-06/memstore/contract_test.go"><pre><code class="language-go">package memstore
+
+import (
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/internal/storetest&#34;
+)
+
+// The memory store must pass the same tests as every other store.
+func TestContract(t *testing.T) {
+	storetest.Run(t, func(t *testing.T, seed ...catalog.Product) checkout.Store {
+		return New(seed...)
+	})
+}
+</code></pre>
+<pre class="output" data-test="shop/part-06/memstore" data-test-run="TestContract">=== RUN   TestContract
+=== RUN   TestContract/GetMissing
+=== RUN   TestContract/PlaceAndGet
+=== RUN   TestContract/OutOfStockLeavesStockAlone
+=== RUN   TestContract/CancelRestoresStock
+=== RUN   TestContract/CancelTwiceRestoresOnce
+=== RUN   TestContract/ConcurrentNeverOversells
+--- PASS: TestContract
+    --- PASS: TestContract/GetMissing
+    --- PASS: TestContract/PlaceAndGet
+    --- PASS: TestContract/OutOfStockLeavesStockAlone
+    --- PASS: TestContract/CancelRestoresStock
+    --- PASS: TestContract/CancelTwiceRestoresOnce
+    --- PASS: TestContract/ConcurrentNeverOversells
+PASS
+ok  	github.com/you/dukaan/memstore</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-06</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How do you write and run a test in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> put <code>func TestXxx(t *testing.T)</code> in a file ending <code>_test.go</code>, and run <code>go test ./...</code>.</p>
+    <p>Create a file ending in <code>_test.go</code> in the same package and write <code>func TestName(t *testing.T)</code>. Inside, compare actual and expected values and call <code>t.Errorf</code> or <code>t.Fatalf</code> on mismatch. Run <code>go test ./...</code> for all packages, add <code>-v</code> for verbose output, and <code>-run Regex</code> to select tests.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is a table-driven test?</summary><div class="answer">
+    <p><b>Short answer:</b> one test that loops over a table (a slice of structs) of inputs and expected outputs, running each row as a subtest.</p>
+    <p>Test cases are defined as a slice of structs (name, inputs, expected output), and a single loop runs each one, usually as a subtest with <code>t.Run(tt.name, …)</code>. It removes duplication, makes adding a case a one-line change, reads like a specification, and gives each case its own name in the output. It's the idiomatic Go style.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between <code>t.Error</code> and <code>t.Fatal</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>t.Error</code> records a failure and carries on; <code>t.Fatal</code> records it and stops the test right away.</p>
+    <p><code>t.Error</code>/<code>Errorf</code> marks the test as failed and continues, so you see all failures at once. <code>t.Fatal</code>/<code>Fatalf</code> marks it failed and stops the current test function immediately (via <code>runtime.Goexit</code>). Use <code>Fatal</code> when continuing makes no sense, like a nil result you're about to dereference. <code>Fatal</code> must be called from the test's own goroutine, not from goroutines it started.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you test an HTTP handler?</summary><div class="answer">
+    <p><b>Short answer:</b> build a request with <code>httptest.NewRequest</code>, record the response with <code>httptest.NewRecorder</code>, call the handler, and check the result.</p>
+    <p>Use <code>net/http/httptest</code>. <code>httptest.NewRecorder()</code> plus <code>httptest.NewRequest(…)</code> calls <code>handler.ServeHTTP</code> directly, and you inspect <code>rec.Code</code>, headers and <code>rec.Body</code>. It's fast and needs no network. <code>httptest.NewServer(handler)</code> starts a real server on localhost for end-to-end tests including middleware, routing and the HTTP client.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you test code that depends on a database or external API?</summary><div class="answer">
+    <p><b>Short answer:</b> make the code depend on a small interface, and pass a fake in unit tests; test against the real thing in a few integration tests.</p>
+    <p>Make the code depend on a small interface (defined by the consumer) rather than a concrete client, inject it through a constructor, and in unit tests pass a fake: an in-memory implementation. Keep a separate, smaller set of integration tests against real dependencies (a Postgres container, a sandbox API), often behind a build tag or an env var, run in CI. Avoid global clients that tests can't replace.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Fakes vs mocks vs stubs: which do you prefer and why?</summary><div class="answer">
+    <p><b>Short answer:</b> fakes for most tests, because they check behavior; mocks only when the exact call itself matters, because they break on refactors.</p>
+    <p>A stub returns canned answers. A fake is a lightweight working implementation (a map-backed store). A mock records calls and asserts expectations about them. Go culture prefers fakes and stubs: tests check observable behavior, survive refactoring, and need no framework. Mocks (via tools like gomock or mockery) are useful when the interaction itself is the requirement, for example "the payment provider was charged exactly once", but overusing them couples tests to implementation details.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does <code>t.Helper()</code> do?</summary><div class="answer">
+    <p><b>Short answer:</b> it makes a failure inside a helper function report the caller's line, so you see which test failed.</p>
+    <p>It marks the calling function as a test helper. When an assertion inside it fails, the reported file and line are the <em>caller's</em>, not the helper's, so the failure points at the test case that broke. Call it as the first line of any assertion or setup helper that takes <code>t</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How does <code>t.Parallel()</code> work, and what are the risks?</summary><div class="answer">
+    <p><b>Short answer:</b> it runs the test at the same time as other parallel tests; the risk is shared state, like globals or environment variables, clashing.</p>
+    <p>Calling <code>t.Parallel()</code> pauses the test until its parent's serial part finishes, then runs it concurrently with other parallel tests, up to <code>-parallel</code> (default <code>GOMAXPROCS</code>). Risks: shared state between tests (globals, env vars, a shared DB table) causes flaky failures. <code>t.Setenv</code> and <code>t.Chdir</code> can't be used in parallel tests. Parent cleanups run after parallel subtests finish. Combine it with <code>-race</code> to catch shared-state bugs.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is a golden file test?</summary><div class="answer">
+    <p><b>Short answer:</b> a test that compares output with an expected file saved under <code>testdata/</code>, with a flag to update the file on purpose.</p>
+    <p>The expected output (a JSON response, rendered template or generated code) is stored in a file under <code>testdata/</code>, and the test compares the actual output to it byte for byte. It suits large outputs that would be unreadable inline. A common addition is an <code>-update</code> flag that rewrites the golden files, with the diff reviewed in the pull request.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you test code involving time, timeouts or retries?</summary><div class="answer">
+    <p><b>Short answer:</b> use <code>testing/synctest</code> (Go 1.25+) so time jumps forward instantly, or pass a fake clock in.</p>
+    <p>Since Go 1.25, use <code>testing/synctest</code>: inside <code>synctest.Test</code>, a fake clock advances only when all goroutines in the bubble are durably blocked, so timeouts and backoff run instantly and deterministically, and <code>synctest.Wait()</code> waits for goroutines to settle (Go 1.27 adds <code>synctest.Sleep</code>). Before that, the approach was injecting a clock interface or passing short durations, both more invasive or more flaky. Never synchronize tests with real <code>time.Sleep</code>.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What is fuzzing, and when is it worth it?</summary><div class="answer">
+    <p><b>Short answer:</b> letting the test tool invent random inputs to find ones that break your code; worth it for parsers and anything that reads untrusted input.</p>
+    <p>Native fuzzing (Go 1.18+) generates inputs, guided by coverage, to find crashes or broken invariants. You write <code>FuzzXxx(f *testing.F)</code> with seed inputs and a property check. Failing inputs are saved to <code>testdata/fuzz</code> and become regression tests. It's worth it for code parsing untrusted input (parsers, decoders, validators, protocol handlers), where it finds panics and edge cases humans don't think of. In plain <code>go test</code> runs only the seeds execute, and longer fuzzing runs in CI or nightly.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you organize tests for a large service?</summary><div class="answer">
+    <p><b>Short answer:</b> fast unit tests next to the code, a few integration tests behind a build tag, shared helpers in a test package, and <code>-race</code> in CI.</p>
+    <p>A test pyramid. Many fast unit tests for domain logic (table-driven, no I/O). Handler tests with <code>httptest</code> and fakes. A focused set of integration tests against real Postgres or Redis (containers in CI), selected by build tags or <code>-short</code>. A few end-to-end smoke tests against a deployed environment. Run <code>-race</code> and <code>-shuffle=on</code> in CI, keep the suite fast enough to run locally, put fixtures in <code>testdata</code>, and share helpers in an internal <code>testutil</code> package. Track flaky tests and fix them rather than retrying them.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>_test.go</code> files, <code>func TestXxx(t *testing.T)</code>, run with <code>go test ./...</code>.</li>
+    <li>Table-driven tests with <code>t.Run</code> subtests are the normal style. Write failure messages that name the inputs.</li>
+    <li>Small interfaces plus fakes beat heavy mocking. <code>httptest</code> covers handlers and servers.</li>
+    <li><code>testing/synctest</code> (1.25+) for time-based code, fuzzing for parsers, and <code>-race</code> in CI.</li>
+    <li>Coverage finds gaps; it isn't a goal.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

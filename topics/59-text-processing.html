@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Text Processing: strconv, regexp &amp; unicode · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/regexp-match.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="59-text-processing">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1B, topic 59</p>
+  <h1>Text Processing: strconv, regexp &amp; unicode</h1>
+  <p class="lede">Backends spend a surprising amount of time turning text into data: query parameters into numbers, log lines into fields, user input into validated values. Topic 11 covered how strings, bytes and runes work. This topic covers the tools for converting and searching them: <code>strconv</code> for numbers, <code>regexp</code> for patterns, and <code>unicode</code> for classifying characters, ending with a small log parser that uses all three.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>strconv: strings ↔ numbers</h3>
+  <table>
+    <tr><th>Direction</th><th>Functions</th></tr>
+    <tr><td>string → number</td><td><code>Atoi(s)</code> (int), <code>ParseInt(s, base, bitSize)</code>, <code>ParseUint</code>, <code>ParseFloat(s, 64)</code>, <code>ParseBool</code></td></tr>
+    <tr><td>number → string</td><td><code>Itoa(n)</code>, <code>FormatInt(n, base)</code>, <code>FormatFloat(f, 'f', prec, 64)</code>, <code>FormatBool</code></td></tr>
+    <tr><td>quoting</td><td><code>Quote</code> / <code>Unquote</code>: Go-syntax string literals with escapes</td></tr>
+    <tr><td>into a byte slice</td><td><code>AppendInt</code>, <code>AppendFloat</code>, <code>AppendQuote</code>: no intermediate strings</td></tr>
+  </table>
+  <p>Every parse returns an error: <code>Atoi("42abc")</code> fails instead of returning 42 or 0. The error is a <code>*strconv.NumError</code> holding the function name and input, and <code>errors.Is(err, strconv.ErrRange)</code> tells "too big" apart from "not a number". In <code>ParseInt</code>, base 0 reads prefixes like <code>0x</code> and <code>0b</code>, and <code>bitSize</code> sets the allowed range: with 8, anything outside −128 to 127 is out of range.</p>
+  <aside class="hook"><p><code>strconv</code> is a careful cashier: hand it <code>"42abc"</code> and it says "that's not a number" instead of guessing 42.</p><p><b>Remember:</b> Every parse returns an error; check it.</p></aside>
+
+  <h3>regexp: patterns</h3>
+  <p>Compile a pattern once, at package level, with <code>regexp.MustCompile</code> (it panics on a bad pattern, which you'll see immediately at startup), then reuse it. A <code>*Regexp</code> is safe to share across goroutines. The common methods:</p>
+  <aside class="hook"><p>Compiling a regexp is building a sorting machine. Build it once, when the shop opens (at package level), not once for every parcel.</p><p><b>Remember:</b> <code>MustCompile</code> once at package level, then reuse it.</p></aside>
+  <ul>
+    <li><code>MatchString(s)</code>: does it match anywhere?</li>
+    <li><code>FindString</code>, <code>FindAllString(s, -1)</code>: the matched text (first, or all).</li>
+    <li><code>FindStringSubmatch(s)</code>: the match plus each <b>capture group</b> <code>( … )</code>; <code>(?P&lt;name&gt; … )</code> names a group, and <code>SubexpIndex("name")</code> finds it.</li>
+    <li><code>ReplaceAllString(s, repl)</code>: replace, with <code>$1</code> or <code>${name}</code> referring to groups.</li>
+    <li><code>regexp.QuoteMeta(userInput)</code>: escape text before putting it inside a pattern.</li>
+  </ul>
+  <p>Go's engine is <b>RE2</b>. It drops backreferences (<code>\1</code>) and lookaround (<code>(?=…)</code>), and in exchange the package guarantees matching runs "in time linear in the size of the input". That makes it safe to run on text from users: no pattern can be made to hang the server (an attack called ReDoS).</p>
+
+  <h3>unicode: what kind of character is this?</h3>
+  <p><code>unicode.IsLetter</code>, <code>IsDigit</code>, <code>IsSpace</code>, <code>IsUpper</code>, <code>IsPunct</code> classify a rune using the full Unicode tables, so <code>é</code> is a letter and the Arabic-Indic digit <code>٣</code> is a digit. <code>strings.Fields</code> splits on whitespace; <code>strings.FieldsFunc</code> splits wherever your function says. <code>utf8.ValidString</code> and <code>strings.ToValidUTF8</code> deal with broken input.</p>
+
+  <h3>Choosing the simplest tool</h3>
+  <p>Reach for <code>strings</code> first (<code>HasPrefix</code>, <code>Contains</code>, <code>Cut</code>, <code>Split</code>, <code>Fields</code>): it's faster and easier to read. Use <code>regexp</code> when the shape really varies, such as "any email address in this text" or "a date in this format". Use <code>strconv</code> whenever text becomes a number, never <code>fmt.Sscan</code> in hot paths.</p>
+
+  <aside class="js-note"><b>In JS →</b> <code>parseInt("42abc")</code> returns 42 and <code>Number("abc")</code> is <code>NaN</code>; Go's <code>strconv.Atoi</code> returns an error for both. Regex literals <code>/ORD-(\d+)/g</code> become <code>regexp.MustCompile(`ORD-(\d+)`)</code>; use backtick strings so you don't double every backslash. <code>str.match(re)</code> is <code>FindStringSubmatch</code>, and <code>str.replace(re, "$1")</code> is <code>ReplaceAllString</code>. JavaScript supports lookbehind and backreferences; Go doesn't.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: matching a pattern with capture groups</h2>
+  <div class="anim" data-anim="regexp-match" aria-label="Animation of the pattern ORD-(\d{4})-(\d+) matching an order number in a sentence and filling two capture groups"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Query parameters, log pipelines and masking</h3>
+    <ul>
+      <li><strong>Query parameters:</strong> <code>?page=2&amp;limit=50</code> arrives as strings. A handler calls <code>strconv.Atoi</code> on each, returns 400 Bad Request on an error, and clamps the limit to a maximum. Without the error check, <code>?limit=abc</code> becomes 0 and the endpoint returns nothing, which looks like a bug in the data.</li>
+      <li><strong>Log pipelines:</strong> services write logfmt lines (<code>level=warn msg="disk 91% full" host=db1</code>). A small Go tool parses them into fields to count errors per host, the same job as the parser below. Structured JSON logs (Topic 39) avoid the parsing altogether, which is one reason teams switch.</li>
+      <li><strong>Masking personal data:</strong> before logs leave a payment service, a compiled regexp replaces card-number-like digit runs with <code>****</code> and email addresses with a hash. Because RE2 runs in linear time, a hostile input can't stall the pipeline.</li>
+      <li><strong>Search that matches people's expectations:</strong> a product search lowercases with <code>strings.ToLower</code>, splits on non-letters with <code>FieldsFunc</code>, and compares with <code>strings.EqualFold</code>, so "Café", "CAFÉ" and "café" all match.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>strconv</h3>
+  <figure class="code" data-src="59-text-processing/strconv/main.go"><pre><code class="language-go">// strconv converts between strings and numbers or booleans, with real errors
+// instead of silently returning zero.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;strconv&#34;
+)
+
+func main() {
+	n, err := strconv.Atoi(&#34;42&#34;)
+	fmt.Println(n, err)
+	_, err = strconv.Atoi(&#34;42abc&#34;)
+	fmt.Println(err)
+
+	// ParseInt(s, base, bitSize): base 0 reads prefixes like 0x and 0b.
+	for _, s := range []string{&#34;ff&#34;, &#34;0xff&#34;, &#34;0b1010&#34;, &#34;-128&#34;, &#34;300&#34;} {
+		v, err := strconv.ParseInt(s, 0, 8)
+		if s == &#34;ff&#34; {
+			v, err = strconv.ParseInt(s, 16, 64)
+		}
+		fmt.Printf(&#34;%-7s -&gt; %d %v\n&#34;, s, v, err)
+	}
+
+	// The error is a *strconv.NumError you can inspect.
+	_, err = strconv.ParseInt(&#34;99999999999999999999&#34;, 10, 64)
+	var ne *strconv.NumError
+	if errors.As(err, &amp;ne) {
+		fmt.Println(&#34;func:&#34;, ne.Func, &#34;| input:&#34;, ne.Num, &#34;| range error:&#34;, errors.Is(err, strconv.ErrRange))
+	}
+
+	f, _ := strconv.ParseFloat(&#34;3.14159&#34;, 64)
+	b, _ := strconv.ParseBool(&#34;true&#34;)
+	_, errB := strconv.ParseBool(&#34;yes&#34;) // only 1 t T TRUE true True and their false forms
+	fmt.Println(f, b, errB)
+
+	// Numbers to strings.
+	fmt.Println(strconv.Itoa(-7), strconv.FormatInt(255, 2), strconv.FormatInt(255, 16),
+		strconv.FormatFloat(1.5, &#39;f&#39;, 2, 64), strconv.FormatBool(false))
+
+	// The classic mistake: string(65) is a rune conversion, not &#34;65&#34;.
+	fmt.Println(string(rune(65)), strconv.Itoa(65))
+
+	// Quote shows exactly what&#39;s in a string; Unquote reverses it.
+	q := strconv.Quote(&#34;tab\there \&#34;quoted\&#34; ✓&#34;)
+	u, _ := strconv.Unquote(q)
+	fmt.Println(q, &#34;-&gt;&#34;, u)
+
+	// Append* writes into a byte slice without allocating a new string each time.
+	buf := []byte(&#34;id=&#34;)
+	buf = strconv.AppendInt(buf, 1042, 10)
+	fmt.Println(string(buf))
+}
+</code></pre><pre class="output" data-run="59-text-processing/strconv">42 &lt;nil&gt;
+strconv.Atoi: parsing &#34;42abc&#34;: invalid syntax
+ff      -&gt; 255 &lt;nil&gt;
+0xff    -&gt; 127 strconv.ParseInt: parsing &#34;0xff&#34;: value out of range
+0b1010  -&gt; 10 &lt;nil&gt;
+-128    -&gt; -128 &lt;nil&gt;
+300     -&gt; 127 strconv.ParseInt: parsing &#34;300&#34;: value out of range
+func: ParseInt | input: 99999999999999999999 | range error: true
+3.14159 true strconv.ParseBool: parsing &#34;yes&#34;: invalid syntax
+-7 11111111 ff 1.50 false
+A 65
+&#34;tab\there \&#34;quoted\&#34; ✓&#34; -&gt; tab	here &#34;quoted&#34; ✓
+id=1042</pre></figure>
+  <p>Note <code>0xff</code> and <code>300</code>: they're valid numbers, but with <code>bitSize</code> 8 the largest allowed value is 127, so <code>ParseInt</code> returns 127 together with a range error. Always check the error rather than trusting the value.</p>
+
+  <h3>regexp</h3>
+  <figure class="code" data-src="59-text-processing/regexp/main.go"><pre><code class="language-go">// regexp: Go&#39;s regular expressions (RE2 syntax). Compile once at package
+// level with MustCompile; reuse the *Regexp everywhere (it&#39;s concurrency-safe).
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;regexp&#34;
+	&#34;strings&#34;
+)
+
+var (
+	orderID = regexp.MustCompile(`ORD-(\d{4})-(\d+)`)
+	email   = regexp.MustCompile(`(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b`)
+	dateRe  = regexp.MustCompile(`(?P&lt;year&gt;\d{4})-(?P&lt;month&gt;\d{2})-(?P&lt;day&gt;\d{2})`)
+	spaces  = regexp.MustCompile(`\s+`)
+)
+
+func main() {
+	text := &#34;Refund ORD-2026-0042 and ORD-2025-7, contact Asha@Example.com or ops@shop.in.&#34;
+
+	fmt.Println(orderID.MatchString(text))
+	fmt.Println(orderID.FindString(text))
+	fmt.Printf(&#34;%q\n&#34;, orderID.FindAllString(text, -1)) // -1 = all matches
+	m := orderID.FindStringSubmatch(text)               // [whole, group1, group2]
+	fmt.Printf(&#34;%q year=%s number=%s\n&#34;, m, m[1], m[2])
+	fmt.Printf(&#34;%q\n&#34;, email.FindAllString(text, -1))
+
+	// Named groups.
+	d := dateRe.FindStringSubmatch(&#34;shipped on 2026-12-29&#34;)
+	fmt.Println(d[dateRe.SubexpIndex(&#34;day&#34;)], d[dateRe.SubexpIndex(&#34;month&#34;)], d[dateRe.SubexpIndex(&#34;year&#34;)])
+
+	// Replace with group references: $1, or ${name}.
+	fmt.Println(dateRe.ReplaceAllString(&#34;due 2026-12-29&#34;, &#34;${day}/${month}/${year}&#34;))
+	fmt.Println(orderID.ReplaceAllString(text, &#34;ORD-****-$2&#34;))
+	fmt.Println(spaces.ReplaceAllString(&#34;  too    many   spaces &#34;, &#34; &#34;))
+	fmt.Println(regexp.QuoteMeta(&#34;1.5+2=3.5?&#34;)) // escape user input before putting it in a pattern
+
+	// A bad pattern: Compile returns an error; MustCompile would panic.
+	_, err := regexp.Compile(`(unclosed`)
+	fmt.Println(err)
+	_, err = regexp.Compile(`(\w+)\s\1`) // backreferences aren&#39;t supported in RE2
+	fmt.Println(err)
+
+	// Often you don&#39;t need a regexp at all.
+	fmt.Println(strings.HasPrefix(&#34;ORD-2026-0042&#34;, &#34;ORD-&#34;), strings.Contains(text, &#34;Refund&#34;))
+}
+</code></pre><pre class="output" data-run="59-text-processing/regexp">true
+ORD-2026-0042
+[&#34;ORD-2026-0042&#34; &#34;ORD-2025-7&#34;]
+[&#34;ORD-2026-0042&#34; &#34;2026&#34; &#34;0042&#34;] year=2026 number=0042
+[&#34;Asha@Example.com&#34; &#34;ops@shop.in&#34;]
+29 12 2026
+due 29/12/2026
+Refund ORD-****-0042 and ORD-****-7, contact Asha@Example.com or ops@shop.in.
+ too many spaces 
+1\.5\+2=3\.5\?
+error parsing regexp: missing closing ): `(unclosed`
+error parsing regexp: invalid escape sequence: `\1`
+true true</pre></figure>
+
+  <h3>unicode and splitting</h3>
+  <figure class="code" data-src="59-text-processing/unicode/main.go"><pre><code class="language-go">// unicode classifies runes; strings.Fields and FieldsFunc split on them.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+	&#34;unicode&#34;
+	&#34;unicode/utf8&#34;
+)
+
+func main() {
+	for _, r := range &#34;a Z 9 ٣ é _ ✓&#34; {
+		if r == &#39; &#39; {
+			continue
+		}
+		fmt.Printf(&#34;%q letter=%-5t digit=%-5t upper=%-5t punct=%t\n&#34;,
+			r, unicode.IsLetter(r), unicode.IsDigit(r), unicode.IsUpper(r), unicode.IsPunct(r))
+	}
+
+	s := &#34;  Go,is fun!  Really?\tYes &#34;
+	fmt.Printf(&#34;%q\n&#34;, strings.Fields(s)) // split on any whitespace
+	words := strings.FieldsFunc(s, func(r rune) bool { return !unicode.IsLetter(r) })
+	fmt.Printf(&#34;%q\n&#34;, words) // split on anything that isn&#39;t a letter
+
+	// Count letters per kind in one pass.
+	var letters, digits, spaces int
+	for _, r := range &#34;Room 42, floor 3&#34; {
+		switch {
+		case unicode.IsLetter(r):
+			letters++
+		case unicode.IsDigit(r):
+			digits++
+		case unicode.IsSpace(r):
+			spaces++
+		}
+	}
+	fmt.Println(letters, digits, spaces)
+
+	// Case conversion is rune-aware; ToTitle and EqualFold handle more than ASCII.
+	fmt.Println(strings.ToUpper(&#34;straße&#34;), strings.EqualFold(&#34;Go&#34;, &#34;GO&#34;), unicode.ToUpper(&#39;é&#39;) == &#39;É&#39;)
+
+	// Invalid UTF-8 (from a broken file or a byte slice) can be detected and repaired.
+	bad := &#34;ok\xffok&#34;
+	fmt.Println(utf8.ValidString(bad), strings.ToValidUTF8(bad, &#34;?&#34;))
+}
+</code></pre><pre class="output" data-run="59-text-processing/unicode">&#39;a&#39; letter=true  digit=false upper=false punct=false
+&#39;Z&#39; letter=true  digit=false upper=true  punct=false
+&#39;9&#39; letter=false digit=true  upper=false punct=false
+&#39;٣&#39; letter=false digit=true  upper=false punct=false
+&#39;é&#39; letter=true  digit=false upper=false punct=false
+&#39;_&#39; letter=false digit=false upper=false punct=true
+&#39;✓&#39; letter=false digit=false upper=false punct=false
+[&#34;Go,is&#34; &#34;fun!&#34; &#34;Really?&#34; &#34;Yes&#34;]
+[&#34;Go&#34; &#34;is&#34; &#34;fun&#34; &#34;Really&#34; &#34;Yes&#34;]
+9 3 3
+STRAßE true true
+false ok?ok</pre></figure>
+  <p><code>strings.ToUpper("straße")</code> keeps <code>ß</code>, because Go maps each rune separately and has no single uppercase rune for it. Language-specific rules like that live in <code>golang.org/x/text/cases</code>.</p>
+
+  <h3>A log parser using all three</h3>
+  <figure class="code" data-src="59-text-processing/logparse/logparse.go"><pre><code class="language-go">// Package logparse reads &#34;logfmt&#34;-style lines, as written by many Go services:
+//
+//	2026-12-29T10:00:00Z level=warn msg=&#34;disk 91% full&#34; host=db1
+//
+// It shows strconv, regexp and strings working together.
+package logparse
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;regexp&#34;
+	&#34;strconv&#34;
+	&#34;strings&#34;
+	&#34;time&#34;
+)
+
+// ErrMalformed is returned (wrapped with the line) for any line that can&#39;t be parsed.
+var ErrMalformed = errors.New(&#34;malformed log line&#34;)
+
+// Entry is one parsed line. Fields holds every key except level and msg.
+type Entry struct {
+	Time   string
+	Level  string
+	Msg    string
+	Fields map[string]string
+}
+
+// pair matches one key=value at the start of the input: the value is either a
+// double-quoted string (with \&#34; escapes) or a run of non-space characters
+// that doesn&#39;t start with a quote. Compiled once, at package level.
+var pair = regexp.MustCompile(`^\s*(\w+)=(&#34;(?:[^&#34;\\]|\\.)*&#34;|[^&#34;\s]\S*)`)
+
+// Parse parses one line.
+func Parse(line string) (Entry, error) {
+	bad := func(why string) (Entry, error) {
+		return Entry{}, fmt.Errorf(&#34;%w: %s: %q&#34;, ErrMalformed, why, line)
+	}
+	ts, rest, _ := strings.Cut(line, &#34; &#34;)
+	if _, err := time.Parse(time.RFC3339, ts); err != nil {
+		return bad(&#34;no RFC 3339 timestamp&#34;)
+	}
+	e := Entry{Time: ts, Fields: map[string]string{}}
+	for strings.TrimSpace(rest) != &#34;&#34; {
+		m := pair.FindStringSubmatch(rest)
+		if m == nil {
+			return bad(&#34;expected key=value near &#34; + strconv.Quote(strings.TrimSpace(rest)))
+		}
+		key, val := m[1], m[2]
+		if strings.HasPrefix(val, `&#34;`) {
+			u, err := strconv.Unquote(val) // handles \&#34; and \n escapes
+			if err != nil {
+				return bad(&#34;bad quoted value for &#34; + key)
+			}
+			val = u
+		}
+		switch key {
+		case &#34;level&#34;:
+			e.Level = val
+		case &#34;msg&#34;:
+			e.Msg = val
+		default:
+			e.Fields[key] = val
+		}
+		rest = rest[len(m[0]):]
+	}
+	if e.Level == &#34;&#34; {
+		return bad(&#34;missing level&#34;)
+	}
+	return e, nil
+}
+</code></pre></figure>
+  <figure class="code" data-src="59-text-processing/logparse/logparse_test.go"><pre><code class="language-go">package logparse
+
+import (
+	&#34;errors&#34;
+	&#34;maps&#34;
+	&#34;testing&#34;
+)
+
+func TestParse(t *testing.T) {
+	e, err := Parse(`2026-12-29T10:00:00Z level=warn msg=&#34;disk 91% full&#34; host=db1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Time != &#34;2026-12-29T10:00:00Z&#34; || e.Level != &#34;warn&#34; || e.Msg != &#34;disk 91% full&#34; {
+		t.Fatalf(&#34;got %+v&#34;, e)
+	}
+	if want := map[string]string{&#34;host&#34;: &#34;db1&#34;}; !maps.Equal(e.Fields, want) {
+		t.Fatalf(&#34;Fields = %v, want %v&#34;, e.Fields, want)
+	}
+}
+
+func TestParseQuotedValueWithEquals(t *testing.T) {
+	e, err := Parse(`2026-12-29T10:00:01Z level=info msg=&#34;login ok&#34; query=&#34;a=1&amp;b=2&#34; user=asha`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Fields[&#34;query&#34;] != &#34;a=1&amp;b=2&#34; || e.Fields[&#34;user&#34;] != &#34;asha&#34; {
+		t.Fatalf(&#34;Fields = %v&#34;, e.Fields)
+	}
+}
+
+func TestParseMalformed(t *testing.T) {
+	for _, line := range []string{
+		&#34;&#34;,
+		`2026-12-29T10:00:00Z msg=&#34;no level&#34;`,
+		`2026-12-29T10:00:00Z level=warn msg=&#34;unterminated`,
+		`level=warn msg=&#34;no timestamp&#34;`,
+	} {
+		_, err := Parse(line)
+		if !errors.Is(err, ErrMalformed) {
+			t.Errorf(&#34;Parse(%q) error = %v, want ErrMalformed&#34;, line, err)
+		}
+	}
+}
+</code></pre><pre class="output" data-test="59-text-processing/logparse">=== RUN   TestParse
+--- PASS: TestParse
+=== RUN   TestParseQuotedValueWithEquals
+--- PASS: TestParseQuotedValueWithEquals
+=== RUN   TestParseMalformed
+--- PASS: TestParseMalformed
+PASS
+ok  	goguide/59-text-processing/logparse</pre></figure>
+  <figure class="code" data-src="59-text-processing/logs/main.go"><pre><code class="language-go">// Parsing a few log lines with logparse, then summarizing them.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+
+	&#34;goguide/59-text-processing/logparse&#34;
+)
+
+const logs = `2026-12-29T10:00:00Z level=info msg=&#34;server started&#34; port=8080
+2026-12-29T10:00:05Z level=warn msg=&#34;disk 91% full&#34; host=db1
+2026-12-29T10:00:09Z level=error msg=&#34;payment failed&#34; order=ORD-2026-0042 reason=&#34;card \&#34;declined\&#34;&#34;
+this line is garbage
+2026-12-29T10:01:00Z level=warn msg=&#34;slow query&#34; ms=1250`
+
+func main() {
+	counts := map[string]int{}
+	for i, line := range strings.Split(logs, &#34;\n&#34;) {
+		e, err := logparse.Parse(line)
+		if err != nil {
+			fmt.Printf(&#34;line %d: %v\n&#34;, i+1, err)
+			continue
+		}
+		counts[e.Level]++
+		fmt.Printf(&#34;line %d: %-5s %-15q %v\n&#34;, i+1, e.Level, e.Msg, e.Fields)
+	}
+	fmt.Println(&#34;info:&#34;, counts[&#34;info&#34;], &#34;warn:&#34;, counts[&#34;warn&#34;], &#34;error:&#34;, counts[&#34;error&#34;])
+}
+</code></pre><pre class="output" data-run="59-text-processing/logs">line 1: info  &#34;server started&#34; map[port:8080]
+line 2: warn  &#34;disk 91% full&#34; map[host:db1]
+line 3: error &#34;payment failed&#34; map[order:ORD-2026-0042 reason:card &#34;declined&#34;]
+line 4: malformed log line: no RFC 3339 timestamp: &#34;this line is garbage&#34;
+line 5: warn  &#34;slow query&#34;    map[ms:1250]
+info: 1 warn: 2 error: 1</pre></figure>
+  <p>The regexp is anchored with <code>^</code> and applied to the rest of the line in a loop, so every character must belong to some <code>key=value</code> pair. A bare <code>FindAllString</code> over the whole line would quietly skip garbage between pairs. <code>strconv.Unquote</code> handles the escaped quotes inside <code>reason="card \"declined\""</code>.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <ul>
+    <li><b><code>string(65)</code> is <code>"A"</code>, not <code>"65"</code>.</b> Converting an integer to a string makes a rune. Use <code>strconv.Itoa</code>. (<code>go vet</code> warns about <code>string(int)</code>.)</li>
+    <li><b>Ignoring parse errors.</b> <code>n, _ := strconv.Atoi(s)</code> turns bad input into 0 silently. Handle the error, usually as a 400 response.</li>
+    <li><b>Compiling regexps in a loop or per request.</b> Compilation is far slower than matching. Compile once at package level.</li>
+    <li><b>Backslashes in double-quoted patterns.</b> <code>"\d"</code> doesn't compile (an unknown escape) and <code>"\\d"</code> is hard to read. Use backticks: <code>`\d+`</code>.</li>
+    <li><b>Unanchored validation.</b> <code>regexp.MustCompile(`\d{6}`).MatchString("abc1234567xyz")</code> is true: it matches anywhere. To validate a whole value, anchor it: <code>`^\d{6}$`</code>.</li>
+    <li><b>Indexing a nil submatch.</b> <code>FindStringSubmatch</code> returns <code>nil</code> when there's no match, and <code>m[1]</code> then panics. Check <code>m != nil</code> first.</li>
+    <li><b>Expecting PCRE features.</b> Lookahead, lookbehind and backreferences fail to compile in Go. Restructure the pattern or use code.</li>
+    <li><b>User input in a pattern.</b> A search term like <code>1.5+</code> means something else as a regexp. Escape it with <code>regexp.QuoteMeta</code>, or use <code>strings.Contains</code>.</li>
+    <li><b>ASCII-only checks.</b> <code>c &gt;= 'a' &amp;&amp; c &lt;= 'z'</code> rejects é and ü. Use <code>unicode.IsLetter</code> when names or text can be international.</li>
+  </ul>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Load the shop's products from a CSV file instead of typing them into code. <code>encoding/csv</code> splits the rows. A regexp checks prices like <code>12.50</code>, and <code>strconv</code> turns them into paise without ever using a float. Every error names its line, so whoever edits the file can find the mistake. Last, a simple search: every word you type must appear in the SKU, name or category.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/catalogcsv.go</code>:
+      <figure class="code" data-src="shop/part-01b/cmd/dukaan/catalogcsv.go"><pre><code class="language-go">package main
+
+import (
+	&#34;encoding/csv&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;regexp&#34;
+	&#34;slices&#34;
+	&#34;strconv&#34;
+	&#34;strings&#34;
+)
+
+// catalogEntry is one row of the shop&#39;s catalog file.
+type catalogEntry struct {
+	sku, name, category string
+	price               paise
+	stock               int
+}
+
+var catalogHeader = []string{&#34;sku&#34;, &#34;name&#34;, &#34;category&#34;, &#34;price&#34;, &#34;stock&#34;}
+
+// priceRE matches rupees with up to two decimals: &#34;12&#34;, &#34;12.5&#34;, &#34;12.50&#34;.
+// Compiled once, when the program starts.
+var priceRE = regexp.MustCompile(`^([0-9]+)(?:\.([0-9]{1,2}))?$`)
+
+// parsePrice turns &#34;12.50&#34; into 1250 paise without ever using a float.
+func parsePrice(s string) (paise, error) {
+	m := priceRE.FindStringSubmatch(s)
+	if m == nil {
+		return 0, fmt.Errorf(&#34;bad price %q&#34;, s)
+	}
+	rupees, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf(&#34;bad price %q: %w&#34;, s, err)
+	}
+	// Pad the decimals to two digits: &#34;&#34; → &#34;00&#34;, &#34;5&#34; → &#34;50&#34; (12.5 is ₹12.50).
+	p, _ := strconv.Atoi((m[2] + &#34;00&#34;)[:2])
+	return paise(rupees*100 + int64(p)), nil
+}
+
+// parseCatalog reads a CSV catalog. Errors name the line, so whoever
+// edits the file can find the mistake.
+func parseCatalog(r io.Reader) ([]catalogEntry, error) {
+	cr := csv.NewReader(r)
+	cr.FieldsPerRecord = len(catalogHeader)
+	header, err := cr.Read()
+	if err != nil {
+		return nil, fmt.Errorf(&#34;line 1: %w&#34;, err)
+	}
+	if !slices.Equal(header, catalogHeader) {
+		return nil, errors.New(&#34;line 1: header must be sku,name,category,price,stock&#34;)
+	}
+	var out []catalogEntry
+	for line := 2; ; line++ {
+		rec, err := cr.Read()
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf(&#34;line %d: %w&#34;, line, err)
+		}
+		sku, err := normalizeSKU(rec[0])
+		if err != nil {
+			return nil, fmt.Errorf(&#34;line %d: %w&#34;, line, err)
+		}
+		price, err := parsePrice(rec[3])
+		if err != nil {
+			return nil, fmt.Errorf(&#34;line %d: %w&#34;, line, err)
+		}
+		stock, err := strconv.Atoi(rec[4])
+		if err != nil || stock &lt; 0 {
+			return nil, fmt.Errorf(&#34;line %d: bad stock %q&#34;, line, rec[4])
+		}
+		out = append(out, catalogEntry{sku: sku, name: rec[1], category: rec[2], price: price, stock: stock})
+	}
+}
+
+// search finds entries where every word of q appears in the SKU, name or
+// category, ignoring upper and lower case.
+func search(items []catalogEntry, q string) []catalogEntry {
+	words := strings.Fields(strings.ToLower(q))
+	var out []catalogEntry
+	for _, it := range items {
+		text := strings.ToLower(it.sku + &#34; &#34; + it.name + &#34; &#34; + it.category)
+		all := true
+		for _, w := range words {
+			if !strings.Contains(text, w) {
+				all = false
+				break
+			}
+		}
+		if all {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/catalogcsv_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-01b/cmd/dukaan/catalogcsv_test.go"><pre><code class="language-go">package main
+
+import (
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+const sampleCSV = `sku,name,category,price,stock
+tea-01,Assam tea 250g,Tea,250.00,40
+MUG-02,Steel mug,Kitchen,199,12
+`
+
+func TestParseCatalog(t *testing.T) {
+	got, err := parseCatalog(strings.NewReader(sampleCSV))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf(&#34;got %d entries, want 2&#34;, len(got))
+	}
+	want := catalogEntry{sku: &#34;TEA-01&#34;, name: &#34;Assam tea 250g&#34;, category: &#34;Tea&#34;, price: 25000, stock: 40}
+	if got[0] != want {
+		t.Errorf(&#34;got[0] = %+v, want %+v&#34;, got[0], want)
+	}
+	if got[1].price != 19900 {
+		t.Errorf(&#34;price \&#34;199\&#34; = %d paise, want 19900&#34;, got[1].price)
+	}
+
+	bad := map[string]string{
+		&#34;bad price&#34;:  &#34;sku,name,category,price,stock\nTEA-01,Tea,Tea,12.505,1\n&#34;,
+		&#34;bad stock&#34;:  &#34;sku,name,category,price,stock\nTEA-01,Tea,Tea,12,-1\n&#34;,
+		&#34;bad sku&#34;:    &#34;sku,name,category,price,stock\nTEA-01,Tea,Tea,12,1\nT 2,Tea,Tea,12,1\n&#34;,
+		&#34;bad header&#34;: &#34;code,name,category,price,stock\n&#34;,
+	}
+	for name, in := range bad {
+		_, err := parseCatalog(strings.NewReader(in))
+		if err == nil {
+			t.Errorf(&#34;%s: want an error&#34;, name)
+		}
+	}
+	_, err = parseCatalog(strings.NewReader(bad[&#34;bad sku&#34;]))
+	if err == nil || !strings.Contains(err.Error(), &#34;line 3&#34;) {
+		t.Errorf(&#34;bad sku error = %v, want it to name line 3&#34;, err)
+	}
+}
+
+func TestParsePrice(t *testing.T) {
+	ok := map[string]paise{&#34;12.50&#34;: 1250, &#34;12.5&#34;: 1250, &#34;12&#34;: 1200, &#34;0.05&#34;: 5, &#34;1234.00&#34;: 123400}
+	for in, want := range ok {
+		if got, err := parsePrice(in); err != nil || got != want {
+			t.Errorf(&#34;parsePrice(%q) = %d, %v; want %d&#34;, in, got, err, want)
+		}
+	}
+	for _, in := range []string{&#34;&#34;, &#34;abc&#34;, &#34;12.505&#34;, &#34;-1&#34;, &#34;1.2.3&#34;, &#34;.5&#34;} {
+		if got, err := parsePrice(in); err == nil {
+			t.Errorf(&#34;parsePrice(%q) = %d, want an error&#34;, in, got)
+		}
+	}
+}
+
+func TestSearch(t *testing.T) {
+	items, err := parseCatalog(strings.NewReader(sampleCSV))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := search(items, &#34;ASSAM tea&#34;); len(got) != 1 || got[0].sku != &#34;TEA-01&#34; {
+		t.Errorf(`search &#34;ASSAM tea&#34; = %v, want TEA-01`, got)
+	}
+	if got := search(items, &#34;tea mug&#34;); len(got) != 0 {
+		t.Errorf(`search &#34;tea mug&#34; = %v, want none: every word must match`, got)
+	}
+	if got := search(items, &#34;kitchen&#34;); len(got) != 1 || got[0].sku != &#34;MUG-02&#34; {
+		t.Errorf(`search &#34;kitchen&#34; = %v, want MUG-02 (category matches too)`, got)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01b/cmd/dukaan" data-test-run="TestParseCatalog|TestParsePrice|TestSearch">=== RUN   TestParseCatalog
+--- PASS: TestParseCatalog
+=== RUN   TestParsePrice
+--- PASS: TestParsePrice
+=== RUN   TestSearch
+--- PASS: TestSearch
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01b</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How do you convert a string to an int in Go, and what happens with invalid input?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>n, err := strconv.Atoi(s)</code>; bad input gives 0 and an error, never a partial number.</p>
+    <p><code>n, err := strconv.Atoi(s)</code>. For input like <code>"42abc"</code> or <code>""</code>, it returns 0 and a non-nil error (<code>invalid syntax</code>); for a number too large for an int it returns a range error. Unlike JavaScript's <code>parseInt</code>, it never accepts a partial number, so always check the error.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why does <code>string(65)</code> give <code>"A"</code>? How do you get <code>"65"</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> converting a number to a string treats it as a character code, and 65 is "A"; use <code>strconv.Itoa(65)</code> for "65".</p>
+    <p>Converting an integer to a string treats it as a Unicode code point, and 65 is the letter A. To get the decimal digits, use <code>strconv.Itoa(65)</code> or <code>fmt.Sprint(65)</code>. <code>go vet</code> flags <code>string(int)</code> conversions because this mistake is so common; write <code>string(rune(65))</code> when you really want the character.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you split a sentence into words?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>strings.Fields(s)</code>, which splits on any run of spaces and drops empty pieces.</p>
+    <p><code>strings.Fields(s)</code> splits on any run of whitespace and drops empty strings. To also drop punctuation, use <code>strings.FieldsFunc(s, func(r rune) bool { return !unicode.IsLetter(r) &amp;&amp; !unicode.IsDigit(r) })</code>. <code>strings.Split(s, " ")</code> is usually wrong for this, because double spaces produce empty strings.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What's the difference between <code>regexp.Compile</code> and <code>regexp.MustCompile</code>, and where should you call them?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>Compile</code> returns an error, <code>MustCompile</code> panics; use <code>MustCompile</code> once in a package-level variable for fixed patterns.</p>
+    <p><code>Compile</code> returns <code>(*Regexp, error)</code>; <code>MustCompile</code> panics on an invalid pattern. Use <code>MustCompile</code> for constant patterns in package-level variables, so a typo crashes at startup rather than at some later request, and compilation happens once. Use <code>Compile</code> when the pattern comes from configuration or users, and handle the error. A <code>*Regexp</code> is safe for concurrent use, so one shared instance is fine.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you extract parts of a match, for example the year and number from <code>ORD-2026-0042</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> use capture groups <code>( … )</code> and <code>FindStringSubmatch</code>, which returns the whole match followed by each group.</p>
+    <p>Use capture groups and <code>FindStringSubmatch</code>: with <code>ORD-(\d{4})-(\d+)</code>, the result is <code>[]string{"ORD-2026-0042", "2026", "0042"}</code>, or <code>nil</code> if there's no match. For readability, name the groups, <code>(?P&lt;year&gt;\d{4})</code>, and look them up with <code>SubexpIndex("year")</code>. <code>FindAllStringSubmatch(s, -1)</code> does the same for every match.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why might you choose <code>strings</code> functions over a regexp?</summary><div class="answer">
+    <p><b>Short answer:</b> they're faster, easier to read, and harder to get subtly wrong; use a regexp only when the shape of the text really varies.</p>
+    <p>They're faster (no state machine to run, often no memory allocated), simpler to read and review, and can't be subtly wrong in the ways patterns can. <code>HasPrefix</code>, <code>Contains</code>, <code>Cut</code> and <code>Fields</code> cover most parsing. A regexp earns its place when the shape varies, such as finding all email addresses in free text or validating a format with optional parts.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you tell an out-of-range error from a syntax error in <code>strconv.ParseInt</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> check the error with <code>errors.Is(err, strconv.ErrRange)</code> or <code>errors.Is(err, strconv.ErrSyntax)</code>.</p>
+    <p>Both return a <code>*strconv.NumError</code>, whose <code>Err</code> field is <code>strconv.ErrRange</code> or <code>strconv.ErrSyntax</code>. Check with <code>errors.Is(err, strconv.ErrRange)</code>, or extract the details with <code>errors.As(err, &amp;numErr)</code> to report <code>numErr.Num</code>, the offending input. With a range error the returned value is clamped to the largest or smallest value for the bit size, so never use it without checking.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What is ReDoS, and why is Go's <code>regexp</code> immune to it?</summary><div class="answer">
+    <p><b>Short answer:</b> an attack where a crafted input makes a regex take exponential time; Go's engine (RE2) always runs in time proportional to the input, so it can't happen.</p>
+    <p>It stands for Regular-expression Denial of Service. Engines that try one path and back up to try another (<em>backtracking</em> engines, such as PCRE and JavaScript's) can take exponential time on certain patterns, such as <code>(a+)+$</code> against a long string of a's ending in a different character, so one crafted request can pin a CPU. Go implements RE2, which turns patterns into a state machine (an <em>automaton</em>) and guarantees matching time linear in the input length. The price is no backreferences or lookaround. You still need input size limits, since linear time on a 1 GB input is still slow.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>You need to parse millions of log lines per minute. How do you keep the parser fast?</summary><div class="answer">
+    <p><b>Short answer:</b> measure first, then avoid regexps where simple <code>strings</code>/<code>bytes</code> functions work, parse numbers with <code>strconv</code>, and avoid allocating per line.</p>
+    <p>Profile first (Topic 32). Typical wins: avoid regexps where <code>strings.Cut</code>, <code>IndexByte</code> or a hand-written scanner over bytes will do; compile any regexps once; work on <code>[]byte</code> from a <code>bufio.Scanner</code> and convert to strings only for fields you keep; parse numbers with <code>strconv</code>, never <code>fmt.Sscanf</code>; reuse maps or structs between lines instead of allocating; and parallelize across goroutines in batches if one core isn't enough. Better still, change the producers to emit structured JSON or protobuf so parsing is cheap and unambiguous.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How should a backend validate and normalize international text such as names and usernames?</summary><div class="answer">
+    <p><b>Short answer:</b> check with Unicode-aware functions, reject broken UTF-8, limit the length, and normalize the text before comparing it.</p>
+    <p>Validate with Unicode-aware checks (<code>unicode.IsLetter</code>, not ASCII ranges), reject invalid UTF-8 with <code>utf8.ValidString</code>, and cap length in runes and bytes. For comparisons and uniqueness, normalize first: Unicode normalization (NFC, via <code>golang.org/x/text/unicode/norm</code>) so "é" written as one or two code points compares equal, and case folding (<code>strings.EqualFold</code> or <code>x/text/cases</code>) for case-insensitive matching. For usernames, consider restricting to a safe set and checking confusable characters to prevent look-alike impersonation.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>strconv</code> converts text and numbers and always returns an error; use <code>errors.Is</code> with <code>ErrRange</code>/<code>ErrSyntax</code>. <code>string(65)</code> is "A".</li>
+    <li>Compile regexps once with <code>MustCompile</code>, use backtick patterns, anchor with <code>^…$</code> to validate, and check for a nil submatch.</li>
+    <li>Capture groups and <code>$1</code>/<code>${name}</code> extract and rewrite parts of matches.</li>
+    <li>RE2 means linear time and no backreferences or lookaround: safe on user input.</li>
+    <li><code>unicode</code> classifies runes properly; <code>Fields</code>/<code>FieldsFunc</code> split text.</li>
+    <li>Prefer <code>strings</code> when it's enough; it's faster and clearer.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex21">Parse key=value pairs</a>, <a href="../practice.html#ex22">Extract emails</a></p>
+</section>
+</main>
+</body>
+</html>

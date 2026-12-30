@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Functions &amp; Closures · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/closure-capture.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="07-functions">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1, topic 7</p>
+  <h1>Functions &amp; Closures</h1>
+  <p class="lede">Returning several values, the <code>(result, error)</code> habit, functions that take any number of arguments, functions stored in variables, and closures: the building block of every Go middleware.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Declaring functions</h3>
+  <figure class="code"><pre><code class="language-go">func name(param1 Type1, param2, param3 Type2) (ResultType, error) {
+	// ...
+}</code></pre></figure>
+  <ul>
+    <li>The type comes <strong>after</strong> the name. Parameters next to each other with the same type can share it.</li>
+    <li>A function can return <strong>several values</strong>. By habit, the last one is an <code>error</code>, and the caller checks it straight away: <code>v, err := f(); if err != nil { … }</code>.</li>
+    <li><strong>Named results</strong> (<code>(each, rest int64)</code>) work like variables that start at their zero values. A plain <code>return</code> with nothing after it returns them. Names help document what's returned, but avoid plain returns in long functions.</li>
+    <li>No default parameter values, no two functions with the same name (overloading), and no named arguments. Go prefers one obvious way. Settings structs and the "functional options" pattern fill the gap (Topic 13).</li>
+  </ul>
+  <aside class="hook"><p>A function that returns <code>(value, error)</code> is a parcel with a note taped to it. Always read the note before you open the parcel.</p><p><b>Remember:</b> Check <code>err</code> first, then use the value.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> Instead of <code>throw</code> and <code>try/catch</code>, Go returns errors as normal values. Instead of defaults like <code>f(x = 5)</code>, Go passes every argument, or uses a settings struct. Arrow functions become <code>func(x int) int { return x * 2 }</code>.</aside>
+
+  <h3>Functions that take any number of arguments (variadic)</h3>
+  <p><code>func sum(nums ...int)</code> accepts zero or more <code>int</code>s. Inside, they arrive as a slice, <code>[]int</code>. To pass a slice you already have, write <code>sum(prices...)</code>. Only the last parameter can work like this. <code>fmt.Println(a ...any)</code> and <code>append(s, elems...)</code> are examples.</p>
+
+  <h3>Functions are values</h3>
+  <p>You can put a function in a variable, a map or a struct field, pass it to another function, or return it. Its type is its signature, for example <code>func(int) int</code>. Giving that a name (<code>type Discount func(int) int</code>) makes code easier to read. A function variable that was never set is <code>nil</code>, and calling it panics.</p>
+
+  <h3>Closures</h3>
+  <p>A function written inside another function can use the outer function's variables. It doesn't copy them: it <strong>keeps a link to the variables themselves</strong>, and keeps them alive as long as it exists, even after the outer function has returned. That function plus its variables is called a <strong>closure</strong>. Closures give you private state without a struct, and they're how Go writes middleware: <code>func(next http.Handler) http.Handler</code>.</p>
+  <aside class="hook"><p>A closure carries a backpack holding the outer variables it uses. They are the real things, not photos of them, so a change inside is seen outside, and the other way round.</p><p><b>Remember:</b> A closure keeps the variable itself, not a copy.</p></aside>
+
+  <h3>Arguments are always copied</h3>
+  <p>Every argument is copied into the function, so changing a struct parameter doesn't change the caller's struct. To let a function change the caller's data, pass a pointer (<code>*Account</code>). Slices, maps, channels and pointers are small values that <em>point to</em> shared data, so even their copies still share that data (Topics 9, 10, 12).</p>
+  <aside class="hook"><p>Passing an argument hands the function a photocopy. It can scribble on it all it likes; your original is safe. To let it change the original, pass the original's address (Topic 12).</p><p><b>Remember:</b> Arguments are copies.</p></aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: how a closure keeps its state</h2>
+  <div class="anim" data-anim="closure-capture" aria-label="Animation of a closure capturing a variable that escapes to the heap"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>HTTP middleware is just a closure</h3>
+    <p>Every Go web service wraps its handlers with shared behavior: logging, checking login, timing, recovering from panics. Each middleware is a function that takes the next handler and returns a new handler that remembers it:</p>
+    <figure class="code"><pre><code class="language-go">func Logging(logger *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+			next.ServeHTTP(w, r) // call the wrapped handler
+			logger.Info("request", "path", r.URL.Path, "took", time.Since(start))
+		})
+	}
+}</code></pre></figure>
+    <p>The new handler keeps a link to <code>logger</code> and <code>next</code>. Each request runs the innermost function. Topic 36 builds a full chain of middleware on this idea.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Several results and named results</h3>
+  <figure class="code" data-src="07-functions/multireturn/main.go"><pre><code class="language-go">// Functions can return several values. The last one is usually an error.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+)
+
+var ErrInsufficientFunds = errors.New(&#34;insufficient funds&#34;)
+
+// withdraw returns the new balance and an error. Parameters of the same type can share it.
+func withdraw(balance, amount int64) (int64, error) {
+	if amount &gt; balance {
+		return balance, ErrInsufficientFunds
+	}
+	return balance - amount, nil
+}
+
+// Named results document what is returned and start at their zero values.
+func split(totalCents int64, people int64) (each, remainder int64) {
+	each = totalCents / people
+	remainder = totalCents % people
+	return // a &#34;naked&#34; return: returns each and remainder. Fine in short functions only.
+}
+
+func main() {
+	bal, err := withdraw(5000, 7000)
+	if err != nil {
+		fmt.Println(&#34;error:&#34;, err, &#34;| balance stays&#34;, bal)
+	}
+
+	bal, err = withdraw(5000, 1200)
+	fmt.Println(&#34;new balance:&#34;, bal, &#34;err:&#34;, err)
+
+	each, rest := split(10000, 3)
+	fmt.Println(&#34;each pays&#34;, each, &#34;remainder&#34;, rest)
+
+	_, rest = split(100, 7) // _ discards a value you don&#39;t need
+	fmt.Println(&#34;remainder only:&#34;, rest)
+}
+</code></pre><pre class="output" data-run="07-functions/multireturn">error: insufficient funds | balance stays 5000
+new balance: 3800 err: &lt;nil&gt;
+each pays 3333 remainder 1
+remainder only: 2</pre></figure>
+
+  <h3>Any number of arguments</h3>
+  <p>The logger takes keys and values in turns, the same style as the standard <code>log/slog</code> package (Topic 39).</p>
+  <figure class="code" data-src="07-functions/variadic/main.go"><pre><code class="language-go">// Variadic functions accept any number of trailing arguments as a slice.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+)
+
+func sum(nums ...int) int { // nums is a []int inside the function
+	total := 0
+	for _, n := range nums {
+		total += n
+	}
+	return total
+}
+
+// A logger that takes a message plus key/value pairs, like log/slog.
+func logInfo(msg string, kv ...any) {
+	var b strings.Builder
+	b.WriteString(&#34;level=INFO msg=&#34; + fmt.Sprintf(&#34;%q&#34;, msg))
+	for i := 0; i+1 &lt; len(kv); i += 2 {
+		fmt.Fprintf(&amp;b, &#34; %v=%v&#34;, kv[i], kv[i+1])
+	}
+	fmt.Println(b.String())
+}
+
+func main() {
+	fmt.Println(sum())        // zero arguments: nums is nil
+	fmt.Println(sum(1, 2, 3)) // three arguments
+
+	prices := []int{199, 299, 499}
+	fmt.Println(sum(prices...)) // spread an existing slice with ...
+
+	logInfo(&#34;order created&#34;, &#34;order_id&#34;, 1042, &#34;user&#34;, &#34;asha&#34;, &#34;total&#34;, 997)
+}
+</code></pre><pre class="output" data-run="07-functions/variadic">0
+6
+997
+level=INFO msg=&#34;order created&#34; order_id=1042 user=asha total=997</pre></figure>
+
+  <h3>Functions as values</h3>
+  <figure class="code" data-src="07-functions/firstclass/main.go"><pre><code class="language-go">// Functions are values: store them in variables, maps and struct fields; pass and return them.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sort&#34;
+	&#34;strings&#34;
+)
+
+// A named function type makes signatures readable.
+type Discount func(totalCents int) int
+
+func tenPercent(t int) int { return t - t/10 }
+func flat100(t int) int    { return max(0, t-100) }
+
+func apply(total int, d Discount) int { return d(total) }
+
+func main() {
+	fmt.Println(&#34;10% off 5000:&#34;, apply(5000, tenPercent))
+	fmt.Println(&#34;flat 100 off:&#34;, apply(5000, flat100))
+
+	// An anonymous function passed inline
+	fmt.Println(&#34;half price: &#34;, apply(5000, func(t int) int { return t / 2 }))
+
+	// A map from command name to handler: a tiny router
+	commands := map[string]func(args []string) string{
+		&#34;upper&#34;: func(a []string) string { return strings.ToUpper(strings.Join(a, &#34; &#34;)) },
+		&#34;count&#34;: func(a []string) string { return fmt.Sprint(len(a), &#34; words&#34;) },
+	}
+	names := make([]string, 0, len(commands))
+	for name := range commands {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		fmt.Printf(&#34;%s -&gt; %s\n&#34;, name, commands[name]([]string{&#34;ship&#34;, &#34;it&#34;}))
+	}
+
+	// The standard library takes functions too: sort by a custom rule
+	orders := []int{300, 100, 200}
+	sort.Slice(orders, func(i, j int) bool { return orders[i] &gt; orders[j] })
+	fmt.Println(&#34;sorted desc:&#34;, orders)
+}
+</code></pre><pre class="output" data-run="07-functions/firstclass">10% off 5000: 4500
+flat 100 off: 4900
+half price:  2500
+count -&gt; 2 words
+upper -&gt; SHIP IT
+sorted desc: [300 200 100]</pre></figure>
+
+  <h3>Closures: generators and wrappers</h3>
+  <figure class="code" data-src="07-functions/closures/main.go"><pre><code class="language-go">// A closure is a function that remembers variables from where it was created.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+)
+
+// newIDGenerator returns a function; each generator keeps its own counter alive.
+func newIDGenerator(prefix string) func() string {
+	n := 0
+	return func() string {
+		n++ // the closure captures n by reference, not a copy
+		return fmt.Sprintf(&#34;%s-%03d&#34;, prefix, n)
+	}
+}
+
+// withLogging wraps any handler: the same shape as HTTP middleware.
+func withLogging(name string, next func(string) string) func(string) string {
+	return func(in string) string {
+		fmt.Println(&#34;  -&gt;&#34;, name, &#34;called with&#34;, in)
+		out := next(in)
+		fmt.Println(&#34;  &lt;-&#34;, name, &#34;returned&#34;, out)
+		return out
+	}
+}
+
+func main() {
+	orderID := newIDGenerator(&#34;ORD&#34;)
+	invoiceID := newIDGenerator(&#34;INV&#34;)
+	fmt.Println(orderID(), orderID(), invoiceID(), orderID())
+
+	shout := withLogging(&#34;shout&#34;, strings.ToUpper)
+	fmt.Println(&#34;result:&#34;, shout(&#34;hello&#34;))
+}
+</code></pre><pre class="output" data-run="07-functions/closures">ORD-001 ORD-002 INV-001 ORD-003
+  -&gt; shout called with hello
+  &lt;- shout returned HELLO
+result: HELLO</pre></figure>
+
+  <h3>Copying vs passing a pointer</h3>
+  <figure class="code" data-src="07-functions/byvalue/main.go"><pre><code class="language-go">// Go always passes arguments by value (a copy). Pointers let a function change the caller&#39;s data.
+package main
+
+import &#34;fmt&#34;
+
+type Account struct {
+	Owner   string
+	Balance int64
+}
+
+func depositCopy(a Account, amt int64) { a.Balance += amt } // changes a copy
+
+func deposit(a *Account, amt int64) { a.Balance += amt } // changes the original via pointer
+
+func addTag(tags []string) { tags[0] = &#34;VIP&#34; } // the slice header is copied, the array is shared
+
+func main() {
+	acc := Account{Owner: &#34;asha&#34;, Balance: 100}
+
+	depositCopy(acc, 50)
+	fmt.Println(&#34;after depositCopy:&#34;, acc.Balance)
+
+	deposit(&amp;acc, 50)
+	fmt.Println(&#34;after deposit:    &#34;, acc.Balance)
+
+	tags := []string{&#34;new&#34;, &#34;mobile&#34;}
+	addTag(tags)
+	fmt.Println(&#34;tags:&#34;, tags, &#34;(slices share their backing array, see topic 9)&#34;)
+}
+</code></pre><pre class="output" data-run="07-functions/byvalue">after depositCopy: 100
+after deposit:     150
+tags: [VIP mobile] (slices share their backing array, see topic 9)</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Ignoring the error</strong><p><code>v, _ := strconv.Atoi(input)</code> quietly turns bad input into <code>0</code>. Only throw an error away when you can explain why it can't happen, and leave a comment saying so.</p></div>
+  <div class="gotcha"><strong>Plain returns in long functions</strong><p>A bare <code>return</code> 40 lines below the function's first line hides what's being returned. Together with shadowing (<code>err :=</code> in an inner block), it can return the wrong value. Only use bare returns in tiny functions.</p></div>
+  <div class="gotcha"><strong>Closures share the variables they capture</strong><p>Two closures made in the same place share the same variable, so a change made through one shows up in the other. Goroutines started as closures that write to a shared variable clash with each other, which is a data race (Topic 27).</p></div>
+  <div class="gotcha"><strong>Calling a nil function panics</strong><p>An optional callback field like <code>OnRetry func(int)</code> must be checked first: <code>if c.OnRetry != nil { c.OnRetry(n) }</code>.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Add a function that works out one cart line's total. It returns two values: the total, and an error when the quantity makes no sense. A wrong number never sneaks out.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/line.go</code>:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/line.go"><pre><code class="language-go">package main
+
+import &#34;errors&#34;
+
+// maxQty stops typos like 1000 instead of 10 from becoming real orders.
+const maxQty = 999
+
+// lineTotal is price × quantity for one line of a cart.
+// It returns an error instead of a wrong number when qty makes no sense.
+func lineTotal(price paise, qty int) (paise, error) {
+	if qty &lt; 1 {
+		return 0, errors.New(&#34;qty must be at least 1&#34;)
+	}
+	if qty &gt; maxQty {
+		return 0, errors.New(&#34;qty over 999&#34;)
+	}
+	return price * paise(qty), nil
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/line_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/line_test.go"><pre><code class="language-go">package main
+
+import (
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+func TestLineTotal(t *testing.T) {
+	got, err := lineTotal(1250, 3)
+	if err != nil || got != 3750 {
+		t.Fatalf(&#34;lineTotal(1250, 3) = %d, %v; want 3750, nil&#34;, got, err)
+	}
+	for _, qty := range []int{0, -1} {
+		if _, err := lineTotal(1250, qty); err == nil {
+			t.Errorf(&#34;lineTotal(1250, %d): want an error&#34;, qty)
+		}
+	}
+	_, err = lineTotal(1250, 1000)
+	if err == nil || !strings.Contains(err.Error(), &#34;qty over 999&#34;) {
+		t.Errorf(&#34;lineTotal(1250, 1000) error = %v, want one containing %q&#34;, err, &#34;qty over 999&#34;)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01/cmd/dukaan" data-test-run="TestLineTotal">=== RUN   TestLineTotal
+--- PASS: TestLineTotal
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How does Go handle errors without exceptions?</summary><div class="answer">
+    <p><b>Short answer:</b> a function that can fail returns an <code>error</code> as its last value, and the caller checks <code>if err != nil</code> right away.</p>
+    <p>The caller then handles the error, often by adding context (<code>fmt.Errorf("load user: %w", err)</code>) and returning it to its own caller. This makes the failure paths visible in the code. <code>panic</code> exists, but it's kept for programming mistakes and situations the program truly can't recover from (Topics 19, 20).</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is a variadic function? How do you pass a slice to one?</summary><div class="answer">
+    <p><b>Short answer:</b> a function whose last parameter is <code>...T</code>, so it takes any number of values; pass a slice with <code>f(s...)</code>.</p>
+    <p>Inside the function, the values arrive as a <code>[]T</code>. When you pass a slice with <code>f(s...)</code>, the function gets the same underlying array, not a copy, so it could change the elements of your slice.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Does Go support function overloading or default arguments?</summary><div class="answer">
+    <p><b>Short answer:</b> no; each function name is unique and every argument must be passed.</p>
+    <p>Alternatives: different names (<code>NewServer</code>, <code>NewServerWithTLS</code>); a settings struct where zero values mean "use the default"; a variadic list of options; or the functional options pattern (<code>NewServer(WithPort(8080), WithTimeout(5*time.Second))</code>).</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Is Go pass-by-value or pass-by-reference?</summary><div class="answer">
+    <p><b>Short answer:</b> always by value: the function gets a copy of each argument.</p>
+    <p>When the argument is a pointer, slice, map, channel or function, the copy still points to the same data, which can make it look like pass-by-reference. Copying a slice copies its small header (pointer, length, capacity), not its elements. To change a caller's struct, pass a pointer.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is a closure? Give a practical example.</summary><div class="answer">
+    <p><b>Short answer:</b> a function that uses variables from the function it was created in, and keeps them alive; HTTP middleware is the classic example.</p>
+    <p>Those variables live as long as the closure does, often on the heap. Practical examples: middleware remembering <code>next</code> and a logger; an ID generator holding a counter; <code>sort.Slice</code> compare functions that read the slice being sorted; a retry helper taking <code>func() error</code>; and cleanup functions returned from setup code (<code>cleanup := startServer(t)</code> in tests).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What are named return values, and when are they useful or harmful?</summary><div class="answer">
+    <p><b>Short answer:</b> results with names, starting at zero values; useful for documentation and for <code>defer</code>, harmful with bare returns in long functions.</p>
+    <p>They help document results of the same type (<code>(lat, lng float64)</code>). They're essential when a deferred function needs to change the result, for example setting <code>err</code> inside a deferred <code>recover</code> or close (Topic 8). They hurt in long functions with bare returns, where it's unclear what comes back and shadowing can return an old value. Many style guides allow named results but discourage bare returns.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does it mean that functions are "first-class" in Go? What can't you do with them?</summary><div class="answer">
+    <p><b>Short answer:</b> you can store, pass and return functions like any value; but you can't compare them (except with nil) or use them as map keys.</p>
+    <p>Functions can go in variables and data structures, be passed in and returned, and capture variables. What you can't do: compare two function values (only against <code>nil</code>), use them as map keys, or give a method its own type parameters. Methods can be used as values too: <code>f := acct.Deposit</code> (a <em>method value</em>, tied to <code>acct</code>) or <code>Account.Deposit</code> (a <em>method expression</em>, which takes the account as its first argument).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How would you write a generic retry helper using functions?</summary><div class="answer">
+    <p><b>Short answer:</b> take the operation as a function, call it in a loop with growing waits in between, and stop on success, on an error that isn't worth retrying, or on cancellation.</p>
+    <p>Take the operation as <code>func(ctx context.Context) error</code> and loop up to N times. Between tries, wait longer each time (exponential backoff), plus a small random amount (jitter) so many clients don't retry at the same moment. Stop early when the error isn't worth retrying (check with <code>errors.Is</code>/<code>errors.As</code> or a helper function), and watch <code>ctx.Done()</code> so cancelling stops the wait. Return the last error with the number of tries added. Because the operation is a closure, callers capture whatever they need: <code>retry(ctx, func(ctx context.Context) error { return client.Charge(ctx, req) })</code>.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Where do variables captured by a closure live? What's the performance impact?</summary><div class="answer">
+    <p><b>Short answer:</b> on the heap if the closure outlives the function, otherwise often on the stack; heap means an extra allocation and more garbage-collector work.</p>
+    <p>The compiler decides with escape analysis. If the closure lives on after the function (it's returned, stored, or run as a goroutine), the captured variables move to the heap. That costs an allocation and gives the garbage collector (GC) more to do. If the closure is only called inside the function, the compiler can keep the variables on the stack and may even paste the closure's code in place (inlining). You can see these decisions with <code>go build -gcflags=-m</code>. In very busy code, avoiding one closure allocation per request (by using a method on a struct instead) can noticeably cut allocations.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Explain the functional options pattern and its trade-offs.</summary><div class="answer">
+    <p><b>Short answer:</b> a constructor takes any number of option functions, each of which sets one setting; it gives good defaults and lets you add options later without breaking callers.</p>
+    <p>For example <code>func NewClient(opts ...Option) *Client</code>, where <code>type Option func(*Client)</code>, and helpers like <code>WithTimeout(d)</code> return closures that set a field. Benefits: sensible defaults, new options never break existing callers, calls are easy to read, and options can check or combine values. Downsides: more code than a settings struct, options are harder to discover, and you can't easily inspect or save the settings. Many teams use a plain <code>Config</code> struct inside their own code and functional options for public libraries. gRPC and Uber's zap logger use this pattern.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Return several values. The error goes last, and you check it straight away.</li>
+    <li>No overloading, defaults or named arguments. Use settings structs or functional options.</li>
+    <li><code>...T</code> collects the last arguments into a slice. <code>f(s...)</code> passes a slice in.</li>
+    <li>Functions are values, and their type is their signature. Calling a nil function panics.</li>
+    <li>Closures keep a link to the variables they use and keep them alive. Middleware is built from them.</li>
+    <li>Arguments are always copied. Pass a pointer to let a function change the caller's data.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex05">Min and max</a>, <a href="../practice.html#ex06">Counter closures</a></p>
+</section>
+</main>
+</body>
+</html>

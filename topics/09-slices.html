@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arrays &amp; Slices · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/slice-append.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="09-slices">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1, topic 9</p>
+  <h1>Arrays &amp; Slices</h1>
+  <p class="lede">The most important data structure in Go, and the one interviewers ask about most. What a slice really is (a small header of three numbers), how <code>append</code> grows it, and the bugs that come from two slices sharing data.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Arrays: fixed size, copied as a whole</h3>
+  <p><code>[5]int</code> is an array of exactly five ints. The length is part of the type, so <code>[5]int</code> and <code>[6]int</code> are different types. Arrays are <strong>values</strong>: assigning one, or passing it to a function, copies every element. You'll rarely use arrays directly, but every slice is built on top of one.</p>
+
+  <h3>Slices: a window onto an array</h3>
+  <p>A slice <code>[]int</code> is a small <strong>header</strong> made of three parts:</p>
+  <table>
+    <tr><th>Part</th><th>Meaning</th></tr>
+    <tr><td><code>ptr</code></td><td>where the slice's first element sits inside an array underneath (the <em>backing array</em>)</td></tr>
+    <tr><td><code>len</code></td><td>how many elements you can use right now (<code>s[0]</code> to <code>s[len-1]</code>)</td></tr>
+    <tr><td><code>cap</code></td><td>how many elements fit before the backing array runs out</td></tr>
+  </table>
+  <p>Copying a slice, passing it to a function, or cutting a piece out of it (<code>s[1:3]</code>) only copies the header. The elements themselves are <strong>shared</strong>.</p>
+  <aside class="hook"><p>A slice is a window onto a row of boxes (the array). Copying a slice copies the window frame, not the boxes. Two windows can look at the same boxes, so a change through one shows through the other.</p><p><b>Remember:</b> Copying a slice shares its array; <code>slices.Clone</code> makes a real copy.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> A JS array is an object that grows, and everyone holding it shares it. A Go slice acts like that until <code>append</code> runs out of room. Then it moves to a new array, and the "same" slice quietly becomes a different one. That's why you must write <code>s = append(s, x)</code>.</aside>
+
+  <h3>Creating slices</h3>
+  <figure class="code"><pre><code class="language-go">var a []int             // nil slice: len 0, cap 0, no array yet
+b := []int{1, 2, 3}     // literal: len 3, cap 3
+c := make([]int, 5)     // len 5, cap 5, all zero
+d := make([]int, 0, 100) // len 0, cap 100: ready for 100 appends
+e := b[1:3]             // [2 3], shares b's array, cap 2
+f := b[0:1:1]           // full slice expression: len 1, cap 1</code></pre></figure>
+
+  <h3>How <code>append</code> works</h3>
+  <ol>
+    <li>If <code>len &lt; cap</code>, there's room: write into the existing array and return a header with <code>len+1</code>.</li>
+    <li>If not, make a bigger array, copy the old elements over, write the new one, and return a header pointing to the <strong>new</strong> array.</li>
+  </ol>
+  <p>How much bigger (Go 1.18+): small slices roughly double. Large slices grow by a gentler amount, getting closer to 1.25× (25% more) as they get bigger. The result is then rounded up to the memory sizes Go hands out. That's why, in the example below, the capacities stop being neat powers of two after 512.</p>
+
+  <h3>The <code>slices</code> package</h3>
+  <p>Since Go 1.21, the <code>slices</code> package has helpers that work for any element type. You'll use them daily: <code>Sort</code>, <code>SortFunc</code>, <code>Contains</code>, <code>Index</code>, <code>Equal</code>, <code>Clone</code>, <code>Compact</code>, <code>Insert</code>, <code>Delete</code>, <code>Reverse</code>, <code>Max</code>, <code>BinarySearch</code>.</p>
+</section>
+
+<section id="animation">
+  <h2>Animation: headers, sharing and growth</h2>
+  <div class="anim" data-anim="slice-append" aria-label="Animation of slice headers, shared backing arrays and append reallocation"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Inserting 100,000 rows in batches</h3>
+    <p>A nightly job copies orders from an API into Postgres. Simply appending to <code>var rows []Order</code> makes a new, bigger array and copies everything about 30 times as the slice grows. The garbage collector (GC) then has to clean up every old array. The API reports the total count up front, so the job uses <code>make([]Order, 0, total)</code> instead: one array, made once.</p>
+    <p>It then sends the rows in chunks of 500 per <code>INSERT</code>. The chunks are pieces of the same array, so nothing is copied. Each chunk's capacity is limited (<code>items[:500:500]</code>) so nothing can accidentally append into the next chunk. For empty results, the same service returns <code>[]Order{}</code> rather than a nil slice. That way the JSON is <code>[]</code> instead of <code>null</code>, and the React frontend's <code>.map()</code> doesn't crash.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Arrays are copied</h3>
+  <figure class="code" data-src="09-slices/arrays/main.go"><pre><code class="language-go">// Arrays have a fixed length that is part of their type, and they are values (copied).
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	var hours [7]int // seven zeros
+	hours[0] = 8
+	week := [...]string{&#34;Mon&#34;, &#34;Tue&#34;, &#34;Wed&#34;} // ... lets the compiler count: [3]string
+
+	copyOfHours := hours // copies all 7 ints
+	copyOfHours[0] = 99
+	fmt.Println(&#34;original:&#34;, hours[0], &#34;copy:&#34;, copyOfHours[0])
+	fmt.Println(len(week), week)
+
+	// [3]int and [4]int are different types:
+	// var a [3]int = [4]int{} // compile error
+
+	// Arrays of comparable elements are comparable
+	fmt.Println([2]int{1, 2} == [2]int{1, 2})
+}
+</code></pre><pre class="output" data-run="09-slices/arrays">original: 8 copy: 99
+3 [Mon Tue Wed]
+true</pre></figure>
+
+  <h3>len, cap and growth</h3>
+  <p>These are real capacities from Go 1.27 on a 64-bit machine. Small slices start at 4 elements here, because memory is handed out in fixed size steps.</p>
+  <figure class="code" data-src="09-slices/growth/main.go"><pre><code class="language-go">// A slice is a small header: pointer to an array, length, capacity.
+// append grows the backing array when capacity runs out.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	s := make([]int, 3, 5) // len 3, cap 5: [0 0 0] with room for 2 more
+	fmt.Printf(&#34;len=%d cap=%d %v\n&#34;, len(s), cap(s), s)
+
+	s = append(s, 1, 2) // fits in capacity: same backing array
+	fmt.Printf(&#34;len=%d cap=%d %v\n&#34;, len(s), cap(s), s)
+
+	s = append(s, 3) // no room: allocate a bigger array, copy, then append
+	fmt.Printf(&#34;len=%d cap=%d %v\n&#34;, len(s), cap(s), s)
+
+	// Watch capacity grow as we append one at a time
+	var ids []int
+	last := -1
+	for i := range 2000 {
+		ids = append(ids, i)
+		if cap(ids) != last {
+			fmt.Print(cap(ids), &#34; &#34;)
+			last = cap(ids)
+		}
+	}
+	fmt.Println(&#34;&lt;- capacities&#34;)
+}
+</code></pre><pre class="output" data-run="09-slices/growth">len=3 cap=5 [0 0 0]
+len=5 cap=5 [0 0 0 1 2]
+len=6 cap=10 [0 0 0 1 2 3]
+4 8 16 32 64 128 256 512 848 1280 1792 2560 &lt;- capacities</pre></figure>
+
+  <h3>Shared data, and how to avoid surprises</h3>
+  <figure class="code" data-src="09-slices/aliasing/main.go"><pre><code class="language-go">// Sub-slices share the backing array. append can overwrite data you still use.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;slices&#34;
+)
+
+func main() {
+	orders := []string{&#34;A&#34;, &#34;B&#34;, &#34;C&#34;, &#34;D&#34;, &#34;E&#34;}
+	firstTwo := orders[0:2] // len 2, cap 5: shares orders&#39; array
+
+	firstTwo[0] = &#34;a&#34; // visible through orders too
+	fmt.Println(&#34;orders:&#34;, orders)
+
+	firstTwo = append(firstTwo, &#34;X&#34;) // cap allows it, so it writes into orders[2]!
+	fmt.Println(&#34;orders:&#34;, orders, &#34;&lt;- C was overwritten&#34;)
+
+	// Fix 1: full slice expression limits capacity, forcing append to copy
+	orders = []string{&#34;A&#34;, &#34;B&#34;, &#34;C&#34;, &#34;D&#34;, &#34;E&#34;}
+	safe := orders[0:2:2] // len 2, cap 2
+	safe = append(safe, &#34;X&#34;)
+	fmt.Println(&#34;orders:&#34;, orders, &#34;safe:&#34;, safe)
+
+	// Fix 2: copy into a new slice (or slices.Clone)
+	dst := make([]string, 2)
+	n := copy(dst, orders) // copies min(len(dst), len(src)) elements
+	clone := slices.Clone(orders[:2])
+	fmt.Println(&#34;copied&#34;, n, dst, clone)
+}
+</code></pre><pre class="output" data-run="09-slices/aliasing">orders: [a B C D E]
+orders: [a B X D E] &lt;- C was overwritten
+orders: [A B C D E] safe: [A B X]
+copied 2 [A B] [A B]</pre></figure>
+
+  <h3>nil vs empty, and JSON</h3>
+  <figure class="code" data-src="09-slices/nilempty/main.go"><pre><code class="language-go">// nil slice vs empty slice: both have len 0, but JSON encodes them differently.
+package main
+
+import (
+	&#34;encoding/json&#34;
+	&#34;fmt&#34;
+)
+
+type Response struct {
+	Items []string `json:&#34;items&#34;`
+}
+
+func main() {
+	var nilSlice []string     // nil: no backing array
+	emptySlice := []string{}  // empty: non-nil, zero length
+	made := make([]string, 0) // also empty, non-nil
+
+	fmt.Println(len(nilSlice), nilSlice == nil, len(emptySlice), emptySlice == nil, made == nil)
+
+	a, _ := json.Marshal(Response{Items: nilSlice})
+	b, _ := json.Marshal(Response{Items: emptySlice})
+	fmt.Println(string(a)) // frontends may crash on null.map(...)
+	fmt.Println(string(b))
+
+	// Both are safe to range over, append to and take len of
+	nilSlice = append(nilSlice, &#34;ok&#34;)
+	fmt.Println(nilSlice)
+}
+</code></pre><pre class="output" data-run="09-slices/nilempty">0 true 0 false false
+{&#34;items&#34;:null}
+{&#34;items&#34;:[]}
+[ok]</pre></figure>
+
+  <h3>Making room up front, batching, and the <code>slices</code> package</h3>
+  <p><code>chunk[T any]</code> is a generic function: it works for any element type. Generics are covered in Topic 16.</p>
+  <figure class="code" data-src="09-slices/batching/main.go"><pre><code class="language-go">// Pre-allocating when you know the size, and the slices package helpers.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;slices&#34;
+)
+
+type Row struct {
+	ID    int
+	Email string
+}
+
+func fetchRows(n int) []Row {
+	rows := make([]Row, 0, n) // one allocation instead of ~log2(n) grow-and-copy steps
+	for i := range n {
+		rows = append(rows, Row{ID: i + 1, Email: fmt.Sprintf(&#34;user%d@x.io&#34;, i+1)})
+	}
+	return rows
+}
+
+// chunk splits work into batches, e.g. inserting 500 rows per SQL statement.
+func chunk[T any](items []T, size int) [][]T {
+	var out [][]T
+	for size &lt; len(items) {
+		items, out = items[size:], append(out, items[:size:size])
+	}
+	return append(out, items)
+}
+
+func main() {
+	rows := fetchRows(7)
+	for i, batch := range chunk(rows, 3) {
+		fmt.Printf(&#34;batch %d: %d rows, first id %d\n&#34;, i, len(batch), batch[0].ID)
+	}
+
+	ids := []int{42, 7, 19, 7}
+	slices.Sort(ids)
+	fmt.Println(&#34;sorted:&#34;, ids, &#34;| contains 19:&#34;, slices.Contains(ids, 19))
+	ids = slices.Compact(ids) // remove consecutive duplicates
+	fmt.Println(&#34;compact:&#34;, ids, &#34;| index of 42:&#34;, slices.Index(ids, 42))
+	ids = slices.Insert(ids, 1, 10)
+	ids = slices.Delete(ids, 0, 1)
+	fmt.Println(&#34;insert/delete:&#34;, ids)
+}
+</code></pre><pre class="output" data-run="09-slices/batching">batch 0: 3 rows, first id 1
+batch 1: 3 rows, first id 4
+batch 2: 1 rows, first id 7
+sorted: [7 7 19 42] | contains 19: true
+compact: [7 19 42] | index of 42: 2
+insert/delete: [10 19 42]</pre></figure>
+
+  <h3>A small slice that keeps a big array alive</h3>
+  <figure class="code" data-src="09-slices/leak/main.go"><pre><code class="language-go">// A small sub-slice keeps its whole backing array alive.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;slices&#34;
+)
+
+func loadLog() []byte { return make([]byte, 10&lt;&lt;20) } // a 10 MB file read into memory
+
+func header(b []byte) []byte { return b[:16] } // shares the 10 MB array
+
+func headerCopy(b []byte) []byte { return slices.Clone(b[:16]) } // copies just 16 bytes
+
+func main() {
+	h1 := header(loadLog())
+	h2 := headerCopy(loadLog())
+	fmt.Printf(&#34;h1 len=%d cap=%d (pins %d MB)\n&#34;, len(h1), cap(h1), cap(h1)&gt;&gt;20)
+	fmt.Printf(&#34;h2 len=%d cap=%d (the 10 MB can be freed)\n&#34;, len(h2), cap(h2))
+}
+</code></pre><pre class="output" data-run="09-slices/leak">h1 len=16 cap=10485760 (pins 10 MB)
+h2 len=16 cap=16 (the 10 MB can be freed)</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Forgetting to save what <code>append</code> returns</strong><p><code>append(s, x)</code> on its own line doesn't compile ("value not used"). Inside a function, <code>func add(s []int) { s = append(s, 1) }</code> only updates the function's own copy of the header, so the caller never sees the new element. Return the slice, or pass <code>*[]int</code>.</p></div>
+  <div class="gotcha"><strong>Appending to a piece overwrites the original</strong><p>If the piece has spare capacity, <code>append</code> writes into the original's next elements. Limit the capacity with <code>s[lo:hi:hi]</code>, or make a copy.</p></div>
+  <div class="gotcha"><strong>A small piece of a huge slice keeps all of it in memory</strong><p>Keeping <code>buf[:16]</code> from a 10 MB buffer keeps all 10 MB alive. Copy the small piece out with <code>slices.Clone</code> or <code>bytes.Clone</code>.</p></div>
+  <div class="gotcha"><strong>An index past the end panics</strong><p><code>s[len(s)]</code>, or <code>s[5]</code> on a 3-element slice, panics while running. Always check <code>len</code> before using a position that came from a user.</p></div>
+  <div class="gotcha"><strong>nil slices become JSON <code>null</code></strong><p>Start with <code>[]T{}</code> (or <code>make</code>) in API responses where clients expect an array.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Start the cart. Each line of the cart is a <code>lineItem</code> (which product, and how many), and the cart is a slice of them. Adding the same product twice merges the two lines.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/lines.go</code>:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/lines.go"><pre><code class="language-go">package main
+
+// lineItem is one row of a cart: which product, and how many.
+// (Topic 13 covers structs properly.)
+type lineItem struct {
+	sku string
+	qty int
+}
+
+// addLine adds an item to the cart. The same SKU twice becomes one line.
+// Like append, it returns the new slice: always use the result.
+func addLine(items []lineItem, it lineItem) []lineItem {
+	for i := range items {
+		if items[i].sku == it.sku {
+			items[i].qty += it.qty
+			return items
+		}
+	}
+	return append(items, it)
+}
+
+// removeLine returns the cart without sku, keeping the other lines in order.
+// It builds a new slice, so the caller&#39;s slice isn&#39;t changed underneath them.
+func removeLine(items []lineItem, sku string) []lineItem {
+	out := make([]lineItem, 0, len(items))
+	for _, it := range items {
+		if it.sku != sku {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/lines_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/lines_test.go"><pre><code class="language-go">package main
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func TestAddLine(t *testing.T) {
+	var items []lineItem
+	items = addLine(items, lineItem{sku: &#34;TEA-01&#34;, qty: 2})
+	items = addLine(items, lineItem{sku: &#34;MUG-02&#34;, qty: 1})
+	items = addLine(items, lineItem{sku: &#34;TEA-01&#34;, qty: 1})
+	want := []lineItem{{&#34;TEA-01&#34;, 3}, {&#34;MUG-02&#34;, 1}}
+	if !slices.Equal(items, want) {
+		t.Fatalf(&#34;items = %v, want %v&#34;, items, want)
+	}
+}
+
+func TestRemoveLine(t *testing.T) {
+	items := []lineItem{{&#34;A&#34;, 1}, {&#34;B&#34;, 2}, {&#34;C&#34;, 3}}
+	got := removeLine(items, &#34;B&#34;)
+	want := []lineItem{{&#34;A&#34;, 1}, {&#34;C&#34;, 3}}
+	if !slices.Equal(got, want) {
+		t.Fatalf(&#34;got %v, want %v&#34;, got, want)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01/cmd/dukaan" data-test-run="TestAddLine|TestRemoveLine">=== RUN   TestAddLine
+--- PASS: TestAddLine
+=== RUN   TestRemoveLine
+--- PASS: TestRemoveLine
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is the difference between an array and a slice?</summary><div class="answer">
+    <p><b>Short answer:</b> an array has a fixed length and is copied as a whole; a slice is a small header pointing into an array, can grow, and shares its elements when copied.</p>
+    <p>An array's length is part of its type (<code>[5]int</code>), and assigning it or passing it to a function copies every element. A slice (<code>[]int</code>) holds a pointer to an array underneath, a length and a capacity. It grows with <code>append</code>. You use slices almost everywhere. Arrays show up for fixed-size data like hashes (<code>[32]byte</code>), or as map keys.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What do <code>len</code> and <code>cap</code> mean for a slice?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>len</code> is how many elements are in it now; <code>cap</code> is how many fit before <code>append</code> needs a new array.</p>
+    <p><code>len</code> gives the valid indexes. <code>cap</code> counts from the slice's start to the end of the array underneath. <code>make([]int, 3, 10)</code> has len 3 and cap 10.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why must you write <code>s = append(s, x)</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>append</code> returns a new header, which may point to a new array, so you must save it.</p>
+    <p>When there's no room left, <code>append</code> makes a new array, so the returned slice points somewhere else. Even when there is room, the length changes. Your original variable isn't updated by itself, so you assign the result. That's also why a function that appends must return the slice to its caller.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you remove an element from a slice?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>s = slices.Delete(s, i, i+1)</code> (Go 1.21+).</p>
+    <p>It shifts the later elements left and clears the now-unused slot at the end, so the garbage collector can free whatever it pointed to. The manual way is <code>s = append(s[:i], s[i+1:]...)</code>. If order doesn't matter, move the last element into the gap and shorten the slice: <code>s[i] = s[len(s)-1]; s = s[:len(s)-1]</code>. That takes the same time however long the slice is (O(1)).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is the difference between a nil slice and an empty slice?</summary><div class="answer">
+    <p><b>Short answer:</b> a nil slice has no array at all (<code>s == nil</code>); an empty slice has one but holds nothing. Both work the same in almost all code, but JSON shows <code>null</code> vs <code>[]</code>.</p>
+    <p><code>var s []int</code> is nil. <code>[]int{}</code> and <code>make([]int, 0)</code> are empty but not nil. Both have len and cap 0, and you can range over and append to both. The visible differences: <code>encoding/json</code> writes nil as <code>null</code> and empty as <code>[]</code>, <code>reflect.DeepEqual</code> says they're different, and some APIs check <code>== nil</code>. Good Go code returns nil for "no results" internally, and switches to empty at the API edge when the JSON shape matters.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How does slice capacity grow when you append?</summary><div class="answer">
+    <p><b>Short answer:</b> small slices double; bigger ones grow by less, trending toward 1.25×; then the size is rounded up to a memory size step.</p>
+    <p>When the new length is more than the capacity, the runtime function <code>growslice</code> works out a new capacity. Below 256 elements it doubles. Above that, each step grows by about (old + 3×256)/4, moving smoothly toward 1.25×. If you ask for more than double at once, it uses what you asked for. The result is rounded up to one of the memory allocator's size classes, which is why you see 848 or 1280 rather than 1024. Then it makes the new array, copies, and returns the new header. The exact numbers are internal details and have changed between versions. What matters: appending is fast on average (amortized O(1)), and you should make room up front when you know the size.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Two slices share a backing array. When does modifying one affect the other?</summary><div class="answer">
+    <p><b>Short answer:</b> as long as they share the array, changes through one show in the other; once one outgrows its capacity and moves, they're separate.</p>
+    <p>Setting <code>s[i]</code> through one is visible in the other. <code>append</code> on the shorter one writes into the shared space if it has capacity, overwriting the other's elements. Once either slice is appended past its capacity, it gets a new array, and from then on they're independent. So the behavior depends on capacity, which is why these bugs come and go. When handing out pieces of a slice, use the full form <code>s[a:b:b]</code> or make a copy.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does the three-index slice <code>s[low:high:max]</code> do?</summary><div class="answer">
+    <p><b>Short answer:</b> it cuts a piece with length <code>high-low</code> and capacity <code>max-low</code>, limiting how much of the array the piece can reach.</p>
+    <p>The main use: stopping someone else's <code>append</code> from overwriting your data after <code>high</code>. When capacity equals length, any append must move to a new array. The standard library and batching helpers use it when returning pieces of a slice.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How can slices cause memory leaks in Go, and how do you avoid them?</summary><div class="answer">
+    <p><b>Short answer:</b> by keeping a big array alive through a small slice, by leaving old pointers past <code>len</code>, or by using a slice as a queue that never frees its front.</p>
+    <p>(1) Keeping a small piece of a big array, like a 16-byte header from a 10 MB buffer, keeps the whole array in memory. Fix it with <code>slices.Clone</code>. (2) Shrinking a slice of pointers with <code>s = s[:n]</code> leaves the old pointers in the array past len, so the objects they point to can't be freed. Clear them first (<code>clear(s[n:])</code>), or use <code>slices.Delete</code>, which does this since Go 1.22. (3) A long-lived slice used as a queue (<code>q = q[1:]</code>) never frees the front of its array, while appends keep growing it. Copy it into a fresh slice now and then, or use a ring buffer.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What does this print? <code>a := []int{1,2,3}; b := a[:2]; b = append(b, 99); fmt.Println(a)</code></summary><div class="answer">
+    <p><b>Short answer:</b> <code>[1 2 99]</code>.</p>
+    <p><code>b</code> has len 2 and cap 3, and shares <code>a</code>'s array. So <code>append</code> has room, and writes 99 into index 2, which is <code>a[2]</code>. If the append had needed a new array, or if <code>b := a[:2:2]</code> had been used, <code>a</code> would be unchanged. Interviewers use this to check you understand headers versus the arrays underneath.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>When would you pass <code>[]T</code> vs <code>*[]T</code> vs <code>[]*T</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>[]T</code> by default; <code>*[]T</code> rarely, when the function must change the caller's slice itself; <code>[]*T</code> when elements are big, must keep a stable address, or are shared.</p>
+    <p>With <code>[]T</code>, the function can read and change elements in place, but can't change the caller's length or capacity. <code>*[]T</code> lets it append or shorten the caller's slice; returning the new slice is usually clearer. <code>[]*T</code> helps when elements are large and copied often, when you need addresses that survive growth (a pointer to <code>s[i]</code> in a <code>[]T</code> goes stale after append moves the array), or when elements are shared between collections. The cost: more allocations, more GC work, and slower memory access than one continuous <code>[]T</code>.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>An array has a fixed size and is copied whole. A slice is a header (ptr, len, cap) pointing into an array.</li>
+    <li>Copying or cutting a slice shares the elements. Only <code>append</code> past capacity moves to a new array.</li>
+    <li>Always write <code>s = append(s, …)</code>. Make room up front with <code>make([]T, 0, n)</code>.</li>
+    <li>Stop shared-data surprises with <code>s[a:b:b]</code> or <code>slices.Clone</code>.</li>
+    <li>A nil slice becomes JSON <code>null</code>, an empty slice becomes <code>[]</code>.</li>
+    <li>Small pieces of big arrays, or old pointers past len, keep memory alive.</li>
+  </ul>
+  <aside class="hook"><p><code>append</code> seats guests at a table. With empty chairs (spare capacity), the new guest sits at the same table. With none, everyone moves to a bigger table, and the old table is left behind.</p><p><b>Remember:</b> Always write <code>s = append(s, x)</code>.</p></aside>
+  <p class="practice-link">Practise: <a href="../practice.html#ex08">Reverse in place</a>, <a href="../practice.html#ex09">Chunk a slice</a></p>
+</section>
+</main>
+</body>
+</html>

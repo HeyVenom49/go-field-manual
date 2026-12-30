@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Control Flow: if, for, switch · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/switch-flow.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="06-control-flow">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1, topic 6</p>
+  <h1>Control Flow: if, for, switch</h1>
+  <p class="lede">One loop keyword that does every kind of loop, an <code>if</code> that can declare its own variables, a <code>switch</code> that stops after the first match, and the loop-variable fix in Go 1.22.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3><code>if</code></h3>
+  <p>No brackets around the condition, braces always required, and the condition must be a <code>bool</code>. An <code>if</code> can start with a short statement. Variables declared there only exist inside that <code>if</code> and its <code>else</code> branches:</p>
+  <figure class="code"><pre><code class="language-go">if err := db.Ping(ctx); err != nil {
+	return fmt.Errorf("db unreachable: %w", err)
+}</code></pre></figure>
+  <p>Good Go code keeps the main path at the left edge: deal with errors and special cases first and <code>return</code> early, instead of wrapping the main code in <code>else</code> blocks. This is called "early return" or "line of sight".</p>
+  <aside class="hook"><p>Early returns are a bouncer at the door: turn away the problems first, and everyone who reaches the dance floor is already fine. Nobody has to check again inside.</p><p><b>Remember:</b> Handle the problem, return early, keep the happy path at the left edge.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> Go has no <code>while</code>, <code>do…while</code>, <code>forEach</code> or <code>for…of</code>. You write all of them with <code>for</code>. And a <code>switch</code> case doesn't run into the next one, so you don't need the <code>break;</code> you type in JS.</aside>
+
+  <h3><code>for</code>: the only loop</h3>
+  <table>
+    <tr><th>Form</th><th>Same as</th></tr>
+    <tr><td><code>for i := 0; i &lt; n; i++ { }</code></td><td>the classic counting loop</td></tr>
+    <tr><td><code>for cond { }</code></td><td><code>while (cond)</code></td></tr>
+    <tr><td><code>for { }</code></td><td><code>while (true)</code>; leave with <code>break</code> or <code>return</code></td></tr>
+    <tr><td><code>for i := range 10 { }</code></td><td>0 to 9 (Go 1.22+)</td></tr>
+    <tr><td><code>for i, v := range slice { }</code></td><td>each index, plus a <strong>copy</strong> of each element</td></tr>
+    <tr><td><code>for k, v := range m { }</code></td><td>each map entry, in <strong>random</strong> order</td></tr>
+    <tr><td><code>for i, r := range str { }</code></td><td>each character (<strong>rune</strong>) and the byte position where it starts</td></tr>
+    <tr><td><code>for v := range ch { }</code></td><td>receive values until the channel is closed (Topic 22)</td></tr>
+    <tr><td><code>for x := range seq { }</code></td><td>loop over an iterator function (Go 1.23+, Topic 18)</td></tr>
+  </table>
+  <p>Use <code>_</code> to ignore the index or the value. <code>break</code> leaves the loop, and <code>continue</code> jumps to the next round.</p>
+
+  <h3>Each loop round gets its own variable (Go 1.22+)</h3>
+  <p>Before Go 1.22, a <code>for</code> loop had <em>one</em> variable that was updated every round. Closures and goroutines that captured it all ended up seeing the last value, a famous bug. Since 1.22, each round gets a fresh variable, so the bug is gone in modules that say <code>go 1.22</code> or later in go.mod. You'll still see <code>v := v</code> lines in older code; they're no longer needed.</p>
+
+  <h3><code>switch</code></h3>
+  <ul>
+    <li>Cases are checked from top to bottom, and the first match runs. <strong>It never runs into the next case</strong>, so no <code>break</code> is needed.</li>
+    <li>One case can list several values: <code>case "US", "CA":</code>.</li>
+    <li>A switch with nothing after the word <code>switch</code> (<code>switch { case x &gt; 5: … }</code>) is a tidy replacement for a long <code>if/else if</code> chain.</li>
+    <li><code>fallthrough</code> deliberately carries on into the next case's body, without checking its condition.</li>
+    <li>A <em>type switch</em> (<code>switch v := x.(type)</code>) picks a branch based on what type is stored in an interface (Topic 14).</li>
+  </ul>
+  <aside class="hook"><p>A <code>switch</code> is a corridor of labelled doors. Go walks along, opens the first door whose label matches, and leaves the corridor. It never wanders into the next room.</p><p><b>Remember:</b> First match wins, no <code>break</code> needed, and no fall-through unless you write it.</p></aside>
+
+  <h3>Labels</h3>
+  <p><code>break</code> inside a <code>switch</code> or <code>select</code> only leaves that <code>switch</code> or <code>select</code>, not the loop around it. To leave the loop, give it a name (a label) and write <code>break label</code> (or <code>continue label</code>). <code>goto</code> exists but is rarely used, mostly in code generated by tools.</p>
+</section>
+
+<section id="animation">
+  <h2>Animation: switch matching and range copies</h2>
+  <div class="anim" data-anim="switch-flow" aria-label="Animation of switch case matching and range loop copies"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Retrying a flaky payment provider</h3>
+    <p>A checkout service calls a payment API that sometimes answers 503 (temporarily unavailable). The code sorts each answer with a <code>switch</code>: success means stop; a 5xx or 429 (too many requests) means wait a bit longer each time and retry; any other 4xx means stop and report the error. Because <code>break</code> inside a <code>switch</code> only leaves the switch, the retry loop is labeled and left with <code>break retry</code>.</p>
+    <p>The same shape shows up in queue consumers (<code>for { msg := next(); switch msg.Type { … } }</code>) and in HTTP middleware deciding whether to cache a response.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3><code>if</code> with a short statement</h3>
+  <figure class="code" data-src="06-control-flow/ifinit/main.go"><pre><code class="language-go">// if with an init statement: the variable exists only inside the if/else chain.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+)
+
+type Order struct {
+	ID    int
+	Total int // in cents
+}
+
+func validate(o Order) error {
+	if o.Total &lt;= 0 {
+		return errors.New(&#34;total must be positive&#34;)
+	}
+	return nil
+}
+
+func main() {
+	orders := []Order{{ID: 1, Total: 4999}, {ID: 2, Total: 0}}
+	for _, o := range orders {
+		if err := validate(o); err != nil { // err is scoped to this if/else
+			fmt.Printf(&#34;order %d rejected: %v\n&#34;, o.ID, err)
+		} else if o.Total &gt; 100_000 {
+			fmt.Printf(&#34;order %d needs manual review\n&#34;, o.ID)
+		} else {
+			fmt.Printf(&#34;order %d accepted\n&#34;, o.ID)
+		}
+	}
+	// fmt.Println(err) // compile error: undefined: err
+}
+</code></pre><pre class="output" data-run="06-control-flow/ifinit">order 1 accepted
+order 2 rejected: total must be positive</pre></figure>
+
+  <h3>Every kind of loop</h3>
+  <p>Look at the string loop: <code>₹</code> takes 3 bytes, so the next character starts at byte 3.</p>
+  <figure class="code" data-src="06-control-flow/loops/main.go"><pre><code class="language-go">// for is Go&#39;s only loop keyword. It covers every kind of loop.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	// 1. classic three-part loop
+	for i := 0; i &lt; 3; i++ {
+		fmt.Print(i, &#34; &#34;)
+	}
+	fmt.Println(&#34;&lt;- classic&#34;)
+
+	// 2. &#34;while&#34; loop: just a condition
+	n := 1
+	for n &lt; 100 {
+		n *= 3
+	}
+	fmt.Println(&#34;first power of 3 &gt;= 100:&#34;, n)
+
+	// 3. infinite loop with break
+	attempts := 0
+	for {
+		attempts++
+		if attempts == 4 {
+			break
+		}
+	}
+	fmt.Println(&#34;attempts:&#34;, attempts)
+
+	// 4. range over an int (Go 1.22+)
+	for i := range 3 {
+		fmt.Print(i, &#34; &#34;)
+	}
+	fmt.Println(&#34;&lt;- range 3&#34;)
+
+	// 5. range over a slice: index and a COPY of the element
+	queue := []string{&#34;email&#34;, &#34;sms&#34;, &#34;push&#34;}
+	for i, job := range queue {
+		if job == &#34;sms&#34; {
+			continue // skip to the next iteration
+		}
+		fmt.Printf(&#34;%d:%s &#34;, i, job)
+	}
+	fmt.Println()
+
+	// 6. range over a string yields runes (characters), not bytes
+	for i, r := range &#34;₹50&#34; {
+		fmt.Printf(&#34;byte %d = %q  &#34;, i, r)
+	}
+	fmt.Println()
+
+	// 7. range over a map: order is random, so here we only count
+	stock := map[string]int{&#34;apple&#34;: 3, &#34;pear&#34;: 0}
+	total := 0
+	for _, qty := range stock {
+		total += qty
+	}
+	fmt.Println(&#34;total stock:&#34;, total)
+}
+</code></pre><pre class="output" data-run="06-control-flow/loops">0 1 2 &lt;- classic
+first power of 3 &gt;= 100: 243
+attempts: 4
+0 1 2 &lt;- range 3
+0:email 2:push 
+byte 0 = &#39;₹&#39;  byte 3 = &#39;5&#39;  byte 4 = &#39;0&#39;  
+total stock: 3</pre></figure>
+
+  <h3><code>switch</code> that stops after one case</h3>
+  <figure class="code" data-src="06-control-flow/switches/main.go"><pre><code class="language-go">// switch: no fall-through by default, cases can list values or be conditions.
+package main
+
+import &#34;fmt&#34;
+
+func classify(status int) string {
+	switch { // a switch with no tag works like a clean if/else-if chain
+	case status &gt;= 500:
+		return &#34;server error: retry later&#34;
+	case status == 429:
+		return &#34;rate limited: back off&#34;
+	case status &gt;= 400:
+		return &#34;client error: fix the request&#34;
+	case status &gt;= 200 &amp;&amp; status &lt; 300:
+		return &#34;success&#34;
+	default:
+		return &#34;unexpected&#34;
+	}
+}
+
+func shippingDays(country string) int {
+	switch country {
+	case &#34;IN&#34;:
+		return 2
+	case &#34;US&#34;, &#34;CA&#34;: // several values in one case
+		return 5
+	default:
+		return 10
+	}
+}
+
+func main() {
+	for _, s := range []int{200, 404, 429, 503} {
+		fmt.Printf(&#34;%d -&gt; %s\n&#34;, s, classify(s))
+	}
+	fmt.Println(&#34;days to CA:&#34;, shippingDays(&#34;CA&#34;))
+
+	// fallthrough runs the NEXT case body without testing its condition
+	switch tier := &#34;gold&#34;; tier {
+	case &#34;gold&#34;:
+		fmt.Println(&#34;+ free shipping&#34;)
+		fallthrough
+	case &#34;silver&#34;:
+		fmt.Println(&#34;+ priority support&#34;)
+	case &#34;bronze&#34;:
+		fmt.Println(&#34;+ newsletter&#34;)
+	}
+}
+</code></pre><pre class="output" data-run="06-control-flow/switches">200 -&gt; success
+404 -&gt; client error: fix the request
+429 -&gt; rate limited: back off
+503 -&gt; server error: retry later
+days to CA: 5
++ free shipping
++ priority support</pre></figure>
+
+  <h3>Range copies and fresh loop variables</h3>
+  <figure class="code" data-src="06-control-flow/rangecopy/main.go"><pre><code class="language-go">// The range value is a copy. Modifying it does not change the slice.
+package main
+
+import &#34;fmt&#34;
+
+type Order struct {
+	ID     int
+	Status string
+}
+
+func main() {
+	orders := []Order{{1, &#34;pending&#34;}, {2, &#34;pending&#34;}}
+
+	for _, o := range orders {
+		o.Status = &#34;shipped&#34; // changes the copy only
+	}
+	fmt.Println(&#34;after copy loop: &#34;, orders)
+
+	for i := range orders {
+		orders[i].Status = &#34;shipped&#34; // index into the slice to change it
+	}
+	fmt.Println(&#34;after index loop:&#34;, orders)
+
+	// Since Go 1.22 each iteration has its own loop variable,
+	// so closures capture 0, 1, 2 (before 1.22 they all printed 3).
+	var printers []func()
+	for i := range 3 {
+		printers = append(printers, func() { fmt.Print(i, &#34; &#34;) })
+	}
+	for _, p := range printers {
+		p()
+	}
+	fmt.Println(&#34;&lt;- per-iteration loop variables&#34;)
+}
+</code></pre><pre class="output" data-run="06-control-flow/rangecopy">after copy loop:  [{1 pending} {2 pending}]
+after index loop: [{1 shipped} {2 shipped}]
+0 1 2 &lt;- per-iteration loop variables</pre></figure>
+
+  <h3>Labeled break in a retry loop</h3>
+  <figure class="code" data-src="06-control-flow/retry/main.go"><pre><code class="language-go">// Labeled break/continue exit an OUTER loop from inside an inner loop or switch.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+)
+
+var calls = 0
+
+func callPaymentAPI() (int, error) {
+	calls++
+	if calls &lt; 3 {
+		return 503, errors.New(&#34;service unavailable&#34;)
+	}
+	return 200, nil
+}
+
+func main() {
+retry: // a label names the loop
+	for attempt := 1; attempt &lt;= 5; attempt++ {
+		status, err := callPaymentAPI()
+		switch {
+		case err == nil:
+			fmt.Printf(&#34;attempt %d: success (%d)\n&#34;, attempt, status)
+			break retry // a plain break would only leave the switch
+		case status &gt;= 500:
+			fmt.Printf(&#34;attempt %d: %v, retrying\n&#34;, attempt, err)
+			continue retry
+		default:
+			fmt.Println(&#34;permanent failure&#34;)
+			break retry
+		}
+	}
+	fmt.Println(&#34;done after&#34;, calls, &#34;calls&#34;)
+}
+</code></pre><pre class="output" data-run="06-control-flow/retry">attempt 1: service unavailable, retrying
+attempt 2: service unavailable, retrying
+attempt 3: success (200)
+done after 3 calls</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>The range value is a copy</strong><p><code>for _, o := range orders { o.Status = "x" }</code> changes nothing in <code>orders</code>; it only changes the copy. Use <code>orders[i]</code>. With big structs, copying every round also costs time, which is another reason to loop by index or store pointers.</p></div>
+  <div class="gotcha"><strong><code>break</code> inside <code>switch</code> or <code>select</code> doesn't leave the loop</strong><p>It only leaves the <code>switch</code>. This trips people up in <code>for { select { … } }</code> worker loops that never stop. Use a labeled break or <code>return</code>.</p></div>
+  <div class="gotcha"><strong>Don't rely on the order of a map</strong><p>Go shuffles it on purpose. Tests that compare printed map output become unreliable. Sort the keys (<code>slices.Sorted(maps.Keys(m))</code>) when you need a fixed order.</p></div>
+  <div class="gotcha"><strong>The loop-variable fix depends on the <code>go</code> line in go.mod</strong><p>Fresh variables per round only apply to modules that say <code>go 1.22</code> or newer. An old module built with a new Go keeps the old behavior.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Add coupons. A <code>switch</code> on the coupon code picks the rule. Inside a case, an <code>if</code> checks the condition and returns early when it isn't met.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/coupon.go</code>:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/coupon.go"><pre><code class="language-go">package main
+
+// couponDiscount returns how much a coupon takes off, and whether it applies.
+func couponDiscount(code string, subtotal paise) (paise, bool) {
+	switch code {
+	case &#34;WELCOME10&#34;: // 10% off any order
+		return subtotal - percentOff(subtotal, 10), true
+	case &#34;FLAT50&#34;: // ₹50 off orders of ₹500 or more
+		if subtotal &gt;= 50000 {
+			return 5000, true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/coupon_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/coupon_test.go"><pre><code class="language-go">package main
+
+import &#34;testing&#34;
+
+func TestCoupon(t *testing.T) {
+	cases := []struct {
+		code     string
+		subtotal paise
+		off      paise
+		ok       bool
+	}{
+		{&#34;WELCOME10&#34;, 50000, 5000, true},
+		{&#34;FLAT50&#34;, 49999, 0, false}, // needs ₹500 or more
+		{&#34;FLAT50&#34;, 50000, 5000, true},
+		{&#34;BOGUS&#34;, 50000, 0, false},
+	}
+	for _, c := range cases {
+		off, ok := couponDiscount(c.code, c.subtotal)
+		if off != c.off || ok != c.ok {
+			t.Errorf(&#34;couponDiscount(%q, %d) = %d, %v; want %d, %v&#34;, c.code, c.subtotal, off, ok, c.off, c.ok)
+		}
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01/cmd/dukaan" data-test-run="TestCoupon">=== RUN   TestCoupon
+--- PASS: TestCoupon
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How do you write a while loop in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> with <code>for</code> and just a condition: <code>for n &lt; 100 { … }</code>.</p>
+    <p>A loop that runs forever is <code>for { … }</code>, and you leave it with <code>break</code> or <code>return</code>. Go only has the <code>for</code> keyword. It covers counting loops, while loops, endless loops and range loops.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Do <code>switch</code> cases fall through in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> no; only the first matching case runs, then the switch ends. No <code>break</code> needed.</p>
+    <p>To carry on into the next case on purpose, write <code>fallthrough</code>. It runs the next case's body <em>without</em> checking its condition. To match several values in one case, list them: <code>case 1, 2, 3:</code>.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What does the "init statement" in <code>if err := f(); err != nil</code> do?</summary><div class="answer">
+    <p><b>Short answer:</b> it runs before the condition, and the variables it declares only exist inside that <code>if</code>/<code>else</code>.</p>
+    <p>So <code>err</code> doesn't spill into the rest of the function, and you can't reuse it by mistake. <code>switch</code> and <code>for</code> accept the same kind of short statement.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What does <code>range</code> return for slices, maps, strings and channels?</summary><div class="answer">
+    <p><b>Short answer:</b> slices give index and value, maps give key and value, strings give byte position and character, and channels give just the values.</p>
+    <p>For slices and arrays, the value is a copy of the element. Map entries come in random order. For strings, you get the byte position and the <em>rune</em> (the decoded UTF-8 character). Channels give values until the channel is closed. A number <code>n</code> gives 0 to n−1 (Go 1.22). An iterator function gives whatever it yields (Go 1.23).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why does modifying the value variable in a <code>range</code> loop not change the slice?</summary><div class="answer">
+    <p><b>Short answer:</b> the loop variable is a copy of the element, so you're changing the copy.</p>
+    <p>To change the real elements, index into the slice (<code>s[i].Field = x</code>), take a pointer (<code>p := &amp;s[i]</code>), or store pointers in the slice. With big structs, the copy also costs time, which is a reason to loop by index.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What changed about loop variables in Go 1.22, and what bug did it fix?</summary><div class="answer">
+    <p><b>Short answer:</b> each loop round now gets its own variable, so goroutines and closures started in the loop no longer all see the last value.</p>
+    <p>Before, a <code>for</code> loop had one variable reused every round. Closures or goroutines started in the loop all captured that single variable, so they often saw its final value. The classic example: <code>for _, v := range items { go func() { use(v) }() }</code> processed the last item N times. Since Go 1.22 this works as expected. It depends on the <code>go</code> version in each module's go.mod. The old workaround was writing <code>v := v</code> inside the loop.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you break out of an outer loop from inside a <code>switch</code> or <code>select</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> label the loop (<code>outer: for { … }</code>) and write <code>break outer</code>.</p>
+    <p>A plain <code>break</code> inside a <code>switch</code> or <code>select</code> only leaves that statement. Other options: move the loop into its own function and <code>return</code>, which is often cleaner, or use a flag variable.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is a tagless switch, and when is it better than if/else?</summary><div class="answer">
+    <p><b>Short answer:</b> it's <code>switch { case cond1: … case cond2: … }</code>, a neater way to write a chain of three or more <code>if/else if</code>.</p>
+    <p>It checks each condition in order, like an if/else-if chain. It reads better when you have several related conditions, such as sorting HTTP statuses, price tiers or number ranges. It also lines the conditions up one under another, so gaps and overlaps are easier to spot in a review.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Why is map iteration order random in Go, and how do you get a stable order?</summary><div class="answer">
+    <p><b>Short answer:</b> Go shuffles it on purpose so nobody depends on an order that could change; for a fixed order, sort the keys.</p>
+    <p>The language rules don't promise any order, and the runtime picks a random starting point on purpose, so programs can't rely on an order that might change between Go versions. Changes inside maps (growing, and the new Swiss-table design since Go 1.24) would break such code anyway. For a fixed order, collect and sort the keys: <code>for _, k := range slices.Sorted(maps.Keys(m))</code>. Note that <code>fmt.Println</code> and <code>encoding/json</code> already sort map keys when printing or encoding.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Is <code>for i := range len(s)</code> the same as <code>for i := range s</code>? Any performance difference?</summary><div class="answer">
+    <p><b>Short answer:</b> yes, both loop over indexes 0 to len−1, at the same speed.</p>
+    <p>The thing after <code>range</code> is worked out once, before the loop starts. So appending to <code>s</code> inside either loop doesn't make the loop run longer, which is a common interview trick. Speed is the same: in <code>for i := range s</code>, the compiler knows <code>i</code> is always in range, so it skips the safety check on <code>s[i]</code>. With <code>range len(s)</code> it usually can too, as long as <code>s</code> isn't reassigned inside the loop.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>if</code> needs no brackets, always braces, and can declare its own variables: <code>if err := f(); err != nil</code>.</li>
+    <li>Return early on errors. Keep the main path at the left edge.</li>
+    <li><code>for</code> is the only loop: counting, while, endless, and <code>range</code> over a number, slice, map, string, channel or function.</li>
+    <li>Range values are copies. Change elements through <code>s[i]</code>.</li>
+    <li>Since Go 1.22, each loop round has its own variable, so closures capture the right value.</li>
+    <li><code>switch</code> stops after the first match. <code>break</code> inside it doesn't leave loops, so use labels.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex01">FizzBuzz</a>, <a href="../practice.html#ex04">Letter grade</a></p>
+</section>
+</main>
+</body>
+</html>

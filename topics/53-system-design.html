@@ -1,0 +1,739 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design with Go · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/design-scale.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="53-system-design">
+<main class="topic">
+<header>
+  <p class="kicker">Part 10, topic 53</p>
+  <h1>System Design with Go</h1>
+  <p class="lede">Backend interviews, even for freshers, more and more include a design round: "design a URL shortener", "design a rate limiter", "design notifications". Nobody expects a perfect answer. They want organized thinking, honest trade-offs, and numbers. This topic gives you a step-by-step method, the main building blocks, and three classic designs, with the tricky parts written in Go.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>A method for any design question (about 45 minutes)</h3>
+  <ol>
+    <li><strong>Requirements (5 min):</strong> what it must do ("shorten, redirect, stats") and how well (scale, speed, uptime, consistency). Ask, and write them down.</li>
+    <li><strong>Estimates (5 min):</strong> requests per second, storage, bandwidth, and how many reads per write. Round boldly.</li>
+    <li><strong>API (5 min):</strong> endpoints or RPCs, with what goes in and what comes out.</li>
+    <li><strong>Data model (5 min):</strong> the things you store, their keys, and how they're looked up. SQL or NoSQL, and why.</li>
+    <li><strong>High-level design (10 min):</strong> boxes and arrows for the main paths a request takes.</li>
+    <li><strong>Deep dives (10 min):</strong> the hard parts (making IDs, caching, very popular keys, handling failure).</li>
+    <li><strong>Trade-offs and wrap-up (5 min):</strong> what you'd monitor, what breaks first, and what you'd do with more time.</li>
+  </ol>
+  <aside class="hook"><p>A system design answer is a house plan drawn in pencil: first who lives there and how many (requirements, numbers), then the rooms (boxes), and only then the plumbing details. Drawing the plumbing first is how people run out of time.</p><p><b>Remember:</b> Requirements, numbers, boxes, then the deep dive, then failures.</p></aside>
+
+  <h3>Rough numbers worth knowing</h3>
+  <p>These are for quick "back-of-the-envelope" estimates.</p>
+  <table>
+    <tr><th>Fact</th><th>Rough value</th></tr>
+    <tr><td>Seconds in a day</td><td>~86,400, call it 10<sup>5</sup>. So 1M requests a day ≈ 12 a second on average.</td></tr>
+    <tr><td>Peak versus average</td><td>2–10×</td></tr>
+    <tr><td>Memory read / SSD read / network round trip in the same region</td><td>~100 ns / ~100 µs / ~0.5 ms</td></tr>
+    <tr><td>One Go server, simple JSON API</td><td>Thousands to tens of thousands of requests a second (measure yours, Topic 49)</td></tr>
+    <tr><td>One main Postgres server</td><td>Thousands of simple writes a second, many more reads with indexes and a cache</td></tr>
+    <tr><td>Redis</td><td>~100k operations a second per server, under a millisecond each</td></tr>
+    <tr><td>62<sup>7</sup> (7-character base62 codes)</td><td>≈ 3.5 × 10<sup>12</sup></td></tr>
+  </table>
+
+  <h3>Building blocks</h3>
+  <ul>
+    <li><strong>Load balancer + stateless services:</strong> add more copies to scale, and survive one failing. State lives in data stores, not in the services.</li>
+    <li><strong>Caching:</strong> cache-aside with TTLs, and a CDN for static files. Watch out for invalidation, stampedes (singleflight, Topic 40) and very popular keys.</li>
+    <li><strong>Databases:</strong> indexes first, then read replicas (copies for reading; they can lag behind!), then splitting data across servers (<em>sharding</em>) by a key that spreads the load (consistent hashing).</li>
+    <li><strong>Queues and streams</strong> (Kafka, NATS, SQS, Redis Streams): move slow work out of the request, soak up spikes, and send events to many listeners. Make consumers safe to repeat, and use the outbox pattern to publish reliably alongside a database write.</li>
+    <li><strong>Consistency:</strong> when the network splits, you must choose between staying consistent and staying available (the CAP theorem). Most user-facing features accept data that catches up a little later (<em>eventual consistency</em>). Money and stock need strong consistency, or careful undo steps.</li>
+    <li><strong>Reliability:</strong> timeouts, retries with backoff and jitter, idempotency keys, circuit breakers, rate limiting, graceful degradation (Topic 43).</li>
+  </ul>
+  <aside class="hook"><p>Stateless copies are identical cashiers: any customer can go to any till, so you add tills when the queue grows. A cashier who keeps something in their pocket (an in-memory counter) breaks that: the next till doesn't know about it.</p><p><b>Remember:</b> Keep state in shared stores; keep copies identical.</p></aside>
+
+  <h3>Where Go shines in designs</h3>
+  <p>A goroutine per connection makes WebSocket and streaming servers simple (lots of open connections per server). Limited worker pools and channels model queues and backpressure directly (Topics 21–26). <code>context</code> carries deadlines across service calls. Small self-contained programs scale out fast. Mention these when they're relevant, but design-round answers are about the architecture first, and the language second.</p>
+
+  <aside class="js-note"><b>In JS →</b> The design ideas don't depend on the language: you'd draw the same boxes for a Node backend. The implementation differs. Node handles many connections on one thread with the event loop (great for I/O, but one CPU-heavy task blocks all of them), while Go spreads goroutines over every core. In interviews, say how your runtime affects server sizing and CPU-heavy steps.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: scaling the shortener, one bottleneck at a time</h2>
+  <div class="anim" data-anim="design-scale" aria-label="Animation of the URL shortener architecture growing from one server to load-balanced instances, a cache, a click queue and sharded databases"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Interview walk-through: design a URL shortener (100M links, 10k redirects a second)</h3>
+    <ul>
+      <li><strong>Requirements:</strong> create short links (with an optional custom alias), redirect fast (p99 under 50 ms), count clicks, and links never break. Writes are much rarer than reads.</li>
+      <li><strong>Estimates:</strong>
+        <ul>
+          <li>Writes: 100M links a year ≈ 3 a second on average, maybe 100 a second at peak.</li>
+          <li>Reads: 10k redirects a second at peak, so reads outnumber writes about 100 to 1.</li>
+          <li>Storage: 100M × ~500 B ≈ 50 GB, which fits on one Postgres comfortably.</li>
+          <li>Cache: if 20% of links get 80% of traffic, the popular set is about 10 GB, which fits in Redis.</li>
+        </ul>
+      </li>
+      <li><strong>API:</strong> <code>POST /api/links {url, alias?}</code> → 201 <code>{code, short_url}</code>, <code>GET /{code}</code> → 302, <code>GET /api/links/{code}</code> → stats. That's the Topic 45 capstone.</li>
+      <li><strong>Codes:</strong> random 7-character base62 from <code>crypto/rand</code> gives 3.5 trillion possibilities. Two links getting the same code is rare, and a unique constraint plus a retry handles it. A counter written in base62 is the alternative: always unique, but guessable, and every server has to coordinate on it.</li>
+      <li><strong>Redirect path:</strong> Redis cache-aside (code → URL, TTL 24 h), then Postgres on a miss. Use 302, not 301, so browsers don't cache the redirect forever and every click reaches you to be counted.</li>
+      <li><strong>Clicks:</strong> don't write to the database on the redirect path. Publish an event to a queue, and add up the counts in batches. Analytics can be a few seconds behind.</li>
+      <li><strong>Scale and failure:</strong> stateless Go servers behind a load balancer, read replicas, and sharding by <code>hash(code)</code> once one main database isn't enough. Rate limit link creation per IP and per key to stop abuse. If Redis is down, fall back to the database, behind a circuit breaker.</li>
+      <li><strong>Monitor:</strong> redirect p99, cache hit ratio, queue lag, error rate (Topic 47).</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Rate limiters: token bucket, sliding window, fixed window</h3>
+  <figure class="code" data-src="53-system-design/ratelimit/ratelimit.go"><pre><code class="language-go">// Package ratelimit implements three classic per-key rate limiters. The
+// clock is injected so behavior can be tested exactly. In a multi-instance
+// service, the same algorithms run in Redis (a Lua script or INCR+EXPIRE)
+// so every instance shares one count.
+package ratelimit
+
+import (
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+type Limiter interface {
+	Allow(key string) bool
+}
+
+// TokenBucket: each key has a bucket of up to `burst` tokens, refilled at
+// `rate` tokens per second. A request spends one token. Allows short
+// bursts while enforcing an average rate. (golang.org/x/time/rate is the
+// production-grade single-process version.)
+type TokenBucket struct {
+	mu      sync.Mutex
+	burst   float64
+	rate    float64
+	now     func() time.Time
+	buckets map[string]*bucket
+}
+
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+func NewTokenBucket(burst int, ratePerSec float64, now func() time.Time) *TokenBucket {
+	return &amp;TokenBucket{burst: float64(burst), rate: ratePerSec, now: now, buckets: map[string]*bucket{}}
+}
+
+func (l *TokenBucket) Allow(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	b, ok := l.buckets[key]
+	if !ok {
+		b = &amp;bucket{tokens: l.burst, last: now}
+		l.buckets[key] = b
+	}
+	// Refill lazily: no background goroutine, just math on elapsed time.
+	b.tokens = min(l.burst, b.tokens+now.Sub(b.last).Seconds()*l.rate)
+	b.last = now
+	if b.tokens &lt; 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// SlidingWindow (log): remember each request&#39;s time and allow at most
+// `limit` within any window-long period. Exact, but stores one timestamp
+// per allowed request.
+type SlidingWindow struct {
+	mu     sync.Mutex
+	limit  int
+	window time.Duration
+	now    func() time.Time
+	logs   map[string][]time.Time
+}
+
+func NewSlidingWindow(limit int, window time.Duration, now func() time.Time) *SlidingWindow {
+	return &amp;SlidingWindow{limit: limit, window: window, now: now, logs: map[string][]time.Time{}}
+}
+
+func (l *SlidingWindow) Allow(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	log := l.logs[key]
+	cut := 0
+	for cut &lt; len(log) &amp;&amp; now.Sub(log[cut]) &gt;= l.window {
+		cut++ // drop timestamps that left the window
+	}
+	log = log[cut:]
+	if len(log) &gt;= l.limit {
+		l.logs[key] = log
+		return false
+	}
+	l.logs[key] = append(log, now)
+	return true
+}
+
+// FixedWindow: count requests per calendar window (e.g. per minute).
+// Cheapest (one counter per key), but allows up to 2× the limit around a
+// window boundary.
+type FixedWindow struct {
+	mu     sync.Mutex
+	limit  int
+	window time.Duration
+	now    func() time.Time
+	counts map[string]windowCount
+}
+
+type windowCount struct {
+	start time.Time
+	n     int
+}
+
+func NewFixedWindow(limit int, window time.Duration, now func() time.Time) *FixedWindow {
+	return &amp;FixedWindow{limit: limit, window: window, now: now, counts: map[string]windowCount{}}
+}
+
+func (l *FixedWindow) Allow(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	start := l.now().Truncate(l.window)
+	c := l.counts[key]
+	if !c.start.Equal(start) {
+		c = windowCount{start: start}
+	}
+	if c.n &gt;= l.limit {
+		return false
+	}
+	c.n++
+	l.counts[key] = c
+	return true
+}
+</code></pre></figure>
+  <figure class="code" data-src="53-system-design/ratelimit/ratelimit_test.go"><pre><code class="language-go">package ratelimit
+
+import (
+	&#34;testing&#34;
+	&#34;time&#34;
+)
+
+// fakeClock lets tests move time by hand: no sleeps, no flakiness.
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) Now() time.Time          { return c.t }
+func (c *fakeClock) Advance(d time.Duration) { c.t = c.t.Add(d) }
+
+func newClock() *fakeClock { return &amp;fakeClock{time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)} }
+
+func allowN(l Limiter, key string, n int) int {
+	ok := 0
+	for range n {
+		if l.Allow(key) {
+			ok++
+		}
+	}
+	return ok
+}
+
+func TestTokenBucketAllowsBurstThenRefills(t *testing.T) {
+	clk := newClock()
+	tb := NewTokenBucket(5, 1, clk.Now) // burst 5, 1 token/second
+	if got := allowN(tb, &#34;u1&#34;, 8); got != 5 {
+		t.Fatalf(&#34;burst: %d allowed, want 5&#34;, got)
+	}
+	clk.Advance(2 * time.Second)
+	if got := allowN(tb, &#34;u1&#34;, 5); got != 2 {
+		t.Fatalf(&#34;after 2s: %d allowed, want 2 (refilled 2 tokens)&#34;, got)
+	}
+	clk.Advance(time.Hour)
+	if got := allowN(tb, &#34;u1&#34;, 10); got != 5 {
+		t.Fatalf(&#34;after a long idle: %d allowed, want 5 (capped at burst)&#34;, got)
+	}
+}
+
+func TestTokenBucketFractionalRefill(t *testing.T) {
+	clk := newClock()
+	tb := NewTokenBucket(1, 2, clk.Now) // 2 tokens/second = one every 500ms
+	tb.Allow(&#34;u&#34;)
+	clk.Advance(400 * time.Millisecond)
+	if tb.Allow(&#34;u&#34;) {
+		t.Fatal(&#34;allowed after 400ms; a token needs 500ms&#34;)
+	}
+	clk.Advance(100 * time.Millisecond)
+	if !tb.Allow(&#34;u&#34;) {
+		t.Fatal(&#34;denied after 500ms&#34;)
+	}
+}
+
+func TestSlidingWindowNoBoundaryBurst(t *testing.T) {
+	clk := newClock()
+	sw := NewSlidingWindow(3, time.Minute, clk.Now)
+	clk.Advance(59 * time.Second)
+	if got := allowN(sw, &#34;u1&#34;, 3); got != 3 {
+		t.Fatalf(&#34;first 3: %d&#34;, got)
+	}
+	// A fixed window would reset at 60s and allow 3 more right away
+	// (6 requests in 2 seconds). The sliding window still sees the 3.
+	clk.Advance(2 * time.Second)
+	if got := allowN(sw, &#34;u1&#34;, 3); got != 0 {
+		t.Fatalf(&#34;2s later: %d allowed, want 0&#34;, got)
+	}
+	clk.Advance(58 * time.Second) // the first 3 are now older than a minute
+	if got := allowN(sw, &#34;u1&#34;, 5); got != 3 {
+		t.Fatalf(&#34;a minute later: %d allowed, want 3&#34;, got)
+	}
+}
+
+func TestKeysAreIndependent(t *testing.T) {
+	clk := newClock()
+	for name, l := range map[string]Limiter{
+		&#34;token bucket&#34;:   NewTokenBucket(2, 1, clk.Now),
+		&#34;sliding window&#34;: NewSlidingWindow(2, time.Minute, clk.Now),
+	} {
+		allowN(l, &#34;noisy&#34;, 10)
+		if got := allowN(l, &#34;quiet&#34;, 2); got != 2 {
+			t.Errorf(&#34;%s: quiet user got %d of 2&#34;, name, got)
+		}
+	}
+}
+
+func TestFixedWindowHasBoundaryBurst(t *testing.T) {
+	clk := newClock()
+	fw := NewFixedWindow(3, time.Minute, clk.Now)
+	clk.Advance(59 * time.Second)
+	a := allowN(fw, &#34;u1&#34;, 3)
+	clk.Advance(2 * time.Second) // a new window starts at 60s
+	b := allowN(fw, &#34;u1&#34;, 3)
+	if a+b != 6 {
+		t.Fatalf(&#34;got %d+%d&#34;, a, b)
+	}
+	t.Logf(&#34;fixed window allowed %d requests within 2 seconds (limit is 3/minute)&#34;, a+b)
+}
+</code></pre><pre class="output" data-test="53-system-design/ratelimit">=== RUN   TestTokenBucketAllowsBurstThenRefills
+--- PASS: TestTokenBucketAllowsBurstThenRefills
+=== RUN   TestTokenBucketFractionalRefill
+--- PASS: TestTokenBucketFractionalRefill
+=== RUN   TestSlidingWindowNoBoundaryBurst
+--- PASS: TestSlidingWindowNoBoundaryBurst
+=== RUN   TestKeysAreIndependent
+--- PASS: TestKeysAreIndependent
+=== RUN   TestFixedWindowHasBoundaryBurst
+    ratelimit_test.go:98: fixed window allowed 6 requests within 2 seconds (limit is 3/minute)
+--- PASS: TestFixedWindowHasBoundaryBurst
+PASS
+ok  	goguide/53-system-design/ratelimit</pre></figure>
+  <p>Passing in a clock makes time-based behavior testable without sleeping. The fixed-window test logs the classic flaw: 6 requests in 2 seconds against a limit of 3 a minute. Removing the <code>min(l.burst, …)</code> cap makes the token bucket test fail, because an idle user would save up unlimited tokens. These maps never forget a key: production limiters remove idle keys (or let Redis expire them).</p>
+
+  <h3>Consistent hashing</h3>
+  <p><em>Consistent hashing</em> places servers and keys on a ring, so adding a server moves only a small share of the keys.</p>
+  <figure class="code" data-src="53-system-design/hashring/main.go"><pre><code class="language-go">// Consistent hashing: spread keys (short codes) across cache nodes so that
+// adding or removing a node moves only ~1/N of the keys. With plain
+// hash(key) % N, changing N moves almost every key, which empties the
+// whole cache at once.
+package main
+
+import (
+	&#34;crypto/sha256&#34;
+	&#34;encoding/binary&#34;
+	&#34;fmt&#34;
+	&#34;maps&#34;
+	&#34;slices&#34;
+	&#34;sort&#34;
+	&#34;strconv&#34;
+)
+
+type Ring struct {
+	vnodes int               // virtual nodes per real node: smooths the spread
+	hashes []uint32          // sorted positions on the ring
+	owner  map[uint32]string // position → node
+}
+
+func NewRing(vnodes int, nodes ...string) *Ring {
+	r := &amp;Ring{vnodes: vnodes, owner: map[uint32]string{}}
+	for _, n := range nodes {
+		r.Add(n)
+	}
+	return r
+}
+
+// hash must spread similar inputs (&#34;cache-a#1&#34;, &#34;cache-a#2&#34;) evenly;
+// the first 4 bytes of SHA-256 do. (FNV-32a clustered them badly here.)
+func hash(s string) uint32 {
+	sum := sha256.Sum256([]byte(s))
+	return binary.BigEndian.Uint32(sum[:4])
+}
+
+func (r *Ring) Add(node string) {
+	for i := range r.vnodes {
+		h := hash(node + &#34;#&#34; + strconv.Itoa(i))
+		r.owner[h] = node
+		r.hashes = append(r.hashes, h)
+	}
+	slices.Sort(r.hashes)
+}
+
+// Get walks clockwise from the key&#39;s position to the first node position.
+func (r *Ring) Get(key string) string {
+	h := hash(key)
+	i := sort.Search(len(r.hashes), func(i int) bool { return r.hashes[i] &gt;= h })
+	if i == len(r.hashes) {
+		i = 0 // wrap around the ring
+	}
+	return r.owner[r.hashes[i]]
+}
+
+func keys(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf(&#34;code-%06d&#34;, i)
+	}
+	return out
+}
+
+func spread(assign map[string]string) string {
+	count := map[string]int{}
+	for _, n := range assign {
+		count[n]++
+	}
+	s := &#34;&#34;
+	for _, n := range slices.Sorted(maps.Keys(count)) {
+		s += fmt.Sprintf(&#34; %s=%d&#34;, n, count[n])
+	}
+	return s
+}
+
+func main() {
+	ks := keys(100_000)
+	nodes := []string{&#34;cache-a&#34;, &#34;cache-b&#34;, &#34;cache-c&#34;}
+
+	// Naive modulo placement.
+	mod := func(n int) map[string]string {
+		m := map[string]string{}
+		all := []string{&#34;cache-a&#34;, &#34;cache-b&#34;, &#34;cache-c&#34;, &#34;cache-d&#34;}
+		for _, k := range ks {
+			m[k] = all[hash(k)%uint32(n)]
+		}
+		return m
+	}
+	before, after := mod(3), mod(4)
+	moved := 0
+	for _, k := range ks {
+		if before[k] != after[k] {
+			moved++
+		}
+	}
+	fmt.Printf(&#34;hash %% N, 3 → 4 nodes: %d of %d keys moved (%.0f%%)\n&#34;, moved, len(ks), 100*float64(moved)/float64(len(ks)))
+
+	// Consistent hashing, with and without virtual nodes.
+	for _, v := range []int{1, 150} {
+		r := NewRing(v, nodes...)
+		b := map[string]string{}
+		for _, k := range ks {
+			b[k] = r.Get(k)
+		}
+		r.Add(&#34;cache-d&#34;)
+		a := map[string]string{}
+		moved, wrong := 0, 0
+		for _, k := range ks {
+			a[k] = r.Get(k)
+			if a[k] != b[k] {
+				moved++
+				if a[k] != &#34;cache-d&#34; {
+					wrong++ // keys should only ever move TO the new node
+				}
+			}
+		}
+		fmt.Printf(&#34;\nring with %d vnode(s) per node:\n&#34;, v)
+		fmt.Printf(&#34;  before:%s\n&#34;, spread(b))
+		fmt.Printf(&#34;  after: %s\n&#34;, spread(a))
+		fmt.Printf(&#34;  moved: %d keys (%.0f%%), all to cache-d: %v\n&#34;, moved, 100*float64(moved)/float64(len(ks)), wrong == 0)
+	}
+}
+</code></pre><pre class="output" data-run="53-system-design/hashring">hash % N, 3 → 4 nodes: 74984 of 100000 keys moved (75%)
+
+ring with 1 vnode(s) per node:
+  before: cache-a=11400 cache-b=66630 cache-c=21970
+  after:  cache-a=11400 cache-b=18958 cache-c=21970 cache-d=47672
+  moved: 47672 keys (48%), all to cache-d: true
+
+ring with 150 vnode(s) per node:
+  before: cache-a=34361 cache-b=32208 cache-c=33431
+  after:  cache-a=27499 cache-b=24854 cache-c=22336 cache-d=25311
+  moved: 25311 keys (25%), all to cache-d: true</pre></figure>
+  <p>Plain modulo moved three quarters of the keys. In a cache, that means a huge wave of misses hitting the database at once. The ring moved a quarter, all of them to the new server. With one position per server, the load was badly uneven, and <em>virtual nodes</em> (many positions per server) evened it out. Writing this example also showed that the hash function matters: FNV-32a gave an uneven ring even with 150 virtual nodes.</p>
+
+  <h3>Sending notifications to many subscribers, some slow</h3>
+  <figure class="code" data-src="53-system-design/fanout/main.go"><pre><code class="language-go">// Fan-out for notifications: one publisher, many subscribers (WebSocket
+// clients, say). Each subscriber gets its own buffered channel, and the
+// publisher never blocks: if a subscriber&#39;s buffer is full, the message is
+// dropped for that subscriber, and after too many drops it&#39;s disconnected.
+// One slow phone on a bad network must not stall everyone else.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;maps&#34;
+	&#34;slices&#34;
+	&#34;strings&#34;
+	&#34;sync&#34;
+)
+
+type Sub struct {
+	Name    string
+	C       chan string
+	dropped int
+}
+
+type Hub struct {
+	mu       sync.Mutex
+	subs     map[string]*Sub
+	maxDrops int
+	log      []string
+}
+
+func NewHub(maxDrops int) *Hub { return &amp;Hub{subs: map[string]*Sub{}, maxDrops: maxDrops} }
+
+func (h *Hub) Subscribe(name string, buffer int) *Sub {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := &amp;Sub{Name: name, C: make(chan string, buffer)}
+	h.subs[name] = s
+	return s
+}
+
+// Publish delivers msg to every subscriber without ever blocking.
+func (h *Hub) Publish(msg string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, name := range slices.Sorted(maps.Keys(h.subs)) { // stable order for the demo
+		s := h.subs[name]
+		select {
+		case s.C &lt;- msg:
+		default: // buffer full: this subscriber is too slow
+			s.dropped++
+			if s.dropped &gt;= h.maxDrops {
+				close(s.C) // tells the subscriber&#39;s writer goroutine to hang up
+				delete(h.subs, name)
+				h.log = append(h.log, fmt.Sprintf(&#34;%s disconnected after %d drops (at %s)&#34;, name, s.dropped, msg))
+			}
+		}
+	}
+}
+
+func drain(s *Sub) []string {
+	var got []string
+	for {
+		select {
+		case m, ok := &lt;-s.C:
+			if !ok {
+				return append(got, &#34;(closed)&#34;)
+			}
+			got = append(got, m)
+		default:
+			return got
+		}
+	}
+}
+
+func main() {
+	h := NewHub(3)
+	fast := h.Subscribe(&#34;laptop&#34;, 4)
+	slow := h.Subscribe(&#34;phone-3g&#34;, 2) // reads rarely
+	gone := h.Subscribe(&#34;tab-asleep&#34;, 2)
+
+	var fastGot []string
+	for i := 1; i &lt;= 8; i++ {
+		h.Publish(fmt.Sprintf(&#34;msg%d&#34;, i))
+		fastGot = append(fastGot, drain(fast)...) // keeps up after every message
+		if i == 4 {
+			fmt.Println(&#34;phone-3g reads at msg4:&#34;, drain(slow))
+		}
+	}
+	fmt.Println(&#34;laptop received:  &#34;, strings.Join(fastGot, &#34; &#34;))
+	fmt.Println(&#34;phone-3g received:&#34;, drain(slow))
+	fmt.Println(&#34;tab-asleep:       &#34;, drain(gone))
+	for _, l := range h.log {
+		fmt.Println(&#34;hub:&#34;, l)
+	}
+
+	// The same hub under real concurrency: 4 publishers, consumers draining.
+	h2 := NewHub(1 &lt;&lt; 30)
+	subs := []*Sub{h2.Subscribe(&#34;a&#34;, 1024), h2.Subscribe(&#34;b&#34;, 1024)}
+	var wg sync.WaitGroup
+	for p := range 4 {
+		wg.Go(func() {
+			for i := range 100 {
+				h2.Publish(fmt.Sprintf(&#34;p%d-%d&#34;, p, i))
+			}
+		})
+	}
+	wg.Wait()
+	fmt.Printf(&#34;concurrent: a got %d, b got %d of 400 (buffers large enough: nothing dropped)\n&#34;,
+		len(drain(subs[0])), len(drain(subs[1])))
+}
+</code></pre><pre class="output" data-run="53-system-design/fanout">phone-3g reads at msg4: [msg1 msg2]
+laptop received:   msg1 msg2 msg3 msg4 msg5 msg6 msg7 msg8
+phone-3g received: [msg5 msg6 (closed)]
+tab-asleep:        [msg1 msg2 (closed)]
+hub: tab-asleep disconnected after 3 drops (at msg5)
+hub: phone-3g disconnected after 3 drops (at msg7)
+concurrent: a got 400, b got 400 of 400 (buffers large enough: nothing dropped)</pre></figure>
+  <p>The laptop got everything, while the phone on 3G missed some messages and was then disconnected. The publisher never waited for anyone. In a real WebSocket server, each subscriber's channel is emptied by its own writer goroutine for that connection. A client that was disconnected reconnects, and fetches what it missed from storage.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Drawing boxes before the requirements</strong><p>Designing for 1 billion users when the interviewer meant 10,000 (or the other way round) wastes the interview. Ask questions, estimate, then design.</p></div>
+  <div class="gotcha"><strong>Over-engineering</strong><p>Kafka, microservices and five databases for 50 requests a second shows poor judgment. Start simple, and add parts for bottlenecks you've measured, saying why.</p></div>
+  <div class="gotcha"><strong>Ignoring failure</strong><p>Every arrow can fail or be slow. Say what happens when the cache, the queue or a dependency is down: timeouts, retries, fallbacks, idempotency.</p></div>
+  <div class="gotcha"><strong>State inside each copy of a scaled-out service</strong><p>An in-memory rate limiter or cache in each copy gives N× the intended limit, and inconsistent reads behind a load balancer. Shared state goes in Redis or the database, or you accept the approximation and say so.</p></div>
+  <div class="gotcha"><strong>Very popular keys</strong><p>A viral link puts all the traffic on one cache shard or database row. Soften it with a small in-memory cache of the popular entries, combining duplicate requests (singleflight), and splitting a counter into several.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Part 10 is the last stretch: thinking about scale, cleaning up a constructor, and turning the shop into a portfolio piece. Its checkpoint is <code>part-10</code>. First, the question every interviewer asks about a project: "what breaks first if traffic grows 100×?"</p>
+  <ol class="build-files">
+    <li>Write the answer down in <code>docs/scaling.md</code>. Numbers marked <i>estimate</i> are back-of-the-envelope; the 7 µs comes from Topic 49's benchmark. While writing it I checked pgxpool's source: its default pool size is the larger of 4 and <code>runtime.NumCPU()</code>, which counts the node's cores, not the pod's CPU limit. That's bottleneck number one:
+      <figure class="code" data-src="shop/part-10/docs/scaling.md"><pre><code class="language-markdown"># How dukaan would scale
+
+Numbers marked *estimate* are back-of-the-envelope (Topic 53), not
+measurements. Measure before acting on any of them (Topic 49).
+
+## Where it stands
+
+- One Go program, run as 3+ copies (pods) behind a Kubernetes Service.
+  Each copy keeps no state of its own that matters: sessions, orders,
+  stock and the outbox are in Postgres; the product cache is in Redis.
+- One exception: the login rate limiter counts in memory, per copy.
+- Measured: serving one page of products from the memory store takes
+  about 7 µs inside the program (Topic 49&#39;s benchmark). The Go code is
+  not where the time goes; the network and the database are.
+
+## The load, roughly (*estimate*)
+
+A busy regional shop: 200,000 visits a day, 10 product pages per visit,
+2% of visits buy.
+
+| | per day | average per second | peak (10× average) |
+|---|---|---|---|
+| product reads | 2,000,000 | ~23 | ~230 |
+| orders | 4,000 | ~0.05 | ~1 |
+
+Reads outnumber writes about 500 to 1. So: serve reads from the cache,
+and keep checkout correct before making it fast.
+
+## What breaks first, in order
+
+1. **Database connections.** pgxpool&#39;s default pool size is the larger of
+   4 and `runtime.NumCPU()`, and `NumCPU` counts the *node&#39;s* cores, not
+   the pod&#39;s CPU limit. On a 32-core node every pod opens up to 32
+   connections; 10 pods (the HPA&#39;s maximum) is 320, and Postgres allows
+   100 by default. Fix: set `pool_max_conns` in the URL (4–8 per pod is
+   plenty here), and put PgBouncer in front when there are many pods.
+2. **One hot product.** Checkout locks the product row (`FOR UPDATE`). In a
+   flash sale on one SKU, every order for it waits its turn. Each lock is
+   held for one short transaction, so this is fine up to a few hundred
+   orders a second for one item (*estimate*). Beyond that: take stock with
+   a single conditional `UPDATE … WHERE stock &gt;= $1`, or split the stock
+   into buckets.
+3. **The login limiter.** It counts per pod: with 3 pods an attacker gets
+   15 tries a minute, not 5. Fix: count in Redis (`INCR` with `EXPIRE`),
+   shared by every pod.
+4. **The outbox.** Every pod runs a worker; `FOR UPDATE SKIP LOCKED` keeps
+   them from sending twice. At much higher volume, publish to a broker
+   (NATS, Kafka, SQS) from the outbox instead of emailing directly, and
+   let separate services react to `order.paid`.
+
+## Next steps, when the numbers say so
+
+- **Read replicas** for product listing when cache misses load the primary.
+- **A CDN or HTTP caching** for public product pages (they&#39;re the same for
+  everyone; orders and accounts are not).
+- **Split a service out** only when a part needs to scale or deploy on its
+  own. Inventory would go first; `docs/grpc.md` sketches the contract.
+- **Sharding** (orders by customer) is last: a single well-tuned Postgres
+  takes thousands of simple writes a second (*estimate*), far beyond this
+  shop&#39;s peak.
+</code></pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-10</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How do you approach a system design question?</summary><div class="answer">
+    <p><b>Short answer:</b> requirements, rough estimates, API, data model, a high-level design, deep dives into the hard parts, then trade-offs.</p>
+    <p>Clarify requirements, both functional and non-functional (scale, latency, availability, consistency). Do quick estimates (requests per second, storage, read:write ratio). Define the API and the data model. Draw a simple high-level design for the main flows. Then deep-dive into the hardest parts (scaling reads, writes, IDs, caching, failure handling), discussing trade-offs throughout. Finish with monitoring and what you'd improve. Think out loud and check in with the interviewer.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What does "stateless service" mean, and why does it matter for scaling?</summary><div class="answer">
+    <p><b>Short answer:</b> a service that keeps no data of its own between requests, so you can add, remove or replace copies freely behind a load balancer.</p>
+    <p>A stateless instance keeps no client-specific data between requests in its own memory: sessions, uploads and counters live in shared stores (database, Redis, object storage). Then any instance can serve any request, so you can add or remove instances behind a load balancer, survive crashes, and deploy with rolling updates. Stateful components (databases) are scaled separately with replication and sharding.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is caching, and what is cache-aside?</summary><div class="answer">
+    <p><b>Short answer:</b> keeping answers in fast memory; cache-aside means read the cache, fall back to the database on a miss, and store the result.</p>
+    <p>Keeping frequently read data in fast storage (memory or Redis) to cut latency and database load. Cache-aside: on read, check the cache. On a miss, read the database, then populate the cache with a TTL. On write, update the database and delete (or update) the cache entry. Issues to mention: staleness (TTL, invalidation), stampedes when a hot key expires (singleflight, early refresh), cache penetration for missing keys (cache negatives), and memory limits with eviction (LRU).</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>301 or 302 for a URL shortener redirect?</summary><div class="answer">
+    <p><b>Short answer:</b> 302, so every click reaches the server to be counted and the link can change; a 301 gets cached by browsers.</p>
+    <p>301 (permanent) lets browsers and proxies cache the redirect, which is faster for users and lighter on servers, but later clicks may never reach you, so you can't count them or change the target. 302 (or 307) is temporary: every click hits your service, enabling analytics, edits, expiry and abuse takedowns. Most shorteners use 302. A 301 with short cache headers is a middle ground.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Compare token bucket, fixed window and sliding window rate limiting.</summary><div class="answer">
+    <p><b>Short answer:</b> token bucket allows short bursts within an average rate; fixed window is simple but allows double bursts at edges; sliding window is smoother but costs more.</p>
+    <p>Fixed window counts per calendar interval: cheapest (one counter), but allows up to 2× the limit around boundaries. Sliding window log stores timestamps: exact, but memory grows with the limit. Sliding window counter approximates it by weighting the previous window. Token bucket refills at a steady rate up to a burst size: it allows controlled bursts while enforcing the average, which is great for APIs. Across instances, implement it atomically in Redis (a Lua script) and return 429 with <code>Retry-After</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How would you generate unique short codes or IDs in a distributed system?</summary><div class="answer">
+    <p><b>Short answer:</b> random IDs from <code>crypto/rand</code> with a uniqueness check, or IDs from time plus machine ID plus counter (Snowflake-style), or ranges handed out per server.</p>
+    <p>Options: random codes from <code>crypto/rand</code> with a uniqueness constraint and retry (simple, unguessable, collisions rare with enough bits). A database sequence or counter encoded in base62 (unique and compact, but guessable and a central point). Snowflake-style IDs (timestamp, machine ID and sequence: sortable, no coordination per ID, needs machine-ID assignment and clock care). Pre-generated key ranges handed to instances. UUIDv7 or ULID give sortable 128-bit IDs. Choose based on guessability, ordering, length and coordination needs.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is consistent hashing and where is it used?</summary><div class="answer">
+    <p><b>Short answer:</b> a way to spread keys over servers so adding or removing one moves only a small share of keys; used in caches, sharded databases and load balancers.</p>
+    <p>A way to map keys to nodes so that adding or removing a node only moves about 1/N of the keys. Nodes and keys hash onto a ring, and each key belongs to the next node clockwise. Virtual nodes (many positions per node) even out the load. It's used in distributed caches (memcached clients, Redis Cluster uses hash slots, a related idea), sharded databases (Cassandra, DynamoDB), load balancers for sticky routing, and CDNs. Plain <code>hash % N</code> remaps nearly everything when N changes.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why use a message queue between services?</summary><div class="answer">
+    <p><b>Short answer:</b> to take slow work out of the request, soak up spikes, and let services fail or deploy without losing work.</p>
+    <p>To decouple producers from slow or unreliable consumers, absorb traffic spikes (buffering), process work asynchronously (emails, thumbnails, click counting), fan events out to multiple consumers, and retry failures without blocking users. Costs: eventual consistency, duplicate delivery (consumers must be idempotent), ordering only within partitions, and another system to operate and monitor (queue lag). Use the outbox pattern to publish reliably together with database changes.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Design a real-time notification or chat service. What are the key decisions?</summary><div class="answer">
+    <p><b>Short answer:</b> how clients connect (WebSockets), how to find a user's connection, sending to many users, handling slow clients, and storing messages for offline users.</p>
+    <p>Clients hold WebSocket (or SSE) connections to gateway instances. In Go, a goroutine (or reader and writer pair) per connection, with a per-connection buffered channel. A connection registry (user → gateway) lives in Redis. Messages are persisted first (database or log) for history and offline users, then routed via pub/sub (Redis, NATS, Kafka) to the gateways holding recipients. Slow consumers get bounded buffers, then drop and disconnect, and reconnecting clients sync from storage using the last-seen ID. Presence comes from heartbeats with TTLs. Large group fan-out happens on read, small groups on write. Add push notifications for offline devices, rate limits and per-conversation ordering via a partition key.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you scale a write-heavy database?</summary><div class="answer">
+    <p><b>Short answer:</b> batch and queue writes, split data across servers by a well-chosen key, use stores built for heavy writes, and avoid hot rows.</p>
+    <p>First reduce and shape writes: batch, make non-critical writes asynchronous via a queue, avoid hot rows (counter sharding), and use appropriate indexes (each index costs writes). Then scale vertically, partition tables (time-based for logs), and finally shard horizontally by a key that spreads load and keeps related data together. That means routing logic, cross-shard query limits and resharding (consistent hashing, or many logical shards on fewer physical ones). Alternatively choose a store built for writes (Cassandra, DynamoDB, a time-series database) when access patterns fit.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What is the outbox pattern?</summary><div class="answer">
+    <p><b>Short answer:</b> saving the business change and the event to publish in the same database transaction, so neither is lost.</p>
+    <p>Writing to the database and publishing to a queue are two systems, so doing both can't be atomic, and a crash between them loses or duplicates events. The outbox pattern writes the business change <em>and</em> an event row in the same database transaction. A separate relay (polling or change data capture) publishes outbox rows to the broker and marks them sent. Delivery is at-least-once, so consumers deduplicate by event ID. It's the standard way to keep services consistent without distributed transactions.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you handle a sudden 10× traffic spike?</summary><div class="answer">
+    <p><b>Short answer:</b> autoscale, shed or rate limit low-priority traffic, serve from caches, queue what can wait, and degrade optional features.</p>
+    <p>Prepare: autoscaling on the right signal with fast startup, load-tested headroom, caches and CDN in front, queues to absorb write bursts, and rate limiting and load shedding at the edge (reject early with 429 or 503 rather than collapse). Shed non-critical work with feature flags (degrade analytics, recommendations), keep strict timeouts and circuit breakers so slow dependencies don't cascade, and protect databases with connection limits and pools. Afterwards, review metrics and add capacity or architecture changes for the real bottleneck.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Method: requirements, estimates, API, data model, high-level design, deep dives, trade-offs.</li>
+    <li>Stateless servers behind a load balancer. Cache-aside for paths that are mostly reads. Queues for slow or bursty writes.</li>
+    <li>Rate limiting: token bucket for bursts plus an average. Shared in Redis across servers.</li>
+    <li>Consistent hashing moves about 1/N of keys when servers change. Virtual nodes and a good hash even the load.</li>
+    <li>Sending to many: a buffer per subscriber, never make the publisher wait, and drop or disconnect slow consumers.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

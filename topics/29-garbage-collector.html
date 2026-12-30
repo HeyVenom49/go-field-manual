@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Garbage Collector · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/gc-tricolor.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="29-garbage-collector">
+<main class="topic">
+<header>
+  <p class="kicker">Part 5, topic 29</p>
+  <h1>The Garbage Collector</h1>
+  <p class="lede">The garbage collector (GC) frees memory your program no longer uses. Go's GC works alongside your goroutines instead of stopping them, never moves objects, and is built for short pauses. You control it with two settings, <code>GOGC</code> and <code>GOMEMLIMIT</code>, and you should know when to touch them.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>How a cycle works</h3>
+  <p>A <em>stop-the-world</em> pause briefly stops every goroutine. Go's GC keeps these pauses tiny and does most of its work <em>concurrently</em>, while your code runs:</p>
+  <aside class="hook"><p>The garbage collector is a cleaner who works while the shop stays open. They only ask everyone to freeze for two very short moments (start and finish); the rest of the time they tidy around the customers.</p><p><b>Remember:</b> Go's GC runs alongside your code, with tiny pauses.</p></aside>
+  <ol>
+    <li><strong>Sweep termination</strong>: a very short stop-the-world pause. The <em>write barrier</em> is switched on (a small check on every pointer write, explained below).</li>
+    <li><strong>Concurrent mark</strong>: starting from the <em>roots</em> (goroutine stacks and global variables), every object you can still reach is marked, using the <em>tri-color</em> method. Background workers use about 25% of the CPU. Goroutines that allocate memory quickly are made to help ("mark assists").</li>
+    <li><strong>Mark termination</strong>: another short stop-the-world pause. The write barrier is switched off.</li>
+    <li><strong>Concurrent sweep</strong>: memory from unmarked objects is reclaimed bit by bit, as new allocations need it.</li>
+  </ol>
+  <p>Go's GC is <strong>non-generational</strong> (it doesn't treat young and old objects differently) and <strong>non-compacting</strong> (objects never move). That's why pointers into the heap stay valid, and why Go can pass memory to C code. The Go version this guide was checked on (1.27.5) uses the <strong>"Green Tea"</strong> marking method by default. It scans small objects in groups (by <em>span</em>, a block of same-sized objects), which uses the CPU cache better. The model above (concurrent, tri-color, non-moving, same settings) is unchanged.</p>
+
+  <h3>When does a cycle start? The two settings</h3>
+  <table>
+    <tr><th>Setting</th><th>Meaning</th><th>Default</th></tr>
+    <tr><td><code>GOGC</code></td><td>The next GC starts when the heap has grown by this percentage over the <em>live</em> heap (what was still in use after the last cycle). 100 means a live 200 MB heap triggers at about 400 MB. <code>off</code> turns this trigger off.</td><td>100</td></tr>
+    <tr><td><code>GOMEMLIMIT</code> (1.19+)</td><td>A soft limit on the total memory Go uses. The GC runs more often as you get close to it, so containers don't run out of memory and get killed ("OOM-killed").</td><td>No limit</td></tr>
+  </table>
+  <p>The trade-off: a higher <code>GOGC</code> means fewer cycles and less CPU, but more memory. A lower value means the opposite. A common container setup is to keep <code>GOGC=100</code> and set <code>GOMEMLIMIT</code> to roughly 80–90% of the container's memory. Since Go 1.25, the runtime also follows container CPU limits when picking the default <code>GOMAXPROCS</code> (Topic 30).</p>
+  <aside class="hook"><p><code>GOGC</code> is how messy you let the room get before the cleaner comes: higher means fewer visits and more mess. <code>GOMEMLIMIT</code> is the room's walls: near them, the cleaner comes as often as needed.</p><p><b>Remember:</b> <code>GOGC</code> trades CPU for memory; <code>GOMEMLIMIT</code> is the ceiling.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> V8 uses a generational GC (a fast collector for young objects plus a mark-compact one for old objects) that moves objects around. You tune it with flags like <code>--max-old-space-size</code>, which is roughly like <code>GOMEMLIMIT</code>. Go's GC never moves objects and has no generations. It makes up for that with stack allocation (Topic 28): much less garbage reaches the heap in the first place.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: tri-color marking</h2>
+  <div class="anim" data-anim="gc-tricolor" aria-label="Animation of tri-color marking: white, grey and black objects, the write barrier, and sweeping unreachable objects"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Out-of-memory kills in Kubernetes</h3>
+    <p>A Go service in a 1 GiB container was killed for using too much memory during traffic spikes. Its live heap was about 450 MB. With <code>GOGC=100</code>, the heap could grow to about 900 MB before the next cycle, and with goroutine stacks and runtime overhead on top, it went past 1 GiB. Raising the container's memory wasted money, and lowering <code>GOGC</code> cost CPU all the time.</p>
+    <p>The fix was <code>GOMEMLIMIT=900MiB</code>: the GC stays relaxed most of the time and only works harder near the limit. The team also added a dashboard of <code>go_gc_duration_seconds</code> and heap size, and used <code>GODEBUG=gctrace=1</code> in testing to confirm cycles stayed short. They wrote down one warning. If the <em>live</em> heap itself is bigger than the limit, the GC runs almost nonstop (a "death spiral", which the runtime caps at about 50% CPU). So the limit is a safety net, not a fix for a leak.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Whether you can still reach it decides what gets freed</h3>
+  <p>Weak pointers (<code>weak.Make</code>, Go 1.24+) let you look at an object without keeping it alive. <code>runtime.GC()</code> is called here only for the demonstration. Real code almost never needs it.</p>
+  <figure class="code" data-src="29-garbage-collector/reachability/main.go"><pre><code class="language-go">// The GC frees what is unreachable from the roots (globals, goroutine stacks,
+// registers). A weak pointer (Go 1.24+) lets us observe that without keeping
+// the object alive.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;runtime&#34;
+	&#34;weak&#34;
+)
+
+type Session struct {
+	User string
+	Data [1 &lt;&lt; 16]byte // 64 KB so it lives in its own heap block
+}
+
+var active *Session // a root: anything reachable from here stays alive
+
+func main() {
+	active = &amp;Session{User: &#34;asha&#34;}
+	tmp := &amp;Session{User: &#34;ravi&#34;}
+
+	wActive := weak.Make(active)
+	wTmp := weak.Make(tmp)
+	tmp = nil // drop the only strong reference to ravi&#39;s session
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&amp;before)
+	runtime.GC() // force a full collection (never needed in real code)
+	runtime.ReadMemStats(&amp;after)
+
+	fmt.Println(&#34;GC cycles ran:&#34;, after.NumGC &gt; before.NumGC)
+	fmt.Println(&#34;asha (reachable from a global) alive:&#34;, wActive.Value() != nil)
+	fmt.Println(&#34;ravi (unreachable) alive:&#34;, wTmp.Value() != nil)
+	runtime.KeepAlive(active)
+}
+</code></pre><pre class="output" data-run="29-garbage-collector/reachability">GC cycles ran: true
+asha (reachable from a global) alive: true
+ravi (unreachable) alive: false</pre></figure>
+
+  <h3>The settings from code</h3>
+  <figure class="code" data-src="29-garbage-collector/tuning/main.go"><pre><code class="language-go">// The two GC knobs: GOGC (how much the heap may grow between cycles) and
+// GOMEMLIMIT (a soft cap on total memory). Both can be set from code too.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;math&#34;
+	&#34;runtime/debug&#34;
+)
+
+func main() {
+	// SetGCPercent returns the previous value. Default is 100 (unless GOGC is set):
+	// the next GC starts when the heap has grown 100% over the live heap.
+	prev := debug.SetGCPercent(200)
+	fmt.Println(&#34;default GOGC:&#34;, prev)
+	debug.SetGCPercent(prev) // restore
+
+	// SetMemoryLimit with a negative value only reads the current limit.
+	limit := debug.SetMemoryLimit(-1)
+	fmt.Println(&#34;no memory limit by default (math.MaxInt64):&#34;, limit == math.MaxInt64)
+
+	// A container with 512 MiB: leave headroom for non-heap memory.
+	debug.SetMemoryLimit(450 &lt;&lt; 20)
+	fmt.Println(&#34;new limit (MiB):&#34;, debug.SetMemoryLimit(-1)&gt;&gt;20)
+}
+</code></pre><pre class="output" data-run="29-garbage-collector/tuning">default GOGC: 100
+no memory limit by default (math.MaxInt64): true
+new limit (MiB): 450</pre></figure>
+
+  <h3>A cache that doesn't keep values alive</h3>
+  <p><code>runtime.AddCleanup</code> (Go 1.24+) replaces most uses of the older <code>runtime.SetFinalizer</code>. It runs a function in a separate goroutine some time after the object can no longer be reached. So never rely on it to release resources on time. Use <code>Close</code> and <code>defer</code> for that.</p>
+  <figure class="code" data-src="29-garbage-collector/weakcache/main.go"><pre><code class="language-go">// A canonicalizing cache with weak pointers: entries are shared while in use,
+// but the cache itself doesn&#39;t keep them alive. runtime.AddCleanup (Go 1.24+)
+// removes the map entry after the GC frees the value.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;runtime&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+	&#34;weak&#34;
+)
+
+type Template struct {
+	Name string
+	Body [1 &lt;&lt; 16]byte
+}
+
+type Cache struct {
+	mu      sync.Mutex
+	entries map[string]weak.Pointer[Template]
+	removed chan string
+}
+
+func (c *Cache) Get(name string) *Template {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if wp, ok := c.entries[name]; ok {
+		if t := wp.Value(); t != nil {
+			return t // still alive somewhere: share it
+		}
+	}
+	t := &amp;Template{Name: name} // pretend this is expensive to parse
+	c.entries[name] = weak.Make(t)
+	runtime.AddCleanup(t, func(n string) { // runs after t is collected
+		c.mu.Lock()
+		delete(c.entries, n)
+		c.mu.Unlock()
+		c.removed &lt;- n
+	}, name)
+	return t
+}
+
+func main() {
+	c := &amp;Cache{entries: map[string]weak.Pointer[Template]{}, removed: make(chan string, 1)}
+
+	a := c.Get(&#34;invoice&#34;)
+	b := c.Get(&#34;invoice&#34;)
+	fmt.Println(&#34;same template shared:&#34;, a == b)
+
+	a, b = nil, nil // nobody uses it anymore
+	runtime.GC()
+	select {
+	case n := &lt;-c.removed:
+		fmt.Println(&#34;cleanup removed:&#34;, n)
+	case &lt;-time.After(2 * time.Second):
+		fmt.Println(&#34;cleanup did not run&#34;)
+	}
+	c.mu.Lock()
+	fmt.Println(&#34;entries left:&#34;, len(c.entries))
+	c.mu.Unlock()
+}
+</code></pre><pre class="output" data-run="29-garbage-collector/weakcache">same template shared: true
+cleanup removed: invoice
+entries left: 0</pre></figure>
+
+  <h3>Watching the GC with <code>gctrace</code></h3>
+  <figure class="code" data-src="29-garbage-collector/churn/main.go"><pre><code class="language-go">// Allocation churn for the gctrace demo: lots of short-lived garbage.
+// Run with: GODEBUG=gctrace=1 go run ./29-garbage-collector/churn
+package main
+
+import &#34;fmt&#34;
+
+var keep [][]byte
+
+func main() {
+	total := 0
+	for i := range 200_000 {
+		buf := make([]byte, 1024) // 1 KB of garbage per iteration
+		total += len(buf)
+		if i%20_000 == 0 {
+			keep = append(keep, buf) // keep a few alive
+		}
+	}
+	fmt.Println(&#34;allocated MB:&#34;, total&gt;&gt;20, &#34;| kept:&#34;, len(keep))
+}
+</code></pre><pre class="output" data-run="29-garbage-collector/churn">allocated MB: 195 | kept: 10</pre></figure>
+  <p>Here's the same program built and run with tracing on. These are real lines from one run, trimmed. Timings and counts vary by machine.</p>
+  <figure class="code"><pre><code class="language-sh">$ go build -o churn ./29-garbage-collector/churn &amp;&amp; GODEBUG=gctrace=1 ./churn
+gc 1 @0.000s 3%: 0.015+0.12+0.002 ms clock, 0.15+0/0.14/0.003+0.021 ms cpu, 3-&gt;4-&gt;0 MB, 4 MB goal, 0 MB stacks, 0 MB globals, 10 P
+gc 2 @0.000s 3%: 0.005+0.051+0.009 ms clock, 0.053+0.013/0.048/0.005+0.092 ms cpu, 3-&gt;3-&gt;0 MB, 4 MB goal, 0 MB stacks, 0 MB globals, 10 P
+…
+gc 57 @0.016s 3%: 0.016+0.039+0.006 ms clock, 0.16+0.010/0.033/0.001+0.061 ms cpu, 3-&gt;3-&gt;0 MB, 4 MB goal, 0 MB stacks, 0 MB globals, 10 P
+allocated MB: 195 | kept: 10</code></pre></figure>
+  <ul>
+    <li><code>gc 57</code>: the cycle number. 195 MB of short-lived garbage took 57 small cycles.</li>
+    <li><code>3%</code>: the share of CPU spent in the GC since the program started.</li>
+    <li><code>0.016+0.039+0.006 ms clock</code>: the stop-the-world sweep termination, the concurrent mark, and the stop-the-world mark termination. The pauses are the first and last numbers: microseconds.</li>
+    <li><code>3-&gt;3-&gt;0 MB, 4 MB goal</code>: the heap when the cycle started, the heap when marking ended, and the live heap after. The goal is where the next cycle will start, set by <code>GOGC</code> (small programs get a 4 MB minimum).</li>
+    <li><code>10 P</code>: the number of processors (<code>GOMAXPROCS</code>).</li>
+  </ul>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Calling <code>runtime.GC()</code> in production code</strong><p>It forces a full cycle and makes your code wait for it, which almost always makes things worse. Let the GC's own scheduling (the <em>pacer</em>) do its job. Tune with <code>GOGC</code>/<code>GOMEMLIMIT</code> if needed.</p></div>
+  <div class="gotcha"><strong>Expecting the GC to fix leaks</strong><p>Memory you still refer to (growing maps, leaked goroutines, big buffers kept alive) is "live" by definition. The GC can't free it, and a memory limit just makes it spin.</p></div>
+  <div class="gotcha"><strong>Relying on finalizers or cleanups</strong><p>They may run late, or not at all before the program exits. Close files, connections and locks yourself, with <code>defer</code>.</p></div>
+  <div class="gotcha"><strong><code>GOGC=off</code> without a limit</strong><p>The heap grows until the program is killed. If you turn the percentage trigger off, always set <code>GOMEMLIMIT</code>.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>In a container with 512 MiB of memory, the operating system kills the shop the moment it goes over. A soft memory limit set a little below that tells the garbage collector to work harder near the top, instead of the program being killed. Read it from <code>DUKAAN_MEMORY_LIMIT</code>; Topic 30 calls it from <code>main</code>.</p>
+  <ol class="build-files">
+    <li>Create <code>internal/memlimit/memlimit.go</code>. <code>debug.SetMemoryLimit</code> does the same as the <code>GOMEMLIMIT</code> variable, but this way the shop's settings all live under one <code>DUKAAN_</code> name:
+      <figure class="code" data-src="shop/part-05/internal/memlimit/memlimit.go"><pre><code class="language-go">// Package memlimit reads the shop&#39;s memory limit setting.
+package memlimit
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;runtime/debug&#34;
+	&#34;strconv&#34;
+	&#34;strings&#34;
+)
+
+// Parse reads a size like &#34;256MiB&#34;, &#34;1GiB&#34;, &#34;512KiB&#34; or plain bytes.
+// An empty string means &#34;not set&#34; and returns -1.
+func Parse(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == &#34;&#34; {
+		return -1, nil
+	}
+	mult := int64(1)
+	for _, u := range []struct {
+		suffix string
+		n      int64
+	}{{&#34;KiB&#34;, 1 &lt;&lt; 10}, {&#34;MiB&#34;, 1 &lt;&lt; 20}, {&#34;GiB&#34;, 1 &lt;&lt; 30}} {
+		if num, ok := strings.CutSuffix(s, u.suffix); ok {
+			s, mult = num, u.n
+			break
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf(&#34;memlimit: %q is not a size like 256MiB&#34;, s)
+	}
+	if n &lt;= 0 {
+		return 0, errors.New(&#34;memlimit: size must be more than 0&#34;)
+	}
+	return n * mult, nil
+}
+
+// Apply sets the Go runtime&#39;s soft memory limit from a setting such as
+// DUKAAN_MEMORY_LIMIT. Near the limit the garbage collector runs more
+// often, so the program stays under the container&#39;s hard limit instead
+// of being killed. An empty setting changes nothing.
+func Apply(setting string) error {
+	n, err := Parse(setting)
+	if err != nil || n &lt; 0 {
+		return err
+	}
+	debug.SetMemoryLimit(n)
+	return nil
+}
+</code></pre></figure></li>
+    <li>Add <code>internal/memlimit/memlimit_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-05/internal/memlimit/memlimit_test.go"><pre><code class="language-go">package memlimit
+
+import &#34;testing&#34;
+
+func TestParse(t *testing.T) {
+	ok := []struct {
+		in   string
+		want int64
+	}{
+		{&#34;256MiB&#34;, 256 &lt;&lt; 20},
+		{&#34;1GiB&#34;, 1 &lt;&lt; 30},
+		{&#34;512KiB&#34;, 512 &lt;&lt; 10},
+		{&#34;1048576&#34;, 1 &lt;&lt; 20}, // plain bytes
+		{&#34; 64MiB &#34;, 64 &lt;&lt; 20},
+		{&#34;&#34;, -1}, // not set: leave Go&#39;s default alone
+	}
+	for _, c := range ok {
+		got, err := Parse(c.in)
+		if err != nil || got != c.want {
+			t.Errorf(&#34;Parse(%q) = %d, %v; want %d&#34;, c.in, got, err, c.want)
+		}
+	}
+	for _, bad := range []string{&#34;12XB&#34;, &#34;MiB&#34;, &#34;-5MiB&#34;, &#34;1.5GiB&#34;, &#34;0&#34;} {
+		if _, err := Parse(bad); err == nil {
+			t.Errorf(&#34;Parse(%q): want an error&#34;, bad)
+		}
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-05/internal/memlimit" data-test-run="TestParse">=== RUN   TestParse
+--- PASS: TestParse
+PASS
+ok  	github.com/you/dukaan/internal/memlimit</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-05</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What kind of garbage collector does Go use?</summary><div class="answer">
+    <p><b>Short answer:</b> a concurrent mark-and-sweep collector: it finds reachable objects while your code keeps running, frees the rest, and never moves objects.</p>
+    <p>A concurrent, tri-color mark-and-sweep collector. It runs mostly alongside your goroutines with very short stop-the-world pauses (typically well under a millisecond). It's non-generational and non-moving, objects keep their addresses, and it's optimized for low latency rather than maximum throughput.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What does <code>GOGC</code> do?</summary><div class="answer">
+    <p><b>Short answer:</b> it sets how much the heap may grow, as a percentage of the live heap, before the next GC cycle starts; the default is 100.</p>
+    <p>It sets how much the heap may grow, relative to the live heap after the last collection, before the next cycle starts. The default is 100 (grow 100%, double). Higher values mean fewer GCs, less CPU and more memory. Lower values mean the opposite. <code>GOGC=off</code> disables percentage-based collection. It can be set via the environment or <code>debug.SetGCPercent</code>.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What makes an object eligible for garbage collection?</summary><div class="answer">
+    <p><b>Short answer:</b> nothing can reach it any more from the goroutine stacks or global variables.</p>
+    <p>Being unreachable: no chain of pointers from any root (goroutine stacks, global variables, registers) leads to it. Reachable objects are never freed, even if your program will never use them again, which is how logical leaks happen (an ever-growing map, a leaked goroutine holding references).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Explain tri-color marking.</summary><div class="answer">
+    <p><b>Short answer:</b> objects are white (not seen yet), grey (seen, but their pointers not checked yet) or black (done); marking turns grey into black until no grey is left, and the white ones are garbage.</p>
+    <p>Objects are white (not yet seen), grey (reachable, pointers not yet scanned) or black (reachable and scanned). Marking greys the roots, then repeatedly takes a grey object, greys its white children and blackens it, until no grey remains. Whatever is still white is unreachable and gets swept. Because marking is concurrent, the invariant that no black object points to a white object is maintained by a write barrier.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is the write barrier and why is it needed?</summary><div class="answer">
+    <p><b>Short answer:</b> a small check on pointer writes during marking, so the GC can't miss an object your code moves around while it's marking.</p>
+    <p>A small piece of code the compiler inserts around pointer writes, active only while marking. Without it, your code could move the only pointer to a white object into an already-black object and delete the original. The collector would never revisit the black object and would free a live object. Go uses a hybrid write barrier (Dijkstra-style insertion combined with Yuasa-style deletion) that shades the relevant objects grey, which also avoids having to rescan goroutine stacks at the end of marking.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is <code>GOMEMLIMIT</code> and when would you use it?</summary><div class="answer">
+    <p><b>Short answer:</b> a soft cap on the total memory Go uses; set it to about 80–90% of a container's memory so the GC works harder before you run out.</p>
+    <p>Added in Go 1.19, it's a soft limit on total memory managed by the Go runtime (heap, stacks and runtime structures). As usage approaches it, the GC runs more frequently regardless of <code>GOGC</code>. Use it in containers to avoid OOM kills: set it to about 80–90% of the container's memory, often with the default <code>GOGC</code>, or with <code>GOGC=off</code> to collect only near the limit for batch jobs. It's soft: if the live heap exceeds it, the program won't stop, but the GC's CPU use is capped at roughly 50% to avoid a total death spiral.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is a mark assist?</summary><div class="answer">
+    <p><b>Short answer:</b> when a goroutine allocates memory faster than the GC marks, it's made to do some marking work itself, which slows it down a little.</p>
+    <p>During marking, a goroutine that allocates quickly is made to do some marking work proportional to its allocation before it can continue. This keeps the heap from outgrowing the GC's goal while marking is in progress. Heavy mark assist shows up as latency in request handlers. If you see it in profiles or traces, reduce allocation rates or give the GC more headroom (a higher <code>GOGC</code> or <code>GOMEMLIMIT</code>).</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Why doesn't Go use a generational or compacting GC?</summary><div class="answer">
+    <p><b>Short answer:</b> because Go puts lots of short-lived values on the stack instead, and not moving objects keeps pointers simple and pauses short.</p>
+    <p>Generational collectors rely on cheap allocation in a young generation and moving surviving objects. That requires write barriers that are always on and the ability to move objects. In Go, escape analysis already keeps many short-lived values on the stack, interior pointers and unsafe/cgo interop make moving objects costly, and the team prioritized low latency and simplicity. Experiments with a request-oriented collector and generational designs didn't pay off enough. Instead, improvements focus on the pacer, memory limits, allocation speed and marking efficiency (such as the span-oriented Green Tea marking).</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you diagnose GC-related latency or CPU problems?</summary><div class="answer">
+    <p><b>Short answer:</b> check GC CPU and pause metrics, run with <code>GODEBUG=gctrace=1</code>, take allocation profiles and traces, then reduce allocations before tuning settings.</p>
+    <p>Measure first: <code>GODEBUG=gctrace=1</code> for cycle frequency, pauses and heap sizes. <code>runtime/metrics</code> (for example <code>/gc/cycles/total</code> and the GC CPU metrics) exported to dashboards. CPU profiles where <code>runtime.gcBgMarkWorker</code> and <code>mallocgc</code> are large. Execution traces (<code>go tool trace</code>) showing mark assists and stop-the-world pauses. Then reduce allocations (Topic 28) or adjust <code>GOGC</code>/<code>GOMEMLIMIT</code>. Check that <code>GOMAXPROCS</code> matches the container CPU limit, which Go 1.25+ does by default.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What's the difference between <code>SetFinalizer</code>, <code>AddCleanup</code> and weak pointers?</summary><div class="answer">
+    <p><b>Short answer:</b> finalizers and cleanups run some time after an object becomes unreachable (<code>AddCleanup</code> is the newer, safer one); weak pointers let you look at an object without keeping it alive.</p>
+    <p><code>runtime.SetFinalizer</code> attaches a function that receives the object itself when it becomes unreachable. That resurrects it for one more cycle, breaks with cycles, and allows only one finalizer per object. <code>runtime.AddCleanup</code> (Go 1.24+) runs a function with a separate argument (not the object), supports multiple cleanups, works with cycles, and doesn't delay freeing, so it's preferred. <code>weak.Pointer</code> (Go 1.24+) references an object without keeping it alive. <code>Value()</code> returns nil after it's collected, which is useful for caches and canonicalization maps. None of them give timing guarantees.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Concurrent tri-color mark and sweep, objects never move, and pauses are under a millisecond. The write barrier keeps marking correct.</li>
+    <li><code>GOGC</code> trades CPU for memory. <code>GOMEMLIMIT</code> is the soft cap for containers.</li>
+    <li>Only objects you can no longer reach are freed. Leaks are references you forgot about.</li>
+    <li>Look with <code>gctrace</code>, runtime metrics, pprof and traces before tuning.</li>
+    <li><code>weak</code> and <code>AddCleanup</code> (1.24+) are for advanced caches. Never rely on cleanups to release resources.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

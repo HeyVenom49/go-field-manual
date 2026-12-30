@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pointers · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/pointer-boxes.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="12-pointers">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1, topic 12</p>
+  <h1>Pointers</h1>
+  <p class="lede">Passing an address instead of a copy: when to share a value and when to copy it, how to avoid nil panics, and why returning a pointer to a local variable is perfectly safe in Go.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p>A <strong>pointer</strong> holds the memory address of a value: where it lives, rather than the value itself. For a type <code>T</code>, <code>*T</code> means "pointer to a T".</p>
+  <aside class="hook"><p>A pointer is a house address written on a slip of paper. Copying the slip is cheap, and anyone holding it can walk to the same house and repaint the door.</p><p><b>Remember:</b> <code>&amp;x</code> gives the address; <code>*p</code> goes there.</p></aside>
+  <table>
+    <tr><th>Syntax</th><th>Meaning</th></tr>
+    <tr><td><code>&amp;x</code></td><td>the address of <code>x</code> (its type is <code>*T</code>)</td></tr>
+    <tr><td><code>*p</code></td><td>the value <code>p</code> points to, to read or write it (called <em>dereferencing</em>)</td></tr>
+    <tr><td><code>p.Field</code></td><td>short for <code>(*p).Field</code>. Go follows the pointer for you for fields and methods.</td></tr>
+    <tr><td><code>new(T)</code></td><td>make a zero <code>T</code> and return a <code>*T</code> to it</td></tr>
+    <tr><td><code>&amp;T{…}</code></td><td>make a value and take its address in one step (the usual form)</td></tr>
+    <tr><td><code>nil</code></td><td>the zero value of every pointer type: points at nothing</td></tr>
+  </table>
+  <p>Go pointers are <strong>safe</strong>. There's no pointer maths (<code>p++</code> won't compile). Memory is freed for you by the garbage collector, so there's nothing to <code>free</code>, and a pointer can never point at memory that was already freed. The only pointer crash you'll meet is following a <code>nil</code> pointer.</p>
+  <aside class="hook"><p>A nil pointer is a slip with no address on it. Try to visit it and the program panics.</p><p><b>Remember:</b> Check for <code>nil</code> before you follow a pointer.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> Objects and arrays are always shared, and numbers and strings are always copied; you don't get a choice. In Go <em>everything</em> is copied by default, structs included, and you choose to share by passing a pointer.</aside>
+
+  <h3>When to use a pointer</h3>
+  <ul>
+    <li><strong>The function must change the caller's value</strong>: <code>func normalize(u *User)</code>.</li>
+    <li><strong>The value is big</strong> (many fields or arrays), so copying it on every call wastes time. As a rough rule, start thinking about it above a few hundred bytes, and measure.</li>
+    <li><strong>"Not set" must differ from "zero"</strong>: <code>*int</code> in a PATCH body, or database columns that can be NULL (<code>*time.Time</code> for <code>deleted_at</code>).</li>
+    <li><strong>The value must not be copied</strong>: anything holding a <code>sync.Mutex</code>, or standing for one unique thing (a database pool, a server).</li>
+    <li><strong>Consistency</strong>: if some of a type's methods take a pointer, use pointers to it everywhere (Topic 13).</li>
+  </ul>
+  <p>Use plain values for small data that doesn't change: <code>time.Time</code>, IDs, money, coordinates, small settings structs. Values are easier to think about, give the garbage collector (GC) nothing to do, and are safe to hand to other goroutines, because each one gets its own copy.</p>
+
+  <h3>Escape analysis</h3>
+  <p>In C, returning the address of a local variable is a bug, because the variable disappears when the function ends. In Go it's fine. The compiler checks whether a variable is still needed after the function returns (this check is called <strong>escape analysis</strong>). If so, it puts the variable on the heap instead of the stack. Values that stay local live on the stack, which is cheap and needs no GC. Topic 28 goes deep on this.</p>
+</section>
+
+<section id="animation">
+  <h2>Animation: values, pointers and nil</h2>
+  <div class="anim" data-anim="pointer-boxes" aria-label="Animation of a struct, a pointer to it, a copy, and a nil pointer"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>A PATCH endpoint that can set stock to zero</h3>
+    <p>An inventory service's <code>PATCH /products/{id}</code> first read the request into <code>struct{ Stock int }</code>. When a warehouse sent <code>{"stock": 0}</code> to mark an item sold out, the handler couldn't tell that apart from a request that didn't mention stock at all, so it skipped the update. The sold-out items kept selling.</p>
+    <p>Changing the request fields to pointers (<code>Stock *int</code>) fixed it: <code>nil</code> means "not sent", and a pointer to <code>0</code> means "set to zero". The handler loads the product, passes a <code>*Product</code> to an <code>apply</code> function that changes only the fields that were sent, and saves it. The same service marks deleted rows with <code>DeletedAt *time.Time</code>, where nil means the row is still active.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3><code>&amp;</code>, <code>*</code>, <code>new</code> and nil</h3>
+  <figure class="code" data-src="12-pointers/basics/main.go"><pre><code class="language-go">// A pointer holds the memory address of a value. &amp; takes an address, * follows it.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	stock := 10
+	p := &amp;stock // p has type *int and holds stock&#39;s address
+
+	fmt.Println(&#34;stock:&#34;, stock, &#34;| *p:&#34;, *p)
+	fmt.Println(&#34;p is an address:&#34;, p != nil)
+
+	*p = 25 // write through the pointer: changes stock itself
+	fmt.Println(&#34;stock after *p = 25:&#34;, stock)
+
+	q := p // copying a pointer copies the address: both point to stock
+	*q -= 5
+	fmt.Println(&#34;stock after *q -= 5:&#34;, stock)
+
+	n := new(int) // new(T) allocates a zero T and returns *T
+	*n = 7
+	fmt.Println(&#34;*n:&#34;, *n)
+
+	var empty *int // the zero value of any pointer type is nil
+	fmt.Println(&#34;empty == nil:&#34;, empty == nil)
+
+	// p++ // compile error: Go has no pointer arithmetic
+}
+</code></pre><pre class="output" data-run="12-pointers/basics">stock: 10 | *p: 10
+p is an address: true
+stock after *p = 25: 25
+stock after *q -= 5: 20
+*n: 7
+empty == nil: true</pre></figure>
+
+  <h3>Change through a pointer, or return a copy</h3>
+  <figure class="code" data-src="12-pointers/mutate/main.go"><pre><code class="language-go">// Passing a pointer lets a function change the caller&#39;s struct.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+)
+
+type User struct {
+	ID    int
+	Email string
+	Tags  []string
+}
+
+// normalizeCopy gets a copy: changes are lost unless returned.
+func normalizeCopy(u User) User {
+	u.Email = strings.ToLower(u.Email)
+	return u
+}
+
+// normalize gets a pointer: it changes the caller&#39;s User in place.
+func normalize(u *User) {
+	u.Email = strings.ToLower(u.Email) // shorthand for (*u).Email
+}
+
+func main() {
+	u := User{ID: 1, Email: &#34;Asha@Example.COM&#34;}
+
+	normalizeCopy(u) // result ignored
+	fmt.Println(&#34;after normalizeCopy (ignored):&#34;, u.Email)
+
+	u = normalizeCopy(u) // value style: return and reassign
+	fmt.Println(&#34;after u = normalizeCopy(u):   &#34;, u.Email)
+
+	u.Email = &#34;Ravi@Example.COM&#34;
+	normalize(&amp;u) // pointer style: modify in place
+	fmt.Println(&#34;after normalize(&amp;u):          &#34;, u.Email)
+
+	// &amp;T{...} creates a value and returns its address in one step
+	admin := &amp;User{ID: 2, Email: &#34;ADMIN@X.IO&#34;}
+	normalize(admin)
+	fmt.Println(&#34;admin:&#34;, admin.Email)
+}
+</code></pre><pre class="output" data-run="12-pointers/mutate">after normalizeCopy (ignored): Asha@Example.COM
+after u = normalizeCopy(u):    asha@example.com
+after normalize(&amp;u):           ravi@example.com
+admin: admin@x.io</pre></figure>
+
+  <h3>Guarding against nil</h3>
+  <figure class="code" data-src="12-pointers/nilsafety/main.go"><pre><code class="language-go">// Dereferencing a nil pointer panics. Check before you follow it.
+package main
+
+import &#34;fmt&#34;
+
+type Address struct{ City string }
+
+type Customer struct {
+	Name    string
+	Address *Address // optional: may be nil
+}
+
+func city(c *Customer) string {
+	if c == nil || c.Address == nil { // short-circuit makes this safe
+		return &#34;unknown&#34;
+	}
+	return c.Address.City
+}
+
+func main() {
+	withAddr := &amp;Customer{Name: &#34;Asha&#34;, Address: &amp;Address{City: &#34;Pune&#34;}}
+	noAddr := &amp;Customer{Name: &#34;Ravi&#34;}
+
+	fmt.Println(city(withAddr), city(noAddr), city(nil))
+
+	defer func() { fmt.Println(&#34;recovered:&#34;, recover()) }()
+	fmt.Println(noAddr.Address.City) // nil pointer dereference: panic
+}
+</code></pre><pre class="output" data-run="12-pointers/nilsafety">Pune unknown unknown
+recovered: runtime error: invalid memory address or nil pointer dereference</pre></figure>
+
+  <h3>Optional fields in a PATCH body</h3>
+  <figure class="code" data-src="12-pointers/optional/main.go"><pre><code class="language-go">// Pointers express &#34;optional&#34;: nil means &#34;not provided&#34;, distinct from the zero value.
+package main
+
+import (
+	&#34;encoding/json&#34;
+	&#34;fmt&#34;
+)
+
+// UpdateProduct is a PATCH request body: only fields that were sent should change.
+type UpdateProduct struct {
+	Name  *string `json:&#34;name&#34;`
+	Price *int    `json:&#34;price&#34;`
+	Stock *int    `json:&#34;stock&#34;`
+}
+
+type Product struct {
+	Name         string
+	Price, Stock int
+}
+
+func apply(p *Product, u UpdateProduct) {
+	if u.Name != nil {
+		p.Name = *u.Name
+	}
+	if u.Price != nil {
+		p.Price = *u.Price
+	}
+	if u.Stock != nil {
+		p.Stock = *u.Stock // a sent 0 is applied; a missing field is not
+	}
+}
+
+func main() {
+	p := Product{Name: &#34;Mug&#34;, Price: 499, Stock: 12}
+
+	var u UpdateProduct
+	_ = json.Unmarshal([]byte(`{&#34;stock&#34;: 0}`), &amp;u)
+	fmt.Println(&#34;name sent?&#34;, u.Name != nil, &#34;| stock sent?&#34;, u.Stock != nil)
+
+	apply(&amp;p, u)
+	fmt.Printf(&#34;%+v\n&#34;, p)
+}
+</code></pre><pre class="output" data-run="12-pointers/optional">name sent? false | stock sent? true
+{Name:Mug Price:499 Stock:0}</pre></figure>
+
+  <h3>Returning a pointer to a local variable</h3>
+  <figure class="code" data-src="12-pointers/escape/main.go"><pre><code class="language-go">// Returning a pointer to a local variable is safe in Go: the compiler moves it to the heap.
+// See the decision with: go build -gcflags=-m ./12-pointers/escape
+package main
+
+import &#34;fmt&#34;
+
+type Session struct {
+	UserID int
+	Token  string
+}
+
+func newSession(userID int) *Session {
+	s := Session{UserID: userID, Token: fmt.Sprintf(&#34;tok_%d&#34;, userID)}
+	return &amp;s // s &#34;escapes to heap&#34;: it outlives this function call
+}
+
+func main() {
+	s := newSession(42)
+	fmt.Println(s.UserID, s.Token)
+}
+</code></pre><pre class="output" data-run="12-pointers/escape">42 tok_42</pre></figure>
+  <p>Here's the compiler's own report, from running the command in the comment:</p>
+  <figure class="code"><pre><code class="language-sh">$ go build -gcflags=-m ./12-pointers/escape
+12-pointers/escape/main.go:13:2: moved to heap: s
+...</code></pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Following a nil pointer</strong><p>This is the most common Go panic in production. It usually comes from an optional field (<code>c.Address.City</code> when <code>Address</code> is nil), or from ignoring an error and using the nil result (<code>u, _ := find(id); u.Name</code>). Check errors first, and guard optional pointers.</p></div>
+  <div class="gotcha"><strong>A pointer to a slice element goes stale after append</strong><p><code>p := &amp;items[0]; items = append(items, x)</code>: if append moves to a new array, <code>p</code> still points into the <em>old</em> one, so changes made through <code>p</code> are lost.</p></div>
+  <div class="gotcha"><strong>Pointers everywhere isn't faster</strong><p>Every pointer that ends up on the heap is memory the GC has to track. Small structs passed as values are often faster than pointers. Measure (profile) before "optimizing" with pointers.</p></div>
+  <div class="gotcha"><strong>Copying a struct that contains a mutex</strong><p>Passing such a struct as a value copies the lock's state too, which leads to hard-to-find deadlocks. <code>go vet</code>'s copylocks check catches this. Use pointers for these types.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Add a <code>product</code> and a function that takes items out of its stock. It takes a <code>*product</code>, so the change happens to your product, not to a copy that disappears when the function returns.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/take.go</code>:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/take.go"><pre><code class="language-go">package main
+
+// product is one thing the shop sells.
+type product struct {
+	sku   string
+	price paise
+	stock int
+}
+
+// takeStock removes n items from p&#39;s stock, if there are enough.
+// It takes a pointer so the change happens to the caller&#39;s product,
+// not to a copy that is thrown away when the function returns.
+func takeStock(p *product, n int) bool {
+	if p.stock &lt; n {
+		return false
+	}
+	p.stock -= n
+	return true
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/take_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/take_test.go"><pre><code class="language-go">package main
+
+import &#34;testing&#34;
+
+func TestTakeStock(t *testing.T) {
+	p := product{sku: &#34;TEA-01&#34;, price: 25000, stock: 5}
+	if !takeStock(&amp;p, 3) || p.stock != 2 {
+		t.Fatalf(&#34;take 3 of 5: ok=false or stock=%d, want true and 2&#34;, p.stock)
+	}
+	if takeStock(&amp;p, 3) || p.stock != 2 {
+		t.Fatalf(&#34;take 3 of 2: want false and stock still 2, got stock=%d&#34;, p.stock)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01/cmd/dukaan" data-test-run="TestTakeStock">=== RUN   TestTakeStock
+--- PASS: TestTakeStock
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p>That's Part 1. Your shop can format prices, work out GST and discounts, apply coupons, keep a cart and check stock. Every piece has a test. Part 1B adds receipts, dates and a catalog file.</p>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What do <code>&amp;</code> and <code>*</code> mean in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>&amp;x</code> gets the address of <code>x</code>; <code>*p</code> follows a pointer to its value; and <code>*T</code> in a type means "pointer to T".</p>
+    <p>Following the pointer is called dereferencing, and lets you read or write the value at that address. For struct fields and methods, Go follows the pointer for you, so <code>p.Name</code> works on a pointer.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Does Go have pointer arithmetic?</summary><div class="answer">
+    <p><b>Short answer:</b> no; you can't add to or subtract from a pointer.</p>
+    <p>That removes a whole family of memory-corruption bugs. Together with garbage collection, it makes Go pointers memory-safe. The <code>unsafe</code> package allows low-level tricks for special cases, like system calls and serialization libraries, but normal code never needs it.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is the zero value of a pointer, and what happens if you dereference it?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>nil</code>; following it panics with "invalid memory address or nil pointer dereference".</p>
+    <p>That happens when you read or write <code>*p</code> or <code>p.Field</code>. Calling a method that takes a pointer receiver on a nil pointer is allowed. It only panics if the method touches fields, and some types are written on purpose to handle a nil receiver.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between <code>new(T)</code> and <code>&amp;T{}</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> both make a zero <code>T</code> and return a <code>*T</code>; <code>&amp;T{…}</code> can also set fields at the same time.</p>
+    <p>That's why <code>&amp;T{…}</code> is the usual form for structs. <code>new</code> also works for simple types, like <code>new(int)</code>. Since Go 1.26, <code>new</code> also accepts a value, so <code>new(42)</code> returns a <code>*int</code> pointing at 42, handy for optional fields. Neither one decides between stack and heap; escape analysis does.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>When should you pass a pointer vs a value to a function?</summary><div class="answer">
+    <p><b>Short answer:</b> a pointer when the function must change the caller's value, the type is big, nil must mean "not set", or the type must not be copied; otherwise a value.</p>
+    <p>"Must not be copied" means it contains a mutex or stands for one unique thing. Pass values for small types, data that doesn't change, and when you want a guaranteed separate copy, for example data handed to another goroutine. Slices, maps, channels and functions already point to shared data inside, so passing them as values is normal.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Is it safe to return a pointer to a local variable in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> yes; the compiler sees the variable is still needed and puts it on the heap.</p>
+    <p>Escape analysis notices the variable is used after the function returns, so it's allocated on the heap instead of the stack. The garbage collector frees it once nothing refers to it. <code>go build -gcflags=-m</code> shows these decisions ("moved to heap: s"). Unlike C and C++, this never leaves a pointer to freed memory.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you represent an optional field in a JSON request in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> with a pointer field: nil means the key wasn't sent.</p>
+    <p>For example <code>Stock *int `json:"stock"`</code>. If the key is missing, the pointer stays nil. If it's there (even as 0), it points to the value. When writing JSON out, add <code>omitempty</code> (or <code>omitzero</code> in Go 1.24+). Other options: your own <code>Optional[T]</code> type with a <code>Set</code> flag, or the <code>database/sql</code> <code>Null*</code> types (<code>sql.NullInt64</code>, or the generic <code>sql.Null[T]</code>) for database columns.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Can a pointer to a slice element become invalid?</summary><div class="answer">
+    <p><b>Short answer:</b> it never becomes dangerous, but it can become stale: after <code>append</code> moves the slice, the pointer still refers to the old array.</p>
+    <p>The GC keeps the old array alive, so nothing crashes. But writes through the pointer no longer show up in the slice. Don't hold element pointers across appends: store indexes instead, or use <code>[]*T</code> so each element has an address that never changes.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Do pointers improve performance? When can they make things slower?</summary><div class="answer">
+    <p><b>Short answer:</b> they save copying big values, but heap allocations, GC work and scattered memory often make them slower for small types.</p>
+    <p>Values that end up on the heap must be allocated, then scanned and freed by the GC. Data structures full of pointers are spread around memory, so the CPU cache helps less. Each pointer is one extra memory read. Benchmarks often show that small structs (roughly under 64 to 128 bytes) passed as values are just as fast or faster, and that looping over a <code>[]T</code> beats a <code>[]*T</code>. Decide with <code>go test -bench</code>, <code>-benchmem</code> and pprof allocation profiles, not gut feeling.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How does the garbage collector know what a pointer refers to, and why does that matter for design?</summary><div class="answer">
+    <p><b>Short answer:</b> the compiler records which memory words are pointers, and the GC follows them all; so the number of pointers drives GC cost.</p>
+    <p>That record covers every object and stack frame. The GC's mark phase, which runs alongside your program, follows the pointers from the starting points (stacks and global variables) to find every object still in use (Topic 29). So the cost depends on how many pointers you have, not just how many bytes. A big <code>map[string]*Item</code> with millions of entries means millions of pointers to follow on every GC cycle. Designs with fewer pointers can cut GC CPU use and pauses a lot in large in-memory caches. Examples: storing values in slices, using whole-number IDs or indexes instead of pointers, or keeping arrays that contain no pointers.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>&amp;x</code> gets an address, <code>*p</code> follows it, and <code>p.Field</code> follows it for you.</li>
+    <li>Go copies everything by default. Pass a pointer to share a value or change it.</li>
+    <li>Use pointers to change values, for big or not-to-be-copied types, and for "optional" (nil = not set).</li>
+    <li>No pointer maths and no manual freeing. Following nil is the one pointer crash.</li>
+    <li>Returning <code>&amp;local</code> is safe: escape analysis moves it to the heap.</li>
+    <li>More pointers means more GC work. Values are often simpler and just as fast.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex14">Swap through pointers</a></p>
+</section>
+</main>
+</body>
+</html>

@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>context · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/context-tree.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="25-context">
+<main class="topic">
+<header>
+  <p class="kicker">Part 4, topic 25</p>
+  <h1>context</h1>
+  <p class="lede">When your server handles a request, the work is often spread over many functions and goroutines. A <code>context.Context</code> is a small value you pass along to all of them. It answers three questions: <em>how long do I have?</em>, <em>has someone given up on this work?</em> and <em>what extra information came with this request?</em> Almost every backend function takes one, so interviewers ask about it a lot.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>The problem it solves</h3>
+  <p>Picture a request that runs a slow database query. Halfway through, the user closes the browser tab. Nobody will ever see the answer, but without a context your server keeps working on it anyway. With a context, the server can tell every function working on that request: <em>stop, nobody is waiting any more.</em></p>
+  <p>A context carries three things:</p>
+  <ul>
+    <li><b>A cancel signal.</b> A way to say "stop now". Code that does work keeps an eye on it.</li>
+    <li><b>A deadline</b> (optional). The time by which the work must be finished. After that, it is cancelled automatically.</li>
+    <li><b>Values</b> (optional). Small pieces of information about the request, such as its request ID, so every log line can mention it.</li>
+  </ul>
+  <aside class="hook"><p>A context is the order slip that travels with a job through the kitchen. It says when the customer needs it by (the deadline) and has a "customer left" box someone can tick (cancel). Every cook on the way checks the slip.</p><p><b>Remember:</b> Pass <code>ctx</code> first, into every call that can wait.</p></aside>
+  <p>In Go, <code>Context</code> is an interface with four methods. You rarely call them yourself except <code>Done()</code> and <code>Err()</code>:</p>
+  <pre><code class="language-go">type Context interface {
+	Deadline() (deadline time.Time, ok bool)
+	Done() &lt;-chan struct{} // closed when cancelled or the deadline passes
+	Err() error            // nil, context.Canceled or context.DeadlineExceeded
+	Value(key any) any
+}</code></pre>
+  <p><code>Done()</code> returns a channel that gets closed when the context is cancelled, so you can wait on it in a <code>select</code>. <code>Err()</code> tells you why it stopped.</p>
+
+  <h3>Making contexts</h3>
+  <p>You start with an empty context and then make <b>child</b> contexts from it. Each child adds one thing, like a timeout. The parent and its children form a tree.</p>
+  <table>
+    <tr><th>Function</th><th>When to use it</th></tr>
+    <tr><td><code>context.Background()</code></td><td>The starting point, in <code>main</code>, in tests and at startup. It is never cancelled.</td></tr>
+    <tr><td><code>context.TODO()</code></td><td>Also empty. It means "I should pass a real context here, but haven't wired it up yet".</td></tr>
+    <tr><td><code>WithCancel(parent)</code></td><td>Gives you a <code>cancel</code> function to stop the work yourself, for example to stop workers.</td></tr>
+    <tr><td><code>WithTimeout(parent, d)</code> / <code>WithDeadline</code></td><td>Stops the work automatically after a time limit.</td></tr>
+    <tr><td><code>WithCancelCause</code> / <code>Cause(ctx)</code> (1.20+)</td><td>Also records <em>why</em> it was cancelled.</td></tr>
+    <tr><td><code>WithValue(parent, key, val)</code></td><td>Attaches request information: a request ID, the logged-in user, a trace span. Not for normal function arguments.</td></tr>
+    <tr><td><code>AfterFunc</code>, <code>WithoutCancel</code> (1.21+)</td><td><code>AfterFunc</code> runs a cleanup function when the context is cancelled. <code>WithoutCancel</code> makes a copy that keeps the values but is never cancelled, for work that must finish after the request ends.</td></tr>
+  </table>
+
+  <h3>The rules everyone follows (from the <code>context</code> docs)</h3>
+  <ul>
+    <li><strong>Make it the first parameter, named <code>ctx</code>:</strong> <code>func (s *Store) GetOrder(ctx context.Context, id string)</code>.</li>
+    <li><strong>Don't keep a context inside a struct.</strong> Pass it into each call instead.</li>
+    <li><strong>Never pass <code>nil</code>.</strong> If you don't have a context yet, use <code>context.TODO()</code>.</li>
+    <li><strong>Always call the <code>cancel</code> function</strong> you get back, usually with <code>defer cancel()</code>. If you forget, the timer and the bookkeeping for that child stay in memory until the parent ends. <code>go vet</code> warns you when a cancel function is thrown away.</li>
+    <li><strong>Values are only for information about the request</strong> that passes through many layers. Use your own unexported type for the key.</li>
+  </ul>
+  <aside class="hook"><p>Every <code>WithTimeout</code> or <code>WithCancel</code> starts a small stopwatch. Calling <code>cancel</code> switches it off; forget, and it keeps ticking until its time runs out.</p><p><b>Remember:</b> <code>ctx, cancel := context.WithTimeout(...)</code>, then <code>defer cancel()</code>.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> The closest thing is <code>AbortController</code>. A <code>ctx</code> is like the <code>signal</code> you pass to <code>fetch</code>, <code>cancel()</code> is <code>controller.abort()</code>, and <code>AbortSignal.timeout(2000)</code> is <code>WithTimeout</code>. The difference is that Go uses it everywhere: every standard library function that can wait accepts a context, and so do database drivers. Contexts also form a tree, so cancelling a parent cancels all its children.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: the context tree of a request</h2>
+  <div class="anim" data-anim="context-tree" aria-label="Animation of a context tree: child timeouts, cancelling a branch, and parent cancellation flowing down to all children"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Stop work nobody is waiting for</h3>
+    <p>A "download monthly report" endpoint runs a heavy SQL query, then calls a PDF service. Users often got bored and closed the tab, but the server kept running the query for 40 seconds anyway. At busy times, these abandoned queries overloaded the database.</p>
+    <p>The fix was to pass the request's context everywhere:</p>
+    <ul>
+      <li>The handler passes <code>r.Context()</code> to the database (<code>db.QueryContext</code>) and to the call to the PDF service (<code>http.NewRequestWithContext</code>).</li>
+      <li>It wraps everything in <code>WithTimeout(ctx, 30*time.Second)</code>, so nothing can run longer than 30 seconds.</li>
+      <li>Now, when the user closes the tab, the database driver stops the query and the PDF call is abandoned.</li>
+      <li>A middleware puts the request ID into the context, so every log line, even deep in the code, can show which request it belongs to.</li>
+      <li>The audit log is written with <code>context.WithoutCancel</code>, so it still gets saved after the response has been sent.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Timeouts, cancellation and causes</h3>
+  <p>A timeout stops slow work, a cancel stops it on demand, and a cause says why.</p>
+  <figure class="code" data-src="25-context/basics/main.go"><pre><code class="language-go">// A context carries a deadline and a cancellation signal down a call chain.
+// Functions that may block take ctx as their first parameter and watch ctx.Done().
+package main
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+// queryOrders pretends to be a DB call that takes `cost` and respects ctx.
+func queryOrders(ctx context.Context, cost time.Duration) ([]string, error) {
+	select {
+	case &lt;-time.After(cost):
+		return []string{&#34;#1001&#34;, &#34;#1002&#34;}, nil
+	case &lt;-ctx.Done():
+		return nil, ctx.Err() // context.DeadlineExceeded or context.Canceled
+	}
+}
+
+func main() {
+	// 1. Deadline: the query is fast enough
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	orders, err := queryOrders(ctx, 10*time.Millisecond)
+	cancel() // always call cancel to release the timer and children
+	fmt.Println(&#34;fast query:&#34;, orders, err)
+
+	// 2. Deadline: the query is too slow
+	ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err = queryOrders(ctx, 400*time.Millisecond)
+	fmt.Println(&#34;slow query:&#34;, err, &#34;| is DeadlineExceeded:&#34;, errors.Is(err, context.DeadlineExceeded))
+
+	// 3. Manual cancel with a cause (Go 1.20+)
+	ctx2, cancel2 := context.WithCancelCause(context.Background())
+	cancel2(errors.New(&#34;user logged out&#34;))
+	_, err = queryOrders(ctx2, time.Second)
+	fmt.Println(&#34;cancelled:&#34;, err, &#34;| cause:&#34;, context.Cause(ctx2))
+}
+</code></pre><pre class="output" data-run="25-context/basics">fast query: [#1001 #1002] &lt;nil&gt;
+slow query: context deadline exceeded | is DeadlineExceeded: true
+cancelled: context canceled | cause: user logged out</pre></figure>
+
+  <h3>The tree: cancellation flows down, not up</h3>
+  <p>Cancelling a context cancels its children too. It never touches its parent or its siblings.</p>
+  <figure class="code" data-src="25-context/tree/main.go"><pre><code class="language-go">// Contexts form a tree: cancelling a parent cancels every descendant,
+// but cancelling a child never affects the parent or siblings.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+func main() {
+	request, cancelRequest := context.WithCancel(context.Background())
+
+	dbCtx, cancelDB := context.WithTimeout(request, time.Hour)
+	cacheCtx, cancelCache := context.WithCancel(request)
+	defer cancelDB()
+
+	cancelCache() // cancel only the cache branch
+	fmt.Println(&#34;after cancelling cache:&#34;)
+	fmt.Println(&#34;  request:&#34;, request.Err(), &#34;| db:&#34;, dbCtx.Err(), &#34;| cache:&#34;, cacheCtx.Err())
+
+	cleaned := make(chan struct{})
+	stop := context.AfterFunc(dbCtx, func() { // Go 1.21+: runs in its own goroutine when ctx is done
+		fmt.Println(&#34;  AfterFunc: closing db cursor&#34;)
+		close(cleaned)
+	})
+	defer stop()
+
+	cancelRequest() // the client went away: cancel the whole request tree
+	&lt;-cleaned       // wait for the cleanup goroutine (never sleep to synchronize)
+	fmt.Println(&#34;after cancelling request:&#34;)
+	fmt.Println(&#34;  request:&#34;, request.Err(), &#34;| db:&#34;, dbCtx.Err(), &#34;| cache:&#34;, cacheCtx.Err())
+
+	deadline, ok := dbCtx.Deadline()
+	fmt.Println(&#34;db has a deadline:&#34;, ok, &#34;| in the future:&#34;, deadline.After(time.Now()))
+}
+</code></pre><pre class="output" data-run="25-context/tree">after cancelling cache:
+  request: &lt;nil&gt; | db: &lt;nil&gt; | cache: context canceled
+  AfterFunc: closing db cursor
+after cancelling request:
+  request: context canceled | db: context canceled | cache: context canceled
+db has a deadline: true | in the future: true</pre></figure>
+
+  <h3>Request values with typed keys</h3>
+  <p>Using your own key type means no other package can read or overwrite your value by accident.</p>
+  <figure class="code" data-src="25-context/values/main.go"><pre><code class="language-go">// context values carry request-scoped data (request ID, authenticated user)
+// across API boundaries. Use an unexported key type to avoid collisions.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+)
+
+type ctxKey int // unexported: no other package can create the same key
+
+const (
+	requestIDKey ctxKey = iota
+	userKey
+)
+
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey, id)
+}
+
+func RequestID(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey).(string) // comma-ok: missing key → &#34;&#34;
+	return id
+}
+
+func WithUser(ctx context.Context, user string) context.Context {
+	return context.WithValue(ctx, userKey, user)
+}
+
+func User(ctx context.Context) (string, bool) {
+	u, ok := ctx.Value(userKey).(string)
+	return u, ok
+}
+
+// Deep in the call stack, a repository logs with the request ID.
+func saveOrder(ctx context.Context, item string) {
+	user, _ := User(ctx)
+	fmt.Printf(&#34;[req=%s user=%s] saving order for %s\n&#34;, RequestID(ctx), user, item)
+}
+
+func main() {
+	ctx := WithRequestID(context.Background(), &#34;req-7f3a&#34;) // set by middleware
+	ctx = WithUser(ctx, &#34;asha&#34;)                            // set by auth middleware
+	saveOrder(ctx, &#34;keyboard&#34;)
+
+	_, ok := User(context.Background())
+	fmt.Println(&#34;user present on an empty context:&#34;, ok)
+}
+</code></pre><pre class="output" data-run="25-context/values">[req=req-7f3a user=asha] saving order for keyboard
+user present on an empty context: false</pre></figure>
+
+  <h3>End to end over real HTTP</h3>
+  <p><code>httptest</code> starts a real HTTP server on your machine. The client gives up when its deadline passes, and the handler notices that <code>r.Context()</code> has been cancelled.</p>
+  <figure class="code" data-src="25-context/httpcancel/main.go"><pre><code class="language-go">// End to end: a client with a deadline calls a slow HTTP handler. The client
+// gives up, the server notices through r.Context(), and stops its work.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;time&#34;
+)
+
+func main() {
+	handlerResult := make(chan string, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case &lt;-time.After(500 * time.Millisecond): // a slow report query
+			fmt.Fprintln(w, &#34;report ready&#34;)
+			handlerResult &lt;- &#34;handler finished the work&#34;
+		case &lt;-r.Context().Done(): // cancelled when the client disconnects
+			handlerResult &lt;- &#34;handler stopped early: &#34; + r.Context().Err().Error()
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+&#34;/report&#34;, nil)
+
+	_, err := http.DefaultClient.Do(req)
+	fmt.Println(&#34;client error is DeadlineExceeded:&#34;, errors.Is(err, context.DeadlineExceeded))
+
+	select {
+	case msg := &lt;-handlerResult:
+		fmt.Println(msg)
+	case &lt;-time.After(2 * time.Second):
+		fmt.Println(&#34;handler never reported&#34;)
+	}
+}
+</code></pre><pre class="output" data-run="25-context/httpcancel">client error is DeadlineExceeded: true
+handler stopped early: context canceled</pre></figure>
+
+  <h3>Work that must finish after the request: <code>WithoutCancel</code></h3>
+  <p>The copy keeps the request's values but is not cancelled when the request ends.</p>
+  <figure class="code" data-src="25-context/detach/main.go"><pre><code class="language-go">// context.WithoutCancel (Go 1.21+) keeps values but drops cancellation:
+// for work that must finish even after the request ends, like an audit log.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;fmt&#34;
+	&#34;sync&#34;
+)
+
+type key struct{}
+
+func main() {
+	reqCtx, cancel := context.WithCancel(context.WithValue(context.Background(), key{}, &#34;req-42&#34;))
+
+	var wg sync.WaitGroup
+	bg := context.WithoutCancel(reqCtx) // same values, never cancelled by the parent
+	cancel()                            // the HTTP response has been sent
+
+	wg.Go(func() {
+		fmt.Println(&#34;audit log for&#34;, bg.Value(key{}), &#34;| ctx err:&#34;, bg.Err())
+	})
+	wg.Wait()
+	fmt.Println(&#34;request ctx err:&#34;, reqCtx.Err())
+}
+</code></pre><pre class="output" data-run="25-context/detach">audit log for req-42 | ctx err: &lt;nil&gt;
+request ctx err: context canceled</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Starting a goroutine with the request's context</strong><p>Say you write <code>go sendEmail(r.Context(), …)</code> and then send the response. The request's context is cancelled as soon as the handler returns, so the email quietly fails. Use <code>context.WithoutCancel(r.Context())</code> with your own timeout, or put the job on a queue.</p></div>
+  <div class="gotcha"><strong>Taking a context but not using it</strong><p>If a function accepts <code>ctx</code> but then calls <code>db.Query</code> instead of <code>db.QueryContext</code>, or loops without checking <code>ctx.Err()</code>, cancelling does nothing. Pass the context all the way down.</p></div>
+  <div class="gotcha"><strong>Using values as a hidden bag of arguments</strong><p>Putting the database handle, settings or optional arguments in the context hides what a function really needs, and the compiler can't check the types. Only put information about the request in it.</p></div>
+  <div class="gotcha"><strong>Plain string keys</strong><p><code>context.WithValue(ctx, "user", u)</code> can clash with another package that also uses <code>"user"</code>, and <code>go vet</code> warns about built-in key types. Define your own: <code>type ctxKey int</code> or <code>type userKey struct{}</code>.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>If the payment provider hangs, checkout must not hang with it. Give each charge a deadline with <code>context.WithTimeout</code>. When the time runs out, the charge stops, the order is cancelled, and the stock goes back on the shelf.</p>
+  <ol class="build-files">
+    <li>In <code>payment/fake.go</code>, add <code>"time"</code> to the imports, a <code>Delay</code> field, and a wait that gives up when <code>ctx</code> is done:
+      <figure class="code" data-in="shop/part-04/payment/fake.go"><pre><code class="language-go">&quot;time&quot;
+// ...
+type Fake struct {
+	Fail error
+
+	// Delay is how long a charge takes. A cancelled or expired ctx stops
+	// the wait, the way a real payment client gives up.
+	Delay time.Duration
+}
+// ...
+func (f *Fake) Charge(ctx context.Context, key string, amount money.Paise) (string, error) {
+	if f.Delay &gt; 0 {
+		select {
+		case &lt;-time.After(f.Delay):
+		case &lt;-ctx.Done():
+			return &quot;&quot;, ctx.Err()
+		}
+	}
+</code></pre></figure></li>
+    <li>In <code>checkout/service.go</code>, add a <code>PaymentTimeout</code> field, replace the <code>Charge</code> line with the three lines below, and add <code>paymentTimeout</code> at the end. The cancel that runs after a failed payment uses the original <code>ctx</code>, which hasn't timed out, so it still works:
+      <figure class="code" data-in="shop/part-04/checkout/service.go"><pre><code class="language-go">type Service struct {
+	// ...
+	NewID    func() string    // nil means a random ID like &quot;ord_3f9c…&quot;
+
+	// PaymentTimeout is the longest a charge may take. Zero means 3s.
+	PaymentTimeout time.Duration
+}
+// ...
+	payCtx, cancel := context.WithTimeout(ctx, s.paymentTimeout())
+	defer cancel()
+	if _, err := s.Payments.Charge(payCtx, key, o.Total); err != nil {
+// ...
+func (s *Service) paymentTimeout() time.Duration {
+	if s.PaymentTimeout &gt; 0 {
+		return s.PaymentTimeout
+	}
+	return 3 * time.Second
+}
+</code></pre></figure></li>
+    <li>Add <code>checkout/timeout_test.go</code> and run it. The charge would take 2 seconds; checkout gives up after 20 milliseconds:
+      <figure class="code" data-src="shop/part-04/checkout/timeout_test.go"><pre><code class="language-go">package checkout_test
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/order&#34;
+	&#34;github.com/you/dukaan/payment&#34;
+)
+
+func TestCheckoutPaymentTimeoutRestoresStock(t *testing.T) {
+	svc, store := newService(&amp;payment.Fake{Delay: 2 * time.Second})
+	svc.PaymentTimeout = 20 * time.Millisecond
+	start := time.Now()
+	_, err := svc.Checkout(context.Background(), &#34;cust_1&#34;, []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 2}}, &#34;k&#34;)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf(&#34;err = %v, want context.DeadlineExceeded inside&#34;, err)
+	}
+	if time.Since(start) &gt; time.Second {
+		t.Error(&#34;checkout waited for the slow payment instead of giving up&#34;)
+	}
+	if got := stock(t, store, &#34;TEA-01&#34;); got != 5 {
+		t.Errorf(&#34;stock = %d, want 5 (given back)&#34;, got)
+	}
+	o, _ := store.GetOrder(context.Background(), &#34;ord_1&#34;)
+	if o.Status != order.Cancelled {
+		t.Errorf(&#34;status = %s, want cancelled&#34;, o.Status)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-04/checkout" data-test-run="TestCheckoutPaymentTimeoutRestoresStock">=== RUN   TestCheckoutPaymentTimeoutRestoresStock
+--- PASS: TestCheckoutPaymentTimeoutRestoresStock
+PASS
+ok  	github.com/you/dukaan/checkout</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-04</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is <code>context.Context</code> for?</summary><div class="answer">
+    <p><b>Short answer:</b> it lets you stop all the work for one request at once, set a time limit on it, and carry request information like a request ID.</p>
+    <p>A context travels with one piece of work (usually one request) through every function and goroutine. It holds a cancel signal (<code>Done()</code> and <code>Err()</code>), an optional deadline, and a few request values. So when the client disconnects or the time limit passes, the server can stop everything for that request. And the request ID inside it lets you connect all the log lines for that request.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What's the difference between <code>Background()</code> and <code>TODO()</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> they behave the same; the difference is what they tell the reader.</p>
+    <p>Both return an empty context that is never cancelled. <code>Background()</code> is the deliberate starting point, used in <code>main</code>, at startup and in tests. <code>TODO()</code> means "the right context should be passed here, but it isn't yet". It marks code that still needs work, and you can search for it later.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why must you call the cancel function returned by <code>WithTimeout</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> to free what the context is holding on to. Otherwise it stays in memory until the parent ends.</p>
+    <p>Making a child context registers it with its parent, and a timeout also starts a timer. These stay around until you call <code>cancel</code> or the parent ends. Calling <code>cancel</code> when you're done, usually with <code>defer cancel()</code>, frees them and also cancels the child's own children. <code>go vet</code> has a check (lostcancel) that catches a thrown-away cancel function. Calling <code>cancel</code> twice is safe.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What does <code>ctx.Err()</code> return?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>nil</code> while the context is still active, otherwise the reason it stopped.</p>
+    <p>It returns <code>context.Canceled</code> after someone called a cancel function (or the parent was cancelled), and <code>context.DeadlineExceeded</code> after the deadline passed. Libraries often wrap these errors, so check with <code>errors.Is(err, context.DeadlineExceeded)</code>, not <code>==</code>. Since Go 1.20, <code>context.Cause(ctx)</code> can give a more specific reason, if one was set with <code>WithCancelCause</code> or <code>WithTimeoutCause</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How does cancellation propagate in a context tree?</summary><div class="answer">
+    <p><b>Short answer:</b> downwards only. Cancelling a context cancels all its children, never its parent or siblings.</p>
+    <p>Every context you make from another one is its child. When a context is cancelled (by hand or by its deadline), its <code>Done</code> channel is closed, and the same happens to its children, their children, and so on. A child can have a shorter deadline than its parent, but never a longer one: the earlier of the two always wins.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you make your own long-running function respect a context?</summary><div class="answer">
+    <p><b>Short answer:</b> take <code>ctx</code> as the first parameter, check it regularly, and pass it on to everything you call.</p>
+    <p>In a loop, check <code>if err := ctx.Err(); err != nil { return err }</code> on each pass. Wherever you wait on a channel or a timer, use a <code>select</code> with <code>case &lt;-ctx.Done(): return ctx.Err()</code>. Pass <code>ctx</code> to every call you make (<code>QueryContext</code>, <code>NewRequestWithContext</code>, gRPC calls). When it's cancelled, return quickly and let <code>defer</code> clean up.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What should and shouldn't go into context values?</summary><div class="answer">
+    <p><b>Short answer:</b> information about the request, yes; things your code depends on, no.</p>
+    <p><b>Good:</b> data about this request that passes through many layers, which the middle layers don't need to understand. For example the request ID or trace ID, the logged-in user, or the user's language. <b>Bad:</b> dependencies such as the database or logger settings, optional function arguments, or anything that changes behavior in a way you can't see from the function's signature. Use unexported key types, plus small helper functions like <code>RequestID(ctx)</code> to read the values.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why shouldn't you store a context in a struct?</summary><div class="answer">
+    <p><b>Short answer:</b> a context belongs to one piece of work, but a struct usually lives much longer.</p>
+    <p>If you store the context, every method call uses that one context, which may already be cancelled. It also hides which calls can be cancelled. Passing <code>ctx</code> into each call makes each call's time limit clear. The exception is a type that stands for exactly one piece of work, such as <code>http.Request</code>, which carries its own context.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How does an HTTP server use context?</summary><div class="answer">
+    <p><b>Short answer:</b> each request comes with a context, <code>r.Context()</code>, which is cancelled when the client goes away. You pass it to everything the handler calls.</p>
+    <p><code>net/http</code> cancels <code>r.Context()</code> when the client's connection closes, when the client cancels the request (HTTP/2), or when <code>ServeHTTP</code> returns. Middleware adds to it with <code>r.WithContext(ctx)</code>: a request ID, the user, or a timeout (through <code>http.TimeoutHandler</code> or <code>WithTimeout</code>). Handlers pass it on to every call. For calls your server makes to other services, <code>http.NewRequestWithContext</code> makes them cancellable too.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you run background work that must outlive the request?</summary><div class="answer">
+    <p><b>Short answer:</b> not with <code>r.Context()</code>, which is cancelled when the handler returns. Use <code>WithoutCancel</code> with a timeout, or better, a job queue.</p>
+    <p><code>context.WithoutCancel(r.Context())</code> (Go 1.21+) keeps the values, such as the request ID, but drops the cancellation. Wrap it in its own <code>WithTimeout</code> so the work still has a limit. If the work must not be lost, put it in a queue (a database outbox table or a message queue). Workers then process it with their own contexts, made from the server's shutdown context. Track those goroutines with a WaitGroup so a graceful shutdown can wait for them to finish.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How are contexts implemented, and what does cancellation cost?</summary><div class="answer">
+    <p><b>Short answer:</b> each <code>With…</code> call wraps the parent in a small struct. Cancelling is cheap, but each value lookup walks up the chain of parents, one step at a time.</p>
+    <p>A <code>cancelCtx</code> holds a mutex, a <code>done</code> channel (created only when first needed), a map of its children, and the error. A new cancellable child is added to the children map of its nearest cancellable ancestor. If the parent is a context type you wrote yourself, Go may start a goroutine just to watch it, which is one reason to stick to the standard ones. Cancelling closes <code>done</code>, cancels the children one by one, and removes the context from its parent. A <code>timerCtx</code> adds a <code>time.Timer</code>. <code>Value</code> checks each parent in turn until it finds the key, so the time grows with the depth of the chain. Keep values few.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you design timeouts across a chain of services?</summary><div class="answer">
+    <p><b>Short answer:</b> give the whole request one time budget at the front door, let it pass down, and let each step only shorten it, never extend it.</p>
+    <p>Set an overall budget where the request enters your system, say 2 seconds for an API request. Child contexts inherit that deadline, and gRPC passes deadlines between services automatically (with HTTP you can send it in a header). Each step can set a tighter limit for its own call, such as 300 ms for a cache or 1 s for the database, but never a longer one. Before an expensive step, check how much time is left (<code>ctx.Deadline()</code>) and fail early if it isn't enough. Only retry when there's budget left, and use circuit breakers, so that timeouts don't pile extra load onto a service that is already struggling.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>A context carries a cancel signal, an optional deadline and request values. It is always the first parameter, <code>ctx</code>.</li>
+    <li>Make children with <code>WithCancel</code> or <code>WithTimeout</code>, and always <code>defer cancel()</code>. Cancelling flows down the tree, never up.</li>
+    <li>In your own code, watch <code>&lt;-ctx.Done()</code>, return <code>ctx.Err()</code>, and use the <code>…Context</code> versions of library functions.</li>
+    <li>Values are only for information about the request, with your own unexported key type.</li>
+    <li>For work that must outlive the request: <code>WithoutCancel</code> plus its own timeout, or a job queue.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

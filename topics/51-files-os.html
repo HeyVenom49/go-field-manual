@@ -1,0 +1,1099 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Files, OS &amp; Processes · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/bufio-pipeline.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="51-files-os">
+<main class="topic">
+<header>
+  <p class="kicker">Part 9, topic 51</p>
+  <h1>Files, OS &amp; Processes</h1>
+  <p class="lede">Backend services and tools work with the operating system all the time: reading uploads and logs, writing reports and state, going through folders, running other programs, and reacting to signals. Go's answer is a small set of interfaces (<code>io.Reader</code>, <code>io.Writer</code>, <code>fs.FS</code>) that everything plugs into, plus a few habits that keep you safe: stream instead of loading everything, replace files in one step, and never build shell command strings.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Files</h3>
+  <table>
+    <tr><th>Need</th><th>Use</th></tr>
+    <tr><td>A small file, all at once</td><td><code>os.ReadFile</code>, <code>os.WriteFile(path, data, 0o644)</code></td></tr>
+    <tr><td>A large file, a piece at a time (<em>streamed</em>)</td><td><code>os.Open</code> + <code>bufio.Scanner</code> / <code>bufio.Reader</code>, or <code>io.Copy</code></td></tr>
+    <tr><td>Create, append, or create only if it doesn't exist</td><td><code>os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)</code>, with <code>O_EXCL</code> to fail if it exists</td></tr>
+    <tr><td>Replace a file safely</td><td>Write a temp file in the same folder, then <code>Sync</code>, <code>Close</code> and <code>os.Rename</code> (an <em>atomic</em> swap: it happens all at once)</td></tr>
+    <tr><td>Temporary files and folders</td><td><code>os.CreateTemp</code>, <code>os.MkdirTemp</code> (and <code>t.TempDir()</code> in tests)</td></tr>
+    <tr><td>Paths</td><td><code>path/filepath</code> for operating-system paths (<code>Join</code>, <code>Ext</code>, <code>Rel</code>), <code>path</code> for forward-slash paths in URLs and <code>fs.FS</code></td></tr>
+    <tr><td>File names from users</td><td><code>os.Root</code> (Go 1.24) keeps access inside one folder, so <code>../</code> can't get out</td></tr>
+  </table>
+  <p>Always <code>defer f.Close()</code> after a successful open. For files you <em>write</em>, also check the error from <code>Close</code> (or <code>Sync</code>), because that's where delayed write errors show up.</p>
+  <aside class="hook"><p>Writing a file in place is repainting a sign while customers read it: anyone looking mid-way sees half a sign. Write a new sign in the back room (a temp file), then swap it in one move (<code>os.Rename</code>).</p><p><b>Remember:</b> Write to a temp file in the same folder, Sync, Close, Rename.</p></aside>
+
+  <h3>Readers and writers fit together</h3>
+  <ul>
+    <li><code>io.Reader</code> and <code>io.Writer</code> are one-method interfaces (Topic 14). Files, network connections, HTTP bodies, buffers, gzip streams, hashes and pipes all implement them.</li>
+    <li>Plumbing: <code>io.Copy</code>, <code>io.TeeReader</code> (read and copy at the same time), <code>io.MultiWriter</code> (write to a file and a hash at once), <code>io.LimitReader</code> (cap the input size), <code>io.Pipe</code> (connect a goroutine that writes to one that reads).</li>
+    <li>Stacking: <code>gzip.NewReader(bufio.NewReader(file))</code> unzips a stream using a fixed, small amount of memory.</li>
+  </ul>
+  <aside class="hook"><p>Streaming is drinking through a straw instead of pouring the whole jug into your mouth. A 10 MB file passes through a small buffer one line at a time, and memory use stays flat however big the file is.</p><p><b>Remember:</b> Read line by line through a reader; put a size limit on anything a person sends.</p></aside>
+
+  <h3>A file system as a value: fs.FS</h3>
+  <p>A function that takes an <code>fs.FS</code> instead of a path works on a real folder (<code>os.DirFS</code>), files built into the program (<code>embed.FS</code>), zip archives, or <code>fstest.MapFS</code> in tests. <code>fs.WalkDir</code>, <code>fs.ReadFile</code> and <code>fs.Glob</code> work on any of them, and <code>os.CopyFS</code> (Go 1.23) copies one onto disk.</p>
+
+  <h3>Processes and the OS</h3>
+  <ul>
+    <li><strong>Environment:</strong> <code>os.Getenv</code>, and <code>os.LookupEnv</code> to tell "not set" from "empty".</li>
+    <li><strong>Signals:</strong> <code>signal.NotifyContext</code> for SIGINT and SIGTERM. That's how graceful shutdown starts (Topic 39).</li>
+    <li><strong>Running programs:</strong> <code>exec.CommandContext(ctx, "git", "log", "-1")</code>. The arguments go straight to the program, with no shell in between, so there's no injection.</li>
+    <li>Capture the output with <code>Output</code> or <code>CombinedOutput</code>, or connect <code>Stdin</code>, <code>Stdout</code> and <code>Stderr</code> yourself. A non-zero exit code comes back as an <code>*exec.ExitError</code>.</li>
+    <li>Set a timeout through the context. <code>cmd.WaitDelay</code> limits how long to wait for the child's pipes to close.</li>
+    <li><strong>Exit codes:</strong> 0 means success. <code>os.Exit</code> skips defers (Topic 50).</li>
+  </ul>
+
+  <aside class="js-note"><b>In JS →</b> Node has <code>fs.readFile</code> versus <code>fs.createReadStream</code>, <code>readline</code>, <code>stream.pipeline</code> and <code>child_process.spawn</code>. Go's versions are <code>os.ReadFile</code> versus <code>os.Open</code> + <code>bufio.Scanner</code>, <code>io.Copy</code> and <code>exec.Command</code>. The big difference: Go code just waits for each read. You write a plain loop, and when you want things to happen at once, you use goroutines, not callbacks or <code>await</code> on every read.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: streaming a huge file in constant memory</h2>
+  <div class="anim" data-anim="bufio-pipeline" aria-label="Animation of a large log file streamed through a bufio buffer and scanner into running totals while memory stays flat"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>A nightly export job that kept running out of memory</h3>
+    <p>A job made a nightly CSV of link clicks for the finance team. It loaded the day's access logs with <code>os.ReadFile</code>, split them into lines, built a big slice of records, then wrote the CSV with <code>os.WriteFile</code>. As traffic grew, the 512 MB container was killed for using too much memory. Once it died halfway through writing, leaving a cut-off CSV that finance imported anyway.</p>
+    <ul>
+      <li>Logs are now streamed: <code>gzip.NewReader</code> over <code>bufio.NewReader</code> over the file, read line by line into running totals. Memory dropped from more than 2 GB to about 30 MB.</li>
+      <li>The CSV goes through <code>encoding/csv</code> into a buffered writer on a temp file, which is synced and renamed into place. Readers see the old file or the complete new one, never half of one.</li>
+      <li>A SHA-256 hash is worked out at the same time, with <code>io.MultiWriter</code>, and published next to the file so it can be checked.</li>
+      <li>Compressing the archive runs <code>exec.CommandContext(ctx, "zstd", …)</code> with a timeout, arguments as a slice (no shell), and stderr saved into the job's logs if it fails.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Streaming a large log</h3>
+  <figure class="code" data-src="51-files-os/logstats/main.go"><pre><code class="language-go">// Streaming a log file line by line: memory stays flat no matter how big
+// the file is, because only one line is held at a time. The &#34;file&#34; here is
+// generated, so the example is self-contained; os.Open gives the same
+// io.Reader for a real one.
+package main
+
+import (
+	&#34;bufio&#34;
+	&#34;cmp&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;maps&#34;
+	&#34;os&#34;
+	&#34;slices&#34;
+	&#34;strconv&#34;
+	&#34;strings&#34;
+)
+
+type stats struct {
+	lines, bad int
+	byStatus   map[int]int
+	byPath     map[string]int
+	bytes      int64
+}
+
+// scan reads access-log lines: METHOD PATH STATUS BYTES.
+func scan(r io.Reader) (stats, error) {
+	s := stats{byStatus: map[int]int{}, byPath: map[string]int{}}
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024) // allow lines up to 1 MB
+	for sc.Scan() {
+		s.lines++
+		f := strings.Fields(sc.Text())
+		if len(f) != 4 {
+			s.bad++
+			continue
+		}
+		status, err1 := strconv.Atoi(f[2])
+		n, err2 := strconv.ParseInt(f[3], 10, 64)
+		if err1 != nil || err2 != nil {
+			s.bad++
+			continue
+		}
+		s.byStatus[status]++
+		s.byPath[f[1]]++
+		s.bytes += n
+	}
+	return s, sc.Err() // always check: a read error or too-long line ends Scan early
+}
+
+// generate writes n log lines into w (a pipe), from a goroutine, so the
+// log is streamed and never held in memory as a whole.
+func generate(w *io.PipeWriter, n int) {
+	paths := []string{&#34;/api/links&#34;, &#34;/Abc2345&#34;, &#34;/healthz&#34;, &#34;/Def3456&#34;}
+	bw := bufio.NewWriter(w) // buffer small writes into big ones
+	for i := range n {
+		status := []int{200, 302, 302, 404, 201, 302}[i%6]
+		if i%1000 == 999 {
+			fmt.Fprintln(bw, &#34;garbled line&#34;)
+			continue
+		}
+		fmt.Fprintf(bw, &#34;GET %s %d %d\n&#34;, paths[i%4], status, 100+i%400)
+	}
+	w.CloseWithError(bw.Flush())
+}
+
+func main() {
+	pr, pw := io.Pipe()
+	go generate(pw, 250_000)
+
+	s, err := scan(pr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, &#34;scan:&#34;, err)
+		os.Exit(1)
+	}
+	fmt.Printf(&#34;lines: %d (unparseable: %d), bytes served: %d\n&#34;, s.lines, s.bad, s.bytes)
+	for _, st := range slices.Sorted(maps.Keys(s.byStatus)) {
+		fmt.Printf(&#34;  status %d: %d\n&#34;, st, s.byStatus[st])
+	}
+	top := slices.SortedFunc(maps.Keys(s.byPath), func(a, b string) int {
+		return cmp.Or(cmp.Compare(s.byPath[b], s.byPath[a]), cmp.Compare(a, b))
+	})
+	fmt.Println(&#34;top path:&#34;, top[0], s.byPath[top[0]])
+
+	// What happens with a line longer than the scanner&#39;s buffer:
+	long := strings.NewReader(&#34;ok\n&#34; + strings.Repeat(&#34;x&#34;, 2*1024*1024) + &#34;\nnever reached\n&#34;)
+	_, err = scan(long)
+	fmt.Println(&#34;2 MB line:&#34;, err)
+}
+</code></pre><pre class="output" data-run="51-files-os/logstats">lines: 250000 (unparseable: 250), bytes served: 74775250
+  status 200: 41667
+  status 201: 41666
+  status 302: 124834
+  status 404: 41583
+top path: /Abc2345 62500
+2 MB line: bufio.Scanner: token too long</pre></figure>
+  <p>250,000 lines (about 5 MB) went through one 64 KB buffer. The last line shows why <code>sc.Err()</code> matters: a line longer than the scanner's limit stops the loop, and without the check it looks exactly like the end of the file. For records that can be huge, use <code>bufio.Reader.ReadString</code> or a streaming decoder.</p>
+
+  <h3>Replacing a file in one step</h3>
+  <figure class="code" data-src="51-files-os/atomicwrite/main.go"><pre><code class="language-go">// Writing a file so readers never see half of it: write a temp file in the
+// same directory, flush it to disk, then rename it over the target. rename
+// within one filesystem is atomic: readers see the old file or the new
+// one, never a mix. Config files, caches and state files need this.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;os&#34;
+	&#34;path/filepath&#34;
+	&#34;strings&#34;
+)
+
+// WriteFileAtomic replaces path with data, or leaves it untouched on error.
+func WriteFileAtomic(path string, data io.Reader, perm os.FileMode) (err error) {
+	dir, name := filepath.Split(path)
+	tmp, err := os.CreateTemp(dir, &#34;.&#34;+name+&#34;.tmp-*&#34;) // same dir → same filesystem
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			tmp.Close()
+			os.Remove(tmp.Name()) // never leave temp files behind
+		}
+	}()
+	if _, err = io.Copy(tmp, data); err != nil {
+		return fmt.Errorf(&#34;write: %w&#34;, err)
+	}
+	if err = tmp.Chmod(perm); err != nil {
+		return err
+	}
+	if err = tmp.Sync(); err != nil { // data on disk before the rename
+		return fmt.Errorf(&#34;sync: %w&#34;, err)
+	}
+	if err = tmp.Close(); err != nil { // Close can report write errors too
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+// failingReader simulates a crash or full disk halfway through.
+type failingReader struct{ r io.Reader }
+
+func (f failingReader) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if err == io.EOF {
+		return n, errors.New(&#34;disk full&#34;)
+	}
+	return n, err
+}
+
+func main() {
+	dir, err := os.MkdirTemp(&#34;&#34;, &#34;atomic-demo-&#34;)
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, &#34;config.json&#34;)
+
+	show := func(label string) {
+		b, _ := os.ReadFile(path)
+		fi, _ := os.Stat(path)
+		entries, _ := os.ReadDir(dir)
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		fmt.Printf(&#34;%-30s content=%s mode=%v files=%v\n&#34;, label, b, fi.Mode().Perm(), names)
+	}
+
+	must(WriteFileAtomic(path, strings.NewReader(`{&#34;v&#34;:1}`), 0o600))
+	show(&#34;after first write:&#34;)
+
+	must(WriteFileAtomic(path, strings.NewReader(`{&#34;v&#34;:2}`), 0o600))
+	show(&#34;after replacing:&#34;)
+
+	err = WriteFileAtomic(path, failingReader{strings.NewReader(`{&#34;v&#34;:3, &#34;half`)}, 0o600)
+	fmt.Println(&#34;failed write returned:&#34;, err)
+	show(&#34;after the failed write:&#34;)
+
+	// The naive way: os.WriteFile truncates first, so a failure (or a crash,
+	// or a concurrent reader) sees an empty or partial file.
+	f, _ := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o600)
+	f.WriteString(`{&#34;v&#34;:4, &#34;ha`) // crash here...
+	f.Close()
+	show(&#34;naive write interrupted:&#34;)
+
+	_, err = os.ReadFile(filepath.Join(dir, &#34;missing.json&#34;))
+	fmt.Println(&#34;missing file is fs.ErrNotExist:&#34;, errors.Is(err, os.ErrNotExist))
+}
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+</code></pre><pre class="output" data-run="51-files-os/atomicwrite">after first write:             content={&#34;v&#34;:1} mode=-rw------- files=[config.json]
+after replacing:               content={&#34;v&#34;:2} mode=-rw------- files=[config.json]
+failed write returned: write: disk full
+after the failed write:        content={&#34;v&#34;:2} mode=-rw------- files=[config.json]
+naive write interrupted:       content={&#34;v&#34;:4, &#34;ha mode=-rw------- files=[config.json]
+missing file is fs.ErrNotExist: true</pre></figure>
+  <p>The failed write left <code>{"v":2}</code> untouched, and no temp file behind. The simple "empty it and write" approach left a broken file. To survive a power cut (not just a crash), also <code>Sync</code> the folder after the rename on Linux.</p>
+
+  <h3>Walking any file system: fs.FS, embed, os.Root</h3>
+  <figure class="code" data-src="51-files-os/walkfs/walkfs.go"><pre><code class="language-go">// Package walkfs indexes the Markdown pages of a docs site. It takes an
+// fs.FS instead of a directory path, so the same code reads a real folder
+// (os.DirFS), files embedded in the binary (embed.FS), a zip archive, or an
+// in-memory map in tests (fstest.MapFS).
+package walkfs
+
+import (
+	&#34;bufio&#34;
+	&#34;io/fs&#34;
+	&#34;path&#34;
+	&#34;strings&#34;
+)
+
+type Page struct {
+	Path  string
+	Title string
+	Words int // body words, not counting the title
+}
+
+// Index returns every published .md page, in lexical path order (WalkDir&#39;s
+// order). It skips hidden directories like .git and pages marked as drafts.
+func Index(fsys fs.FS) ([]Page, error) {
+	var pages []Page
+	err := fs.WalkDir(fsys, &#34;.&#34;, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err // a directory we couldn&#39;t read
+		}
+		if d.IsDir() {
+			if p != &#34;.&#34; &amp;&amp; strings.HasPrefix(d.Name(), &#34;.&#34;) {
+				return fs.SkipDir // don&#39;t descend into .git, .cache, …
+			}
+			return nil
+		}
+		if path.Ext(p) != &#34;.md&#34; {
+			return nil
+		}
+		page, publish, err := readPage(fsys, p)
+		if err != nil {
+			return err
+		}
+		if publish {
+			pages = append(pages, page)
+		}
+		return nil
+	})
+	return pages, err
+}
+
+func readPage(fsys fs.FS, p string) (Page, bool, error) {
+	f, err := fsys.Open(p)
+	if err != nil {
+		return Page{}, false, err
+	}
+	defer f.Close()
+	page := Page{Path: p, Title: &#34;(untitled)&#34;}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := sc.Text()
+		if line == &#34;draft: true&#34; {
+			return Page{}, false, nil
+		}
+		if title, ok := strings.CutPrefix(line, &#34;# &#34;); ok &amp;&amp; page.Title == &#34;(untitled)&#34; {
+			page.Title = title
+			continue
+		}
+		page.Words += len(strings.Fields(line))
+	}
+	return page, true, sc.Err()
+}
+</code></pre></figure>
+  <figure class="code" data-src="51-files-os/walkfs/walkfs_test.go"><pre><code class="language-go">package walkfs
+
+import (
+	&#34;embed&#34;
+	&#34;errors&#34;
+	&#34;io/fs&#34;
+	&#34;os&#34;
+	&#34;path/filepath&#34;
+	&#34;testing&#34;
+	&#34;testing/fstest&#34;
+)
+
+// An in-memory file system: no disk, no cleanup, fully controlled.
+var memFS = fstest.MapFS{
+	&#34;index.md&#34;:        {Data: []byte(&#34;# Home\n\nWelcome to the docs.\n&#34;)},
+	&#34;guide/intro.md&#34;:  {Data: []byte(&#34;# Intro\n\nThree words here.\n&#34;)},
+	&#34;guide/draft.md&#34;:  {Data: []byte(&#34;draft: true\n# WIP\n&#34;)},
+	&#34;guide/notes.txt&#34;: {Data: []byte(&#34;not markdown&#34;)},
+	&#34;.git/config.md&#34;:  {Data: []byte(&#34;# should be skipped&#34;)},
+	&#34;guide/empty.md&#34;:  {Data: []byte(&#34;no title line at all\n&#34;)},
+}
+
+func TestIndexMapFS(t *testing.T) {
+	pages, err := Index(memFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Page{
+		{Path: &#34;guide/empty.md&#34;, Title: &#34;(untitled)&#34;, Words: 5},
+		{Path: &#34;guide/intro.md&#34;, Title: &#34;Intro&#34;, Words: 3},
+		{Path: &#34;index.md&#34;, Title: &#34;Home&#34;, Words: 4},
+	}
+	if len(pages) != len(want) {
+		t.Fatalf(&#34;got %d pages %+v, want %d&#34;, len(pages), pages, len(want))
+	}
+	for i := range want {
+		if pages[i] != want[i] {
+			t.Errorf(&#34;page %d = %+v, want %+v&#34;, i, pages[i], want[i])
+		}
+	}
+}
+
+//go:embed testdata/site
+var siteFS embed.FS
+
+// The same function works on files compiled into the binary...
+func TestIndexEmbedFS(t *testing.T) {
+	sub, err := fs.Sub(siteFS, &#34;testdata/site&#34;)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages, err := Index(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pages) != 2 || pages[0].Title != &#34;Deploying&#34; || pages[1].Title != &#34;Getting started&#34; {
+		t.Fatalf(&#34;got %+v&#34;, pages)
+	}
+	t.Logf(&#34;embedded: %+v&#34;, pages)
+}
+
+// ...and on a real directory.
+func TestIndexDirFS(t *testing.T) {
+	pages, err := Index(os.DirFS(&#34;testdata/site&#34;))
+	if err != nil || len(pages) != 2 {
+		t.Fatalf(&#34;got %+v, %v&#34;, pages, err)
+	}
+}
+
+// fstest.TestFS checks that a file system implementation behaves correctly.
+func TestMapFSIsValid(t *testing.T) {
+	if err := fstest.TestFS(memFS, &#34;index.md&#34;, &#34;guide/intro.md&#34;); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// os.Root (Go 1.24) confines file access to one directory: a user-supplied
+// name like &#34;../../etc/passwd&#34; cannot escape it.
+func TestRootBlocksTraversal(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, &#34;ok.txt&#34;), []byte(&#34;fine&#34;), 0o600)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if _, err := root.Open(&#34;ok.txt&#34;); err != nil {
+		t.Fatalf(&#34;inside the root: %v&#34;, err)
+	}
+	_, err = root.Open(&#34;../../etc/passwd&#34;)
+	if err == nil {
+		t.Fatal(&#34;escaped the root&#34;)
+	}
+	t.Logf(&#34;escape attempt: %v&#34;, errors.Unwrap(err))
+}
+</code></pre><pre class="output" data-test="51-files-os/walkfs">=== RUN   TestIndexMapFS
+--- PASS: TestIndexMapFS
+=== RUN   TestIndexEmbedFS
+    walkfs_test.go:59: embedded: [{Path:docs/deploy.md Title:Deploying Words:8} {Path:index.md Title:Getting started Words:7}]
+--- PASS: TestIndexEmbedFS
+=== RUN   TestIndexDirFS
+--- PASS: TestIndexDirFS
+=== RUN   TestMapFSIsValid
+--- PASS: TestMapFSIsValid
+=== RUN   TestRootBlocksTraversal
+    walkfs_test.go:94: escape attempt: path escapes from parent
+--- PASS: TestRootBlocksTraversal
+PASS
+ok  	goguide/51-files-os/walkfs</pre></figure>
+  <p>One function, three sources: a map in memory, files embedded in the test program, and a real folder. Replacing <code>fs.SkipDir</code> with <code>return nil</code> makes <code>TestIndexMapFS</code> fail, because the <code>.git</code> page gets indexed.</p>
+
+  <h3>Running other programs</h3>
+  <figure class="code" data-src="51-files-os/execpipe/main.go"><pre><code class="language-go">// Running other programs with os/exec: feeding stdin, capturing output,
+// reading exit codes, timeouts, and piping one process into another.
+// To stay portable, the &#34;other program&#34; is this binary itself, re-run in
+// child mode (CHILD=upper|count|fail|sleep), the same trick Go&#39;s own tests use.
+package main
+
+import (
+	&#34;bufio&#34;
+	&#34;bytes&#34;
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;os&#34;
+	&#34;os/exec&#34;
+	&#34;strings&#34;
+	&#34;time&#34;
+)
+
+func child(mode string) {
+	switch mode {
+	case &#34;upper&#34;: // like tr a-z A-Z
+		io.Copy(os.Stdout, upperReader{os.Stdin})
+	case &#34;count&#34;: // like wc -l
+		n := 0
+		for sc := bufio.NewScanner(os.Stdin); sc.Scan(); n++ {
+		}
+		fmt.Println(n, &#34;lines&#34;)
+	case &#34;fail&#34;:
+		fmt.Fprintln(os.Stderr, &#34;config file not found&#34;)
+		os.Exit(3)
+	case &#34;sleep&#34;:
+		time.Sleep(time.Minute)
+	}
+	os.Exit(0)
+}
+
+type upperReader struct{ r io.Reader }
+
+func (u upperReader) Read(p []byte) (int, error) {
+	n, err := u.r.Read(p)
+	copy(p, bytes.ToUpper(p[:n]))
+	return n, err
+}
+
+func self(ctx context.Context, mode string) *exec.Cmd {
+	exe, _ := os.Executable()
+	cmd := exec.CommandContext(ctx, exe) // never build commands via a shell string
+	cmd.Env = append(os.Environ(), &#34;CHILD=&#34;+mode)
+	return cmd
+}
+
+func main() {
+	if mode := os.Getenv(&#34;CHILD&#34;); mode != &#34;&#34; {
+		child(mode)
+	}
+	ctx := context.Background()
+
+	// 1. stdin in, stdout out.
+	cmd := self(ctx, &#34;upper&#34;)
+	cmd.Stdin = strings.NewReader(&#34;hello from the parent\n&#34;)
+	out, err := cmd.Output()
+	fmt.Printf(&#34;1. output: %q err: %v\n&#34;, out, err)
+
+	// 2. A failing command: exit code and stderr.
+	cmd = self(ctx, &#34;fail&#34;)
+	var stderr bytes.Buffer
+	cmd.Stderr = &amp;stderr
+	err = cmd.Run()
+	var exitErr *exec.ExitError
+	if errors.As(err, &amp;exitErr) {
+		fmt.Printf(&#34;2. exit code %d, stderr: %q\n&#34;, exitErr.ExitCode(), stderr.String())
+	}
+
+	// 3. A timeout: the context kills the process.
+	tctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = self(tctx, &#34;sleep&#34;).Run()
+	fmt.Printf(&#34;3. killed after timeout: %v (ctx: %v, took &lt; 5s: %v)\n&#34;, err, tctx.Err(), time.Since(start) &lt; 5*time.Second)
+
+	// 4. A pipeline: upper | count, connected process to process.
+	up, count := self(ctx, &#34;upper&#34;), self(ctx, &#34;count&#34;)
+	up.Stdin = strings.NewReader(&#34;a\nb\nc\n&#34;)
+	pipe, _ := up.StdoutPipe()
+	count.Stdin = pipe
+	var res bytes.Buffer
+	count.Stdout = &amp;res
+	must(count.Start())
+	must(up.Run()) // Run = Start + Wait; Wait closes the pipe when up exits
+	must(count.Wait())
+	fmt.Printf(&#34;4. pipeline result: %q\n&#34;, res.String())
+
+	// 5. A program that isn&#39;t installed.
+	_, err = exec.LookPath(&#34;definitely-not-installed-tool&#34;)
+	fmt.Println(&#34;5. missing tool is exec.ErrNotFound:&#34;, errors.Is(err, exec.ErrNotFound))
+}
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+</code></pre><pre class="output" data-run="51-files-os/execpipe">1. output: &#34;HELLO FROM THE PARENT\n&#34; err: &lt;nil&gt;
+2. exit code 3, stderr: &#34;config file not found\n&#34;
+3. killed after timeout: signal: killed (ctx: context deadline exceeded, took &lt; 5s: true)
+4. pipeline result: &#34;3 lines\n&#34;
+5. missing tool is exec.ErrNotFound: true</pre></figure>
+  <p>"signal: killed" is how Unix words it. On Windows, the process is ended with a different message, but <code>tctx.Err()</code> is the same everywhere. So check the context, not the text.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Ignoring sc.Err() and Close errors</strong><p><code>Scanner</code> stops on an error exactly as it does at the end of a file. And writes may only fail at <code>Close</code> or <code>Sync</code>. Check both, or you'll quietly process half a file or lose writes.</p></div>
+  <div class="gotcha"><strong>defer Close in a loop</strong><p><code>for _, p := range paths { f, _ := os.Open(p); defer f.Close() }</code> keeps every file open until the function returns, and runs out of file handles. Move the loop body into a function, or close each file yourself.</p></div>
+  <div class="gotcha"><strong>Shell strings</strong><p><code>exec.Command("sh", "-c", "convert "+userFile)</code> is command injection. Pass arguments as separate strings: <code>exec.Command("convert", userFile)</code>. Check them too, because a filename like <code>-rf</code> is read as a flag (put <code>--</code> before it).</p></div>
+  <div class="gotcha"><strong>filepath.Join doesn't keep you inside a folder</strong><p><code>filepath.Join(uploadDir, name)</code> with <code>name = "../../etc/passwd"</code> gets out of the folder. For names from users, use <code>os.Root</code> (Go 1.24), or check with <code>filepath.IsLocal</code>.</p></div>
+  <div class="gotcha"><strong>Renaming across disks</strong><p><code>os.Rename</code> is only atomic (or even possible) within one file system. Create the temp file in the destination folder, not in <code>os.TempDir()</code>.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Shop owners keep catalogs in spreadsheets. <code>dukaanctl products import</code> loads one, and <code>products export</code> writes the catalog back out. The import streams with a size limit and names the line of any mistake; the export never leaves a half-written file behind.</p>
+  <ol class="build-files">
+    <li>Add <code>catalog/csvio.go</code>. <code>ReadCSV</code> hands each product over as soon as its line is read. Its <code>limitReader</code> turns "too much data" into an error, where <code>io.LimitReader</code> would quietly stop and make a cut-off catalog look complete. <code>ExportFile</code> writes a temp file and renames it into place:
+      <figure class="code" data-src="shop/part-09/catalog/csvio.go"><pre><code class="language-go">package catalog
+
+import (
+	&#34;encoding/csv&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;iter&#34;
+	&#34;os&#34;
+	&#34;path/filepath&#34;
+	&#34;slices&#34;
+	&#34;strconv&#34;
+
+	&#34;github.com/you/dukaan/internal/sku&#34;
+	&#34;github.com/you/dukaan/money&#34;
+)
+
+// ErrTooBig means a file was bigger than the limit it was read with.
+var ErrTooBig = errors.New(&#34;file is bigger than the limit&#34;)
+
+// ReadCSV streams a catalog file: fn gets each product as soon as its
+// line is read, so a 10 MB file never sits in memory at once. It reads
+// at most limit bytes (a negative limit means no limit), and stops at
+// the first mistake with an error naming its line. It returns how many
+// products fn accepted.
+func ReadCSV(r io.Reader, limit int64, fn func(Product) error) (int, error) {
+	if limit &gt;= 0 {
+		r = &amp;limitReader{r: r, left: limit}
+	}
+	cr := csv.NewReader(r) // csv reads through a bufio.Reader: one small buffer, refilled
+	cr.FieldsPerRecord = len(csvHeader)
+	cr.ReuseRecord = true // one slice for every line, not a new one each time
+	header, err := cr.Read()
+	if err != nil {
+		return 0, fmt.Errorf(&#34;line 1: %w&#34;, err)
+	}
+	if !slices.Equal(header, csvHeader) {
+		return 0, errors.New(&#34;line 1: header must be sku,name,category,price,stock&#34;)
+	}
+	n := 0
+	for {
+		rec, err := cr.Read()
+		if err == io.EOF {
+			return n, nil
+		}
+		if errors.Is(err, ErrTooBig) {
+			return n, err
+		}
+		if pe, ok := errors.AsType[*csv.ParseError](err); ok {
+			return n, fmt.Errorf(&#34;line %d: %w&#34;, pe.StartLine, pe.Err)
+		}
+		if err != nil {
+			return n, err
+		}
+		line, _ := cr.FieldPos(0) // the real line, even after a quoted field with a newline in it
+		p, err := parseRecord(rec)
+		if err != nil {
+			return n, fmt.Errorf(&#34;line %d: %w&#34;, line, err)
+		}
+		if err := fn(p); err != nil {
+			return n, fmt.Errorf(&#34;line %d: %w&#34;, line, err)
+		}
+		n++
+	}
+}
+
+func parseRecord(rec []string) (Product, error) {
+	code, err := sku.Normalize(rec[0])
+	if err != nil {
+		return Product{}, err
+	}
+	price, err := money.Parse(rec[3])
+	if err != nil {
+		return Product{}, err
+	}
+	stock, err := strconv.Atoi(rec[4])
+	if err != nil || stock &lt; 0 {
+		return Product{}, fmt.Errorf(&#34;bad stock %q&#34;, rec[4])
+	}
+	return Product{SKU: code, Name: rec[1], Category: rec[2], Price: price, Stock: stock}, nil
+}
+
+// limitReader is io.LimitReader, except that going past the limit is an
+// error (ErrTooBig) rather than a quiet end of file that would look like
+// a complete, shorter catalog.
+type limitReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (l *limitReader) Read(p []byte) (int, error) {
+	if l.left &lt; 0 {
+		return 0, ErrTooBig
+	}
+	if int64(len(p)) &gt; l.left+1 {
+		p = p[:l.left+1] // one byte more than allowed tells &#34;too big&#34; from &#34;exactly the limit&#34;
+	}
+	n, err := l.r.Read(p)
+	l.left -= int64(n)
+	if l.left &lt; 0 {
+		return n, ErrTooBig
+	}
+	return n, err
+}
+
+// WriteCSV writes products in the format ReadCSV reads. products is a
+// sequence of (product, error) pairs, so a store failing halfway through
+// stops the export with its error.
+func WriteCSV(w io.Writer, products iter.Seq2[Product, error]) error {
+	cw := csv.NewWriter(w) // buffered: call Flush, then check Error
+	cw.Write(csvHeader)
+	for p, err := range products {
+		if err != nil {
+			return err
+		}
+		cw.Write([]string{p.SKU, p.Name, p.Category, plain(p.Price), strconv.Itoa(p.Stock)})
+	}
+	cw.Flush()
+	return cw.Error()
+}
+
+// plain writes a price the way the file has it: &#34;199.50&#34;, no ₹ sign.
+func plain(p money.Paise) string {
+	return fmt.Sprintf(&#34;%d.%02d&#34;, p/100, p%100)
+}
+
+// ExportFile writes the products to path all at once, or not at all. It
+// writes a temporary file in the same folder, then renames it over path.
+// A rename within one folder is atomic: anyone reading path sees the old
+// file or the new one, never half of one. On any error the old file is
+// left alone and the temporary file is removed.
+func ExportFile(path string, products iter.Seq2[Product, error]) (err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), &#34;.&#34;+filepath.Base(path)+&#34;.tmp-*&#34;)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			tmp.Close()
+			os.Remove(tmp.Name())
+		}
+	}()
+	if err := WriteCSV(tmp, products); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil { // on disk before the rename makes it visible
+		return err
+	}
+	if err := tmp.Close(); err != nil { // a write error can show up only here
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+</code></pre></figure></li>
+    <li><code>ParseCSV</code> (Topic 30) now reads through <code>ReadCSV</code>, so the two can't disagree about the format. Replace <code>catalog/csv.go</code>:
+      <figure class="code" data-src="shop/part-09/catalog/csv.go"><pre><code class="language-go">package catalog
+
+import &#34;io&#34;
+
+var csvHeader = []string{&#34;sku&#34;, &#34;name&#34;, &#34;category&#34;, &#34;price&#34;, &#34;stock&#34;}
+
+// ParseCSV reads a whole catalog file into memory. Errors name the line
+// with the mistake. For big files, ReadCSV streams instead.
+func ParseCSV(r io.Reader) ([]Product, error) {
+	var out []Product
+	if _, err := ReadCSV(r, -1, func(p Product) error {
+		out = append(out, p)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+</code></pre></figure></li>
+    <li>Add <code>catalog/csvio_test.go</code> and run it. The atomic export test makes the store fail halfway, then checks the old file is untouched and no temp file is left:
+      <figure class="code" data-src="shop/part-09/catalog/csvio_test.go"><pre><code class="language-go">package catalog
+
+import (
+	&#34;bytes&#34;
+	&#34;errors&#34;
+	&#34;iter&#34;
+	&#34;os&#34;
+	&#34;path/filepath&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+const goodCSV = &#34;sku,name,category,price,stock\nTEA-01,Assam tea 250g,Tea,250.00,40\nMUG-02,\&#34;Steel mug, large\&#34;,Kitchen,199.50,12\n&#34;
+
+func TestImportReportsLine(t *testing.T) {
+	bad := &#34;sku,name,category,price,stock\nTEA-01,Assam tea,Tea,250.00,40\nMUG-02,Steel mug,Kitchen,lots,12\n&#34;
+	var seen []string
+	n, err := ReadCSV(strings.NewReader(bad), 1&lt;&lt;20, func(p Product) error {
+		seen = append(seen, p.SKU)
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), &#34;line 3&#34;) {
+		t.Fatalf(&#34;err = %v, want one naming line 3&#34;, err)
+	}
+	// Streaming: the good line before the mistake was already handed over.
+	if n != 1 || len(seen) != 1 {
+		t.Errorf(&#34;n = %d, seen %v; want the 1 good product&#34;, n, seen)
+	}
+}
+
+func TestImportTooBig(t *testing.T) {
+	big := &#34;sku,name,category,price,stock\n&#34; + strings.Repeat(&#34;TEA-01,Assam tea,Tea,250.00,40\n&#34;, 1000) // about 31 KB
+	_, err := ReadCSV(strings.NewReader(big), 1000, func(Product) error { return nil })
+	if !errors.Is(err, ErrTooBig) {
+		t.Errorf(&#34;err = %v, want ErrTooBig&#34;, err)
+	}
+	if _, err := ReadCSV(strings.NewReader(goodCSV), int64(len(goodCSV)), func(Product) error { return nil }); err != nil {
+		t.Errorf(&#34;a file exactly at the limit: %v&#34;, err)
+	}
+}
+
+func TestExportRoundTrip(t *testing.T) {
+	var in []Product
+	if _, err := ReadCSV(strings.NewReader(goodCSV), 1&lt;&lt;20, func(p Product) error { in = append(in, p); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := WriteCSV(&amp;buf, all(in, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != goodCSV {
+		t.Errorf(&#34;export =\n%s\nwant the file we imported:\n%s&#34;, buf.String(), goodCSV)
+	}
+}
+
+func TestExportAtomic(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, &#34;catalog.csv&#34;)
+	os.WriteFile(path, []byte(&#34;the old export\n&#34;), 0o644)
+
+	// The store fails halfway through the listing.
+	in := []Product{{SKU: &#34;TEA-01&#34;, Name: &#34;Assam tea&#34;, Category: &#34;Tea&#34;, Price: 25000, Stock: 40}}
+	err := ExportFile(path, all(in, errors.New(&#34;database went away&#34;)))
+	if err == nil {
+		t.Fatal(&#34;want the store&#39;s error&#34;)
+	}
+	if b, _ := os.ReadFile(path); string(b) != &#34;the old export\n&#34; {
+		t.Errorf(&#34;file = %q: a failed export must leave the old file alone&#34;, b)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Errorf(&#34;%d files in the folder, want 1: the temporary file must be removed&#34;, len(entries))
+	}
+
+	if err := ExportFile(path, all(in, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !strings.HasPrefix(string(b), &#34;sku,name,category,price,stock\nTEA-01,&#34;) {
+		t.Errorf(&#34;file = %q&#34;, b)
+	}
+}
+
+// all yields the products, then fail if it isn&#39;t nil.
+func all(ps []Product, fail error) iter.Seq2[Product, error] {
+	return func(yield func(Product, error) bool) {
+		for _, p := range ps {
+			if !yield(p, nil) {
+				return
+			}
+		}
+		if fail != nil {
+			yield(Product{}, fail)
+		}
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-09/catalog" data-test-run="TestImportReportsLine|TestImportTooBig|TestExportRoundTrip|TestExportAtomic">=== RUN   TestImportReportsLine
+--- PASS: TestImportReportsLine
+=== RUN   TestImportTooBig
+--- PASS: TestImportTooBig
+=== RUN   TestExportRoundTrip
+--- PASS: TestExportRoundTrip
+=== RUN   TestExportAtomic
+--- PASS: TestExportAtomic
+PASS
+ok  	github.com/you/dukaan/catalog</pre></figure></li>
+    <li>Changing how the CSV is read is exactly when to fuzz again (Topic 32). On my machine 20 seconds ran about 1.6 million inputs and found nothing:
+      <figure class="code"><pre><code class="language-sh">$ go test -run &#x27;^$&#x27; -fuzz FuzzParseCSV -fuzztime 20s ./catalog</code></pre></figure></li>
+    <li>Add the commands in <code>cmd/dukaanctl/products.go</code>. Export walks the store page by page through an iterator, so a big catalog is never loaded at once; with no file name it writes to stdout, for piping:
+      <figure class="code" data-src="shop/part-09/cmd/dukaanctl/products.go"><pre><code class="language-go">package main
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;iter&#34;
+	&#34;os&#34;
+
+	&#34;github.com/spf13/cobra&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+)
+
+// maxImport is the biggest catalog file import reads: 10 MiB is about
+// 300,000 products, far more than one shop has.
+const maxImport = 10 &lt;&lt; 20
+
+func productsCmd(d *deps) *cobra.Command {
+	products := &amp;cobra.Command{Use: &#34;products&#34;, Short: &#34;Import and export the catalog&#34;, Args: noArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return usageError{errors.New(&#34;say what to do with products&#34;)}
+		}}
+	products.AddCommand(&amp;cobra.Command{
+		Use:   &#34;import FILE&#34;,
+		Short: &#34;Add or update products from a CSV file (- reads stdin)&#34;,
+		Args:  exactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var in io.Reader = d.stdin
+			if args[0] != &#34;-&#34; {
+				f, err := os.Open(args[0])
+				if err != nil {
+					return err
+				}
+				defer f.Close() // only read, so Close can&#39;t lose anything
+				in = f
+			}
+			store, closeStore, err := d.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer closeStore()
+			n, err := catalog.ReadCSV(in, maxImport, func(p catalog.Product) error {
+				return store.UpsertProduct(cmd.Context(), p)
+			})
+			if err != nil {
+				return fmt.Errorf(&#34;%s: %w (the %d products before it were imported)&#34;, args[0], err, n)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), &#34;imported %d products\n&#34;, n)
+			return nil
+		},
+	})
+	products.AddCommand(&amp;cobra.Command{
+		Use:   &#34;export [FILE]&#34;,
+		Short: &#34;Write every product as CSV, to FILE or to stdout&#34;,
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			store, closeStore, err := d.open(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer closeStore()
+			all := allProducts(cmd.Context(), store)
+			if len(args) == 0 {
+				return catalog.WriteCSV(cmd.OutOrStdout(), all)
+			}
+			return catalog.ExportFile(args[0], all)
+		},
+	})
+	return products
+}
+
+// allProducts walks the store page by page, so a big catalog is never
+// loaded at once.
+func allProducts(ctx context.Context, store ctlStore) iter.Seq2[catalog.Product, error] {
+	return func(yield func(catalog.Product, error) bool) {
+		for offset := 0; ; {
+			p, err := store.ListProducts(ctx, offset, 100)
+			if err != nil {
+				yield(catalog.Product{}, err)
+				return
+			}
+			for _, prod := range p.Items {
+				if !yield(prod, nil) {
+					return
+				}
+			}
+			offset += len(p.Items)
+			if len(p.Items) == 0 || offset &gt;= p.Total {
+				return
+			}
+		}
+	}
+}
+</code></pre></figure></li>
+    <li>Export needs to list products: add <code>ListProducts</code> to <code>ctlStore</code> in <code>cmd/dukaanctl/main.go</code>, and register the command in <code>newRootCmd</code> in <code>root.go</code>:
+      <figure class="code" data-in="shop/part-09/cmd/dukaanctl/main.go"><pre><code class="language-go">&quot;github.com/you/dukaan/page&quot;
+// ...
+	UpsertProduct(ctx context.Context, p catalog.Product) error
+	ListProducts(ctx context.Context, offset, limit int) (page.Page[catalog.Product], error) // Topic 51
+}
+</code></pre></figure>
+      <figure class="code" data-in="shop/part-09/cmd/dukaanctl/root.go"><pre><code class="language-go">	root.AddCommand(usersCmd(d), migrateCmd(d))
+	root.AddCommand(productsCmd(d)) // Topic 51
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaanctl/products_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-09/cmd/dukaanctl/products_test.go"><pre><code class="language-go">package main
+
+import (
+	&#34;context&#34;
+	&#34;os&#34;
+	&#34;path/filepath&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/memstore&#34;
+)
+
+func TestProductsImportExport(t *testing.T) {
+	store := memstore.New()
+	file := filepath.Join(t.TempDir(), &#34;new.csv&#34;)
+	os.WriteFile(file, []byte(&#34;sku,name,category,price,stock\ndal-06,Toor dal 1kg,Pantry,165.00,20\nTEA-01,Assam tea 250g,Tea,250.00,40\n&#34;), 0o644)
+
+	code, out, errOut := ctl(t, store, &#34;products&#34;, &#34;import&#34;, file)
+	if code != 0 || out != &#34;imported 2 products\n&#34; {
+		t.Fatalf(&#34;import = %d, stdout %q, stderr %q&#34;, code, out, errOut)
+	}
+	if p, err := store.GetProduct(context.Background(), &#34;DAL-06&#34;); err != nil || p.Price != 16500 {
+		t.Errorf(&#34;DAL-06 = %+v, %v&#34;, p, err)
+	}
+
+	code, out, _ = ctl(t, store, &#34;products&#34;, &#34;export&#34;) // no file: stdout, for piping
+	if code != 0 || !strings.HasPrefix(out, &#34;sku,name,category,price,stock\nDAL-06,Toor dal 1kg,Pantry,165.00,20\n&#34;) {
+		t.Errorf(&#34;export = %d, %q&#34;, code, out)
+	}
+
+	code, _, errOut = ctl(t, store, &#34;products&#34;, &#34;import&#34;, filepath.Join(t.TempDir(), &#34;missing.csv&#34;))
+	if code != 1 || !strings.Contains(errOut, &#34;no such file&#34;) {
+		t.Errorf(&#34;missing file = %d, stderr %q&#34;, code, errOut)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-09/cmd/dukaanctl" data-test-run="TestProductsImportExport">=== RUN   TestProductsImportExport
+--- PASS: TestProductsImportExport
+PASS
+ok  	github.com/you/dukaan/cmd/dukaanctl</pre></figure></li>
+    <li>From my run against Postgres:
+      <figure class="code"><pre><code class="language-sh">$ ./dukaanctl products import cmd/dukaan/catalog.csv
+imported 5 products
+$ ./dukaanctl products export backup.csv
+$ head -3 backup.csv
+sku,name,category,price,stock
+JAR-03,Mango pickle 500g,Pantry,180.00,25
+KETL-05,Electric kettle,Kitchen,1299.00,8</code></pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-09</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How do you read a large file line by line in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> open it with <code>os.Open</code>, wrap it in a <code>bufio.Scanner</code>, loop over <code>sc.Scan()</code>, then check <code>sc.Err()</code>.</p>
+    <p>Open it with <code>os.Open</code>, <code>defer f.Close()</code>, wrap it in <code>bufio.NewScanner(f)</code>, loop <code>for sc.Scan() { line := sc.Text() }</code>, and check <code>sc.Err()</code> afterwards. Memory stays at the buffer size. Lines over 64 KB need <code>sc.Buffer(buf, max)</code> or a <code>bufio.Reader</code>. Don't use <code>os.ReadFile</code> for files that can be large.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What are io.Reader and io.Writer, and why are they important?</summary><div class="answer">
+    <p><b>Short answer:</b> one-method interfaces for anything you can read from or write to; files, network, HTTP bodies and buffers all fit together through them.</p>
+    <p>One-method interfaces: <code>Read(p []byte) (n int, err error)</code> and <code>Write(p []byte) (n int, err error)</code>. Files, sockets, HTTP bodies, buffers, compressors, hashes and pipes all implement them, so code written against them works with any source or destination and composes: <code>io.Copy(gzip.NewWriter(file), resp.Body)</code>. It's also what makes streaming and testing easy (pass a <code>bytes.Buffer</code> or <code>strings.Reader</code>).</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you run an external command in Go and get its output?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>exec.CommandContext(ctx, "name", args...)</code>, then <code>Output()</code> or <code>CombinedOutput()</code>; a failure exit code comes back as <code>*exec.ExitError</code>.</p>
+    <p><code>out, err := exec.CommandContext(ctx, "git", "rev-parse", "HEAD").Output()</code>. Arguments are separate strings with no shell involved. On failure, <code>errors.As(err, &amp;exitErr)</code> with <code>*exec.ExitError</code> gives the exit code, and <code>exitErr.Stderr</code> has the stderr when using <code>Output</code>. Use a context with a timeout so a hung command can't hang your service.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you write a file so readers never see a partial version?</summary><div class="answer">
+    <p><b>Short answer:</b> write to a temp file in the same folder, <code>Sync</code> and <code>Close</code> it, then <code>os.Rename</code> it over the old one.</p>
+    <p>Write to a temp file in the same directory (<code>os.CreateTemp(dir, ...)</code>), set permissions, <code>Sync</code>, <code>Close</code> (checking errors), then <code>os.Rename</code> it over the target, which is atomic within a file system. On any error, remove the temp file. For durability against power loss, also fsync the directory. The naive <code>os.WriteFile</code> truncates first, so a crash leaves an empty or partial file.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is fs.FS and why would you use it?</summary><div class="answer">
+    <p><b>Short answer:</b> an interface for a read-only file system, so the same code works on a folder, embedded files, a zip, or an in-memory test.</p>
+    <p>An interface (Go 1.16) for read-only, slash-separated file trees: <code>Open(name) (fs.File, error)</code>, plus optional extensions such as ReadDir and ReadFile. Code written against it works with <code>os.DirFS</code>, <code>embed.FS</code> (files compiled into the binary, like templates, migrations and static assets), zip archives and <code>fstest.MapFS</code> for fast in-memory tests. <code>fs.WalkDir</code>, <code>fs.Glob</code>, <code>fs.Sub</code>, <code>http.FileServerFS</code> and <code>template.ParseFS</code> all accept it.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you prevent path traversal when serving or saving user-named files?</summary><div class="answer">
+    <p><b>Short answer:</b> use <code>os.Root</code> (Go 1.24) or <code>filepath.IsLocal</code>, or better, use your own IDs instead of the user's file names.</p>
+    <p>Never join untrusted names directly. Use <code>os.Root</code> (Go 1.24), which resolves names inside a directory and rejects escapes, including through symlinks. Or validate with <code>filepath.IsLocal</code> (Go 1.20), or serve through an <code>fs.FS</code> rooted at the directory (<code>fs.ValidPath</code> rejects <code>..</code>). Better still, store files under generated names and keep the user-supplied name only as metadata.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does embed do, and what is it good for?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>//go:embed</code> builds files into the program, for templates, static web files, migrations and test data.</p>
+    <p>The <code>//go:embed</code> directive compiles files into the binary at build time as a <code>string</code>, <code>[]byte</code> or <code>embed.FS</code>. It's ideal for static web assets, HTML templates, SQL migrations and default configs: the binary stays a single self-contained file (great with scratch images, Topic 46), and there's no "file not found" in production. The files are read-only and patterns are relative to the package directory.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you safely run untrusted or long-running child processes from a service?</summary><div class="answer">
+    <p><b>Short answer:</b> use a context timeout, arguments as a slice with no shell, limits on output size and resources, and capture stderr.</p>
+    <p>Use <code>exec.CommandContext</code> with a timeout and <code>cmd.WaitDelay</code> (so stuck pipes can't hang Wait), and pass arguments as a slice (no shell), validating them and using <code>--</code> before user values. Set an explicit minimal <code>cmd.Env</code> and working directory, limit captured output size, and run as a low-privilege user or in a sandbox or container with resource limits. Kill the whole process group on cancel if it spawns children (<code>SysProcAttr</code> on Unix), and log stderr on failure.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Your service leaks file descriptors ("too many open files"). How do you find and fix it?</summary><div class="answer">
+    <p><b>Short answer:</b> compare open file counts against <code>ulimit</code>, look for missing <code>Close</code> calls, response bodies left open and <code>defer</code> inside loops, and fix them.</p>
+    <p>Check the count (<code>ls /proc/PID/fd | wc -l</code>, <code>lsof -p</code>) to see what kind of descriptor: files, sockets or pipes. Common causes are an HTTP <code>resp.Body</code> not closed, files opened in a loop with deferred Close, <code>exec</code> pipes not waited on, and new <code>http.Client</code>s or Transports per request. Fix the lifecycle (close in the same function, reuse clients), add a metric for open fds, and raise ulimits only after fixing the leak.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>When would you use io.Pipe?</summary><div class="answer">
+    <p><b>Short answer:</b> to connect code that writes (like a gzip or JSON encoder) to code that reads (like an HTTP upload) without holding everything in memory.</p>
+    <p>When one API wants to write and another wants to read, without buffering everything in memory. For example, streaming a generated CSV through gzip straight into an HTTP upload: a goroutine writes into the <code>PipeWriter</code> while <code>http.Post</code> reads the <code>PipeReader</code>. It's synchronous (each write blocks until read), so always run one side in a goroutine and finish with <code>CloseWithError</code> to propagate failures to the reader.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Small files use <code>os.ReadFile</code>. Big ones stream with <code>bufio</code>. Always check <code>sc.Err()</code>, and the error from <code>Close</code> on files you write.</li>
+    <li><code>io.Reader</code> and <code>io.Writer</code> fit together: Copy, Tee, MultiWriter, LimitReader, Pipe, gzip.</li>
+    <li>Replace files in one step: a temp file in the same folder, Sync, Close, Rename.</li>
+    <li>Accept <code>fs.FS</code>: one function for disk, embedded files and in-memory tests. Use <code>os.Root</code> for names from users.</li>
+    <li><code>exec.CommandContext</code> with arguments as a slice, never a shell string. Read exit codes through <code>*exec.ExitError</code>.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

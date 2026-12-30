@@ -1,0 +1,53 @@
+# The whole shop on one machine: docker compose up --build
+# Then: curl localhost:8080/v1/products   and   curl localhost:9090/metrics
+services:
+  app:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:9090:9090"
+    environment:
+      DUKAAN_DATABASE_URL: postgres://dukaan:dukaan@postgres:5432/dukaan?sslmode=disable
+      DUKAAN_REDIS_URL: redis://redis:6379/0
+      DUKAAN_MEMORY_LIMIT: 200MiB
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Docker sends SIGTERM, waits this long, then kills. The shop's own
+    # shutdown timeout (20s) must fit inside it.
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 256M
+    restart: unless-stopped
+    # No healthcheck here: the distroless image has no shell or curl to run
+    # one. Kubernetes probes /healthz and /readyz over HTTP instead (Topic 52).
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: dukaan
+      POSTGRES_PASSWORD: dukaan # fine for a laptop; real passwords come from a secret store
+      POSTGRES_DB: dukaan
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dukaan -d dukaan"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:

@@ -1,0 +1,3379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Practice · Go Field Manual</title>
+<meta name="description" content="40 Go exercises with real tests, hints and worked solutions, from FizzBuzz to a worker pool. Tick them off as you solve them.">
+<link rel="stylesheet" href="assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="assets/js/nav-data.js"></script>
+<script defer src="assets/js/search-index.js"></script>
+<script defer src="assets/js/highlight.js"></script>
+<script defer src="assets/js/search.js"></script>
+<script defer src="assets/js/practice.js"></script>
+<script defer src="assets/js/core.js"></script>
+</head>
+<body data-page="practice">
+<main class="practice">
+  <header class="px-head">
+    <h1>Practice</h1>
+    <p class="lede">Reading code is not the same as writing it. These 40 exercises follow the topics in order, from FizzBuzz to a worker pool. Each one comes with a starter file and the real tests: write the function until <code>go test</code> passes. A hint and a worked solution are folded away under each exercise for when you're stuck.</p>
+    <div class="px-how">
+      <p>To start, open a terminal in the guide's folder:</p>
+      <pre class="ex-example">cd code/practice
+go test ./ex01-fizzbuzz/     # fails until you write FizzBuzz
+go test -v ./ex01-fizzbuzz/  # see each test case</pre>
+      <p>Edit the <code>.go</code> file in each exercise folder, never the <code>_test.go</code> file: those are the same tests the solutions pass. Tick <em>Solved</em> when yours does; ticks are saved in this browser.</p>
+    </div>
+  </header>
+  <div id="px-controls" class="px-controls" hidden></div>
+<section class="px-part" data-part="Part 1">
+  <h2>Part 1 — Basics</h2>
+  <article class="ex" id="ex01" data-topic="06-control-flow" data-part="Part 1" data-level="warm-up">
+    <header class="ex-head">
+      <span class="ex-n">01</span>
+      <h3>FizzBuzz</h3>
+      <span class="ex-level ex-level-warm-up">Warm-up</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 6: <a href="topics/06-control-flow.html">Control Flow: if, for, switch</a></p>
+    <p>Return the numbers 1 to <code>n</code> as strings, replacing multiples of 3 with <code>"Fizz"</code>, multiples of 5 with <code>"Buzz"</code> and multiples of both with <code>"FizzBuzz"</code>. <code>n</code> ≤ 0 gives an empty slice.</p>
+    <pre class="ex-example">FizzBuzz(5)  → ["1" "2" "Fizz" "4" "Buzz"]
+FizzBuzz(15) → [... "14" "FizzBuzz"]</pre>
+    <figure class="code" data-src="practice/ex01-fizzbuzz/fizzbuzz.go"><pre><code class="language-go">// Package fizzbuzz is exercise 01.
+package fizzbuzz
+
+// FizzBuzz returns the numbers 1 to n as strings, with multiples of 3
+// replaced by &#34;Fizz&#34;, multiples of 5 by &#34;Buzz&#34;, and multiples of both by
+// &#34;FizzBuzz&#34;. n &lt;= 0 gives an empty slice.
+func FizzBuzz(n int) []string {
+	panic(&#34;TODO: build the slice with a for loop and a switch&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex01-fizzbuzz/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex01-fizzbuzz/fizzbuzz_test.go"><pre><code class="language-go">package fizzbuzz
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func TestFizzBuzz15(t *testing.T) {
+	want := []string{&#34;1&#34;, &#34;2&#34;, &#34;Fizz&#34;, &#34;4&#34;, &#34;Buzz&#34;, &#34;Fizz&#34;, &#34;7&#34;, &#34;8&#34;, &#34;Fizz&#34;, &#34;Buzz&#34;, &#34;11&#34;, &#34;Fizz&#34;, &#34;13&#34;, &#34;14&#34;, &#34;FizzBuzz&#34;}
+	if got := FizzBuzz(15); !slices.Equal(got, want) {
+		t.Fatalf(&#34;FizzBuzz(15) = %q, want %q&#34;, got, want)
+	}
+}
+
+func TestFizzBuzzZero(t *testing.T) {
+	if got := FizzBuzz(0); len(got) != 0 {
+		t.Fatalf(&#34;FizzBuzz(0) = %q, want an empty slice&#34;, got)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Check <code>i%15</code> first, or <code>i%3</code> will catch 15 before you get there. <code>strconv.Itoa</code> turns the number into a string.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex01-fizzbuzz/fizzbuzz.go"><pre><code class="language-go">// Package fizzbuzz is exercise 01.
+package fizzbuzz
+
+import &#34;strconv&#34;
+
+// FizzBuzz returns the numbers 1 to n as strings, with multiples of 3
+// replaced by &#34;Fizz&#34;, multiples of 5 by &#34;Buzz&#34;, and multiples of both by
+// &#34;FizzBuzz&#34;. n &lt;= 0 gives an empty slice.
+func FizzBuzz(n int) []string {
+	out := make([]string, 0, max(n, 0))
+	for i := 1; i &lt;= n; i++ {
+		switch {
+		case i%15 == 0:
+			out = append(out, &#34;FizzBuzz&#34;)
+		case i%3 == 0:
+			out = append(out, &#34;Fizz&#34;)
+		case i%5 == 0:
+			out = append(out, &#34;Buzz&#34;)
+		default:
+			out = append(out, strconv.Itoa(i))
+		}
+	}
+	return out
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex02" data-topic="05-operators" data-part="Part 1" data-level="warm-up">
+    <header class="ex-head">
+      <span class="ex-n">02</span>
+      <h3>Power of two</h3>
+      <span class="ex-level ex-level-warm-up">Warm-up</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 5: <a href="topics/05-operators.html">Operators</a></p>
+    <p>Report whether <code>n</code> is a power of two (1, 2, 4, 8, …) without a loop. Zero and negative numbers are not.</p>
+    <pre class="ex-example">IsPowerOfTwo(1024) → true
+IsPowerOfTwo(12)   → false
+IsPowerOfTwo(0)    → false</pre>
+    <figure class="code" data-src="practice/ex02-poweroftwo/poweroftwo.go"><pre><code class="language-go">// Package poweroftwo is exercise 02.
+package poweroftwo
+
+// IsPowerOfTwo reports whether n is 1, 2, 4, 8, ... Zero and negative numbers
+// are not powers of two.
+func IsPowerOfTwo(n int) bool {
+	panic(&#34;TODO: use the bitwise &amp; operator (no loops needed)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex02-poweroftwo/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex02-poweroftwo/poweroftwo_test.go"><pre><code class="language-go">package poweroftwo
+
+import &#34;testing&#34;
+
+func TestIsPowerOfTwo(t *testing.T) {
+	cases := []struct {
+		n    int
+		want bool
+	}{
+		{1, true}, {2, true}, {4, true}, {1024, true}, {1 &lt;&lt; 62, true},
+		{0, false}, {-2, false}, {-8, false}, {3, false}, {6, false}, {12, false}, {1023, false},
+	}
+	for _, tc := range cases {
+		if got := IsPowerOfTwo(tc.n); got != tc.want {
+			t.Errorf(&#34;IsPowerOfTwo(%d) = %t, want %t&#34;, tc.n, got, tc.want)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>A power of two has exactly one bit set. What does <code>n - 1</code> look like in binary, and what is <code>n &amp; (n-1)</code>?</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex02-poweroftwo/poweroftwo.go"><pre><code class="language-go">// Package poweroftwo is exercise 02.
+package poweroftwo
+
+// IsPowerOfTwo reports whether n is 1, 2, 4, 8, ... Zero and negative numbers
+// are not powers of two.
+func IsPowerOfTwo(n int) bool {
+	// A power of two has exactly one bit set; n-1 flips that bit and sets
+	// every bit below it, so n &amp; (n-1) clears the only set bit.
+	return n &gt; 0 &amp;&amp; n&amp;(n-1) == 0
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex03" data-topic="04-types" data-part="Part 1" data-level="warm-up">
+    <header class="ex-head">
+      <span class="ex-n">03</span>
+      <h3>Average</h3>
+      <span class="ex-level ex-level-warm-up">Warm-up</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 4: <a href="topics/04-types.html">Basic Types &amp; Conversions</a></p>
+    <p>Return the mean of a slice of ints as a <code>float64</code>; an empty slice gives 0.</p>
+    <pre class="ex-example">Average([]int{1, 2}) → 1.5
+Average(nil)         → 0</pre>
+    <figure class="code" data-src="practice/ex03-average/average.go"><pre><code class="language-go">// Package average is exercise 03.
+package average
+
+// Average returns the mean of nums, or 0 for an empty slice.
+func Average(nums []int) float64 {
+	panic(&#34;TODO: sum the numbers, then divide; watch out for integer division&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex03-average/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex03-average/average_test.go"><pre><code class="language-go">package average
+
+import &#34;testing&#34;
+
+func TestAverage(t *testing.T) {
+	cases := []struct {
+		in   []int
+		want float64
+	}{
+		{nil, 0},
+		{[]int{}, 0},
+		{[]int{4}, 4},
+		{[]int{1, 2}, 1.5},
+		{[]int{-1, -2}, -1.5},
+		{[]int{1, 2, 3, 4}, 2.5},
+	}
+	for _, tc := range cases {
+		if got := Average(tc.in); got != tc.want {
+			t.Errorf(&#34;Average(%v) = %v, want %v&#34;, tc.in, got, tc.want)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p><code>sum / len(nums)</code> with ints gives 1, not 1.5. Convert both to <code>float64</code> before dividing, and handle the empty slice first.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex03-average/average.go"><pre><code class="language-go">// Package average is exercise 03.
+package average
+
+// Average returns the mean of nums, or 0 for an empty slice.
+func Average(nums []int) float64 {
+	if len(nums) == 0 {
+		return 0 // avoid dividing by zero (which would give NaN for floats)
+	}
+	sum := 0
+	for _, n := range nums {
+		sum += n
+	}
+	return float64(sum) / float64(len(nums)) // convert before dividing
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex04" data-topic="06-control-flow" data-part="Part 1" data-level="warm-up">
+    <header class="ex-head">
+      <span class="ex-n">04</span>
+      <h3>Letter grade</h3>
+      <span class="ex-level ex-level-warm-up">Warm-up</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 6: <a href="topics/06-control-flow.html">Control Flow: if, for, switch</a></p>
+    <p>Convert a score from 0 to 100 to a letter: A for 90 and above, B for 80–89, C for 70–79, D for 60–69, F below 60. Return <code>ok</code> false (and an empty letter) for scores outside 0–100.</p>
+    <pre class="ex-example">Grade(90) → "A", true
+Grade(59) → "F", true
+Grade(101) → "", false</pre>
+    <figure class="code" data-src="practice/ex04-grade/grade.go"><pre><code class="language-go">// Package grade is exercise 04.
+package grade
+
+// Grade converts a score from 0 to 100 into a letter: A for 90 and above,
+// B for 80-89, C for 70-79, D for 60-69 and F below 60. ok is false, and the
+// letter empty, for scores outside 0-100.
+func Grade(score int) (string, bool) {
+	panic(&#34;TODO: a switch with no condition works well here&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex04-grade/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex04-grade/grade_test.go"><pre><code class="language-go">package grade
+
+import &#34;testing&#34;
+
+func TestGrade(t *testing.T) {
+	cases := []struct {
+		score int
+		want  string
+		ok    bool
+	}{
+		{100, &#34;A&#34;, true}, {90, &#34;A&#34;, true}, {89, &#34;B&#34;, true}, {80, &#34;B&#34;, true},
+		{79, &#34;C&#34;, true}, {70, &#34;C&#34;, true}, {69, &#34;D&#34;, true}, {60, &#34;D&#34;, true},
+		{59, &#34;F&#34;, true}, {0, &#34;F&#34;, true},
+		{-1, &#34;&#34;, false}, {101, &#34;&#34;, false},
+	}
+	for _, tc := range cases {
+		got, ok := Grade(tc.score)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf(&#34;Grade(%d) = %q, %t; want %q, %t&#34;, tc.score, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>A <code>switch</code> with no condition runs the first true case, so order the cases from the invalid range, then high to low.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex04-grade/grade.go"><pre><code class="language-go">// Package grade is exercise 04.
+package grade
+
+// Grade converts a score from 0 to 100 into a letter: A for 90 and above,
+// B for 80-89, C for 70-79, D for 60-69 and F below 60. ok is false, and the
+// letter empty, for scores outside 0-100.
+func Grade(score int) (string, bool) {
+	switch {
+	case score &lt; 0 || score &gt; 100:
+		return &#34;&#34;, false
+	case score &gt;= 90:
+		return &#34;A&#34;, true
+	case score &gt;= 80:
+		return &#34;B&#34;, true
+	case score &gt;= 70:
+		return &#34;C&#34;, true
+	case score &gt;= 60:
+		return &#34;D&#34;, true
+	default:
+		return &#34;F&#34;, true
+	}
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex05" data-topic="07-functions" data-part="Part 1" data-level="warm-up">
+    <header class="ex-head">
+      <span class="ex-n">05</span>
+      <h3>Min and max</h3>
+      <span class="ex-level ex-level-warm-up">Warm-up</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 7: <a href="topics/07-functions.html">Functions &amp; Closures</a></p>
+    <p>Return the smallest and largest of any number of ints. With no arguments, return <code>0, 0, false</code>.</p>
+    <pre class="ex-example">MinMax(4, 1, 8)  → 1, 8, true
+MinMax()         → 0, 0, false</pre>
+    <figure class="code" data-src="practice/ex05-minmax/minmax.go"><pre><code class="language-go">// Package minmax is exercise 05.
+package minmax
+
+// MinMax returns the smallest and largest of nums. With no numbers it
+// returns 0, 0, false.
+func MinMax(nums ...int) (min, max int, ok bool) {
+	panic(&#34;TODO: nums is a []int inside the function&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex05-minmax/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex05-minmax/minmax_test.go"><pre><code class="language-go">package minmax
+
+import &#34;testing&#34;
+
+func TestMinMax(t *testing.T) {
+	cases := []struct {
+		in               []int
+		wantMin, wantMax int
+		wantOK           bool
+	}{
+		{nil, 0, 0, false},
+		{[]int{7}, 7, 7, true},
+		{[]int{3, -2, 9, 0}, -2, 9, true},
+		{[]int{-5, -1, -9}, -9, -1, true},
+	}
+	for _, tc := range cases {
+		lo, hi, ok := MinMax(tc.in...)
+		if lo != tc.wantMin || hi != tc.wantMax || ok != tc.wantOK {
+			t.Errorf(&#34;MinMax(%v) = %d, %d, %t; want %d, %d, %t&#34;, tc.in, lo, hi, ok, tc.wantMin, tc.wantMax, tc.wantOK)
+		}
+	}
+}
+
+func TestMinMaxVariadic(t *testing.T) {
+	if lo, hi, ok := MinMax(4, 1, 8); lo != 1 || hi != 8 || !ok {
+		t.Fatalf(&#34;MinMax(4, 1, 8) = %d, %d, %t; want 1, 8, true&#34;, lo, hi, ok)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Inside the function <code>nums</code> is a <code>[]int</code>. Start <code>min</code> and <code>max</code> at <code>nums[0]</code>, not 0, or all-negative input breaks.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex05-minmax/minmax.go"><pre><code class="language-go">// Package minmax is exercise 05.
+package minmax
+
+// MinMax returns the smallest and largest of nums. With no numbers it
+// returns 0, 0, false.
+func MinMax(nums ...int) (min, max int, ok bool) {
+	if len(nums) == 0 {
+		return 0, 0, false
+	}
+	min, max = nums[0], nums[0] // start from a real value, not 0
+	for _, n := range nums[1:] {
+		if n &lt; min {
+			min = n
+		}
+		if n &gt; max {
+			max = n
+		}
+	}
+	return min, max, true
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex06" data-topic="07-functions" data-part="Part 1" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">06</span>
+      <h3>Counter closures</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 7: <a href="topics/07-functions.html">Functions &amp; Closures</a></p>
+    <p>Return two functions that share a hidden count: <code>inc</code> adds one and returns the new value, <code>get</code> returns the current value. Each call to <code>NewCounter</code> makes an independent counter.</p>
+    <pre class="ex-example">inc, get := NewCounter()
+inc(); inc()
+get() → 2</pre>
+    <figure class="code" data-src="practice/ex06-counter/counter.go"><pre><code class="language-go">// Package counter is exercise 06.
+package counter
+
+// NewCounter returns two closures over the same hidden count: inc adds one
+// and returns the new value, get returns the current value. Each call to
+// NewCounter makes an independent counter.
+func NewCounter() (inc func() int, get func() int) {
+	panic(&#34;TODO: declare a variable, then two func literals that use it&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex06-counter/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex06-counter/counter_test.go"><pre><code class="language-go">package counter
+
+import &#34;testing&#34;
+
+func TestCounter(t *testing.T) {
+	inc, get := NewCounter()
+	if got := get(); got != 0 {
+		t.Fatalf(&#34;new counter: get() = %d, want 0&#34;, got)
+	}
+	if got := inc(); got != 1 {
+		t.Fatalf(&#34;first inc() = %d, want 1&#34;, got)
+	}
+	inc()
+	if got := inc(); got != 3 {
+		t.Fatalf(&#34;third inc() = %d, want 3&#34;, got)
+	}
+	if got := get(); got != 3 {
+		t.Fatalf(&#34;get() = %d, want 3&#34;, got)
+	}
+}
+
+func TestCountersAreIndependent(t *testing.T) {
+	incA, getA := NewCounter()
+	incB, getB := NewCounter()
+	incA()
+	incA()
+	incB()
+	if getA() != 2 || getB() != 1 {
+		t.Fatalf(&#34;counters share state: a=%d b=%d, want a=2 b=1&#34;, getA(), getB())
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Declare <code>n := 0</code> inside <code>NewCounter</code>; both function literals capture the same variable, and it lives as long as they do.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex06-counter/counter.go"><pre><code class="language-go">// Package counter is exercise 06.
+package counter
+
+// NewCounter returns two closures over the same hidden count: inc adds one
+// and returns the new value, get returns the current value. Each call to
+// NewCounter makes an independent counter.
+func NewCounter() (inc func() int, get func() int) {
+	n := 0 // captured by both closures; lives as long as they do
+	inc = func() int {
+		n++
+		return n
+	}
+	get = func() int { return n }
+	return inc, get
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex07" data-topic="08-defer" data-part="Part 1" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">07</span>
+      <h3>Enter/exit tracer</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 8: <a href="topics/08-defer.html">defer</a></p>
+    <p>Write <code>Trace</code> so that <code>defer Trace(&amp;log, "f")()</code> at the top of a function appends <code>"enter f"</code> immediately and <code>"exit f"</code> when the function returns.</p>
+    <pre class="ex-example">func f() { defer Trace(&amp;log, "f")(); work() }
+log → ["enter f" ... "exit f"]</pre>
+    <figure class="code" data-src="practice/ex07-trace/trace.go"><pre><code class="language-go">// Package trace is exercise 07.
+package trace
+
+// Trace appends &#34;enter &lt;name&gt;&#34; to log right away and returns a function that
+// appends &#34;exit &lt;name&gt;&#34;. Use it as: defer Trace(&amp;log, &#34;name&#34;)()
+func Trace(log *[]string, name string) func() {
+	panic(&#34;TODO: append now, and return a closure that appends later&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex07-trace/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex07-trace/trace_test.go"><pre><code class="language-go">package trace
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func work(log *[]string) {
+	defer Trace(log, &#34;work&#34;)()
+	*log = append(*log, &#34;working&#34;)
+}
+
+func outer(log *[]string) {
+	defer Trace(log, &#34;outer&#34;)()
+	work(log)
+}
+
+func TestTrace(t *testing.T) {
+	var log []string
+	work(&amp;log)
+	want := []string{&#34;enter work&#34;, &#34;working&#34;, &#34;exit work&#34;}
+	if !slices.Equal(log, want) {
+		t.Fatalf(&#34;log = %q, want %q&#34;, log, want)
+	}
+}
+
+func TestTraceNested(t *testing.T) {
+	var log []string
+	outer(&amp;log)
+	want := []string{&#34;enter outer&#34;, &#34;enter work&#34;, &#34;working&#34;, &#34;exit work&#34;, &#34;exit outer&#34;}
+	if !slices.Equal(log, want) {
+		t.Fatalf(&#34;log = %q, want %q&#34;, log, want)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>The arguments of a deferred call, here the call <code>Trace(...)</code> itself, are evaluated when the <code>defer</code> statement runs; only the returned function waits.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex07-trace/trace.go"><pre><code class="language-go">// Package trace is exercise 07.
+package trace
+
+// Trace appends &#34;enter &lt;name&gt;&#34; to log right away and returns a function that
+// appends &#34;exit &lt;name&gt;&#34;. Use it as: defer Trace(&amp;log, &#34;name&#34;)()
+func Trace(log *[]string, name string) func() {
+	*log = append(*log, &#34;enter &#34;+name) // runs when the defer statement runs
+	return func() {
+		*log = append(*log, &#34;exit &#34;+name) // runs when the function returns
+	}
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex08" data-topic="09-slices" data-part="Part 1" data-level="warm-up">
+    <header class="ex-head">
+      <span class="ex-n">08</span>
+      <h3>Reverse in place</h3>
+      <span class="ex-level ex-level-warm-up">Warm-up</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 9: <a href="topics/09-slices.html">Arrays &amp; Slices</a></p>
+    <p>Reverse a slice of ints in place, without allocating a new slice.</p>
+    <pre class="ex-example">s := []int{1, 2, 3}
+Reverse(s)
+s → [3 2 1]</pre>
+    <figure class="code" data-src="practice/ex08-reverse/reverse.go"><pre><code class="language-go">// Package reverse is exercise 08.
+package reverse
+
+// Reverse reverses s in place.
+func Reverse(s []int) {
+	panic(&#34;TODO: swap from both ends toward the middle&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex08-reverse/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex08-reverse/reverse_test.go"><pre><code class="language-go">package reverse
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func TestReverse(t *testing.T) {
+	cases := []struct{ in, want []int }{
+		{[]int{}, []int{}},
+		{[]int{1}, []int{1}},
+		{[]int{1, 2}, []int{2, 1}},
+		{[]int{1, 2, 3}, []int{3, 2, 1}},
+		{[]int{1, 2, 3, 4}, []int{4, 3, 2, 1}},
+	}
+	for _, tc := range cases {
+		s := slices.Clone(tc.in)
+		Reverse(s) // in place: no return value
+		if !slices.Equal(s, tc.want) {
+			t.Errorf(&#34;Reverse(%v) left %v, want %v&#34;, tc.in, s, tc.want)
+		}
+	}
+}
+
+func TestReverseNil(t *testing.T) {
+	Reverse(nil) // must not panic
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Two indexes, <code>i</code> from the start and <code>j</code> from the end, swapping until they meet: <code>s[i], s[j] = s[j], s[i]</code>.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex08-reverse/reverse.go"><pre><code class="language-go">// Package reverse is exercise 08.
+package reverse
+
+// Reverse reverses s in place.
+func Reverse(s []int) {
+	for i, j := 0, len(s)-1; i &lt; j; i, j = i+1, j-1 {
+		s[i], s[j] = s[j], s[i]
+	}
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex09" data-topic="09-slices" data-part="Part 1" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">09</span>
+      <h3>Chunk a slice</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 9: <a href="topics/09-slices.html">Arrays &amp; Slices</a></p>
+    <p>Split a slice into pieces of <code>size</code> elements (the last may be shorter). <code>size</code> ≤ 0 or an empty input gives nil. Appending to one chunk must never overwrite the next chunk or the input.</p>
+    <pre class="ex-example">Chunk([]int{1,2,3,4,5,6,7}, 3) → [[1 2 3] [4 5 6] [7]]</pre>
+    <figure class="code" data-src="practice/ex09-chunk/chunk.go"><pre><code class="language-go">// Package chunk is exercise 09.
+package chunk
+
+// Chunk splits s into consecutive pieces of size elements; the last piece may
+// be shorter. size &lt;= 0 or an empty s gives nil. Appending to one piece never
+// overwrites another piece or s.
+func Chunk(s []int, size int) [][]int {
+	panic(&#34;TODO: slice s in steps of size; think about capacity (Topic 9)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex09-chunk/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex09-chunk/chunk_test.go"><pre><code class="language-go">package chunk
+
+import (
+	&#34;reflect&#34;
+	&#34;testing&#34;
+)
+
+func TestChunk(t *testing.T) {
+	cases := []struct {
+		in   []int
+		size int
+		want [][]int
+	}{
+		{[]int{1, 2, 3, 4, 5, 6, 7}, 3, [][]int{{1, 2, 3}, {4, 5, 6}, {7}}},
+		{[]int{1, 2, 3, 4}, 2, [][]int{{1, 2}, {3, 4}}},
+		{[]int{1, 2}, 5, [][]int{{1, 2}}},
+		{[]int{1, 2}, 0, nil},
+		{[]int{1, 2}, -1, nil},
+		{nil, 3, nil},
+	}
+	for _, tc := range cases {
+		if got := Chunk(tc.in, tc.size); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf(&#34;Chunk(%v, %d) = %v, want %v&#34;, tc.in, tc.size, got, tc.want)
+		}
+	}
+}
+
+// Appending to one chunk must not overwrite the next chunk or the input.
+func TestChunksDoNotShareCapacity(t *testing.T) {
+	in := []int{1, 2, 3, 4, 5, 6}
+	chunks := Chunk(in, 3)
+	chunks[0] = append(chunks[0], 99)
+	if chunks[1][0] != 4 {
+		t.Fatalf(&#34;appending to chunk 0 changed chunk 1: %v&#34;, chunks[1])
+	}
+	if in[3] != 4 {
+		t.Fatalf(&#34;appending to chunk 0 changed the input: %v&#34;, in)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Slicing <code>s[a:b]</code> shares the same underlying array, and its capacity runs to the end of <code>s</code>, so <code>append</code> writes into the next chunk. The full slice expression <code>s[a:b:b]</code> caps the capacity (Topic 9).</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex09-chunk/chunk.go"><pre><code class="language-go">// Package chunk is exercise 09.
+package chunk
+
+// Chunk splits s into consecutive pieces of size elements; the last piece may
+// be shorter. size &lt;= 0 or an empty s gives nil. Appending to one piece never
+// overwrites another piece or s.
+func Chunk(s []int, size int) [][]int {
+	if size &lt;= 0 || len(s) == 0 {
+		return nil
+	}
+	var out [][]int
+	for start := 0; start &lt; len(s); start += size {
+		end := min(start+size, len(s))
+		// The full slice expression s[low:high:max] caps the capacity at the
+		// chunk&#39;s end, so append must allocate instead of writing into s.
+		out = append(out, s[start:end:end])
+	}
+	return out
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex10" data-topic="10-maps" data-part="Part 1" data-level="warm-up">
+    <header class="ex-head">
+      <span class="ex-n">10</span>
+      <h3>Word count</h3>
+      <span class="ex-level ex-level-warm-up">Warm-up</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 10: <a href="topics/10-maps.html">Maps</a></p>
+    <p>Count the words in a text, ignoring case. A word is a run of letters; spaces, digits and punctuation separate words. Never return nil.</p>
+    <pre class="ex-example">WordCount("Go is fun. GO, go!") → map[fun:1 go:3 is:1]</pre>
+    <figure class="code" data-src="practice/ex10-wordcount/wordcount.go"><pre><code class="language-go">// Package wordcount is exercise 10.
+package wordcount
+
+// WordCount counts words in text, ignoring case. A word is a run of letters;
+// everything else (spaces, digits, punctuation) separates words. It never
+// returns nil.
+func WordCount(text string) map[string]int {
+	panic(&#34;TODO: strings.FieldsFunc and unicode.IsLetter help (Topic 59)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex10-wordcount/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex10-wordcount/wordcount_test.go"><pre><code class="language-go">package wordcount
+
+import (
+	&#34;maps&#34;
+	&#34;testing&#34;
+)
+
+func TestWordCount(t *testing.T) {
+	cases := []struct {
+		in   string
+		want map[string]int
+	}{
+		{&#34;Go is fun. GO, go!&#34;, map[string]int{&#34;go&#34;: 3, &#34;is&#34;: 1, &#34;fun&#34;: 1}},
+		{&#34;  one\ttwo\nthree  &#34;, map[string]int{&#34;one&#34;: 1, &#34;two&#34;: 1, &#34;three&#34;: 1}},
+		{&#34;Café café CAFÉ&#34;, map[string]int{&#34;café&#34;: 3}},
+		{&#34;don&#39;t&#34;, map[string]int{&#34;don&#34;: 1, &#34;t&#34;: 1}},
+		{&#34;123 !!&#34;, map[string]int{}},
+		{&#34;&#34;, map[string]int{}},
+	}
+	for _, tc := range cases {
+		got := WordCount(tc.in)
+		if got == nil || !maps.Equal(got, tc.want) {
+			t.Errorf(&#34;WordCount(%q) = %v, want %v&#34;, tc.in, got, tc.want)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p><code>strings.FieldsFunc</code> with <code>!unicode.IsLetter(r)</code> splits on everything that isn't a letter. <code>counts[w]++</code> works on a missing key.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex10-wordcount/wordcount.go"><pre><code class="language-go">// Package wordcount is exercise 10.
+package wordcount
+
+import (
+	&#34;strings&#34;
+	&#34;unicode&#34;
+)
+
+// WordCount counts words in text, ignoring case. A word is a run of letters;
+// everything else (spaces, digits, punctuation) separates words. It never
+// returns nil.
+func WordCount(text string) map[string]int {
+	counts := make(map[string]int)
+	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r)
+	})
+	for _, w := range words {
+		counts[w]++ // a missing key reads as 0
+	}
+	return counts
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex11" data-topic="10-maps" data-part="Part 1" data-level="stretch">
+    <header class="ex-head">
+      <span class="ex-n">11</span>
+      <h3>Group anagrams</h3>
+      <span class="ex-level ex-level-stretch">Stretch</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 10: <a href="topics/10-maps.html">Maps</a></p>
+    <p>Group words that are anagrams of each other. Sort each group, then sort the groups by their first word.</p>
+    <pre class="ex-example">GroupAnagrams(["eat" "tea" "tan" "ate" "nat" "bat"])
+→ [["ate" "eat" "tea"] ["bat"] ["nat" "tan"]]</pre>
+    <figure class="code" data-src="practice/ex11-anagrams/anagrams.go"><pre><code class="language-go">// Package anagrams is exercise 11.
+package anagrams
+
+// GroupAnagrams groups words that are anagrams of each other. Each group is
+// sorted, and the groups are sorted by their first word.
+func GroupAnagrams(words []string) [][]string {
+	panic(&#34;TODO: use a map from a key that all anagrams share&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex11-anagrams/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex11-anagrams/anagrams_test.go"><pre><code class="language-go">package anagrams
+
+import (
+	&#34;reflect&#34;
+	&#34;testing&#34;
+)
+
+func TestGroupAnagrams(t *testing.T) {
+	cases := []struct {
+		in   []string
+		want [][]string
+	}{
+		{
+			[]string{&#34;eat&#34;, &#34;tea&#34;, &#34;tan&#34;, &#34;ate&#34;, &#34;nat&#34;, &#34;bat&#34;},
+			[][]string{{&#34;ate&#34;, &#34;eat&#34;, &#34;tea&#34;}, {&#34;bat&#34;}, {&#34;nat&#34;, &#34;tan&#34;}},
+		},
+		{[]string{&#34;listen&#34;, &#34;silent&#34;, &#34;enlist&#34;, &#34;google&#34;}, [][]string{{&#34;enlist&#34;, &#34;listen&#34;, &#34;silent&#34;}, {&#34;google&#34;}}},
+		{[]string{&#34;a&#34;, &#34;a&#34;}, [][]string{{&#34;a&#34;, &#34;a&#34;}}},
+		{[]string{&#34;x&#34;}, [][]string{{&#34;x&#34;}}},
+	}
+	for _, tc := range cases {
+		if got := GroupAnagrams(tc.in); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf(&#34;GroupAnagrams(%q) = %q, want %q&#34;, tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestGroupAnagramsEmpty(t *testing.T) {
+	if got := GroupAnagrams(nil); len(got) != 0 {
+		t.Fatalf(&#34;GroupAnagrams(nil) = %q, want no groups&#34;, got)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Anagrams have the same letters, so sorting each word's runes gives a key they share. Group in a map from key to words, then sort, because map order is random.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex11-anagrams/anagrams.go"><pre><code class="language-go">// Package anagrams is exercise 11.
+package anagrams
+
+import (
+	&#34;slices&#34;
+	&#34;strings&#34;
+)
+
+// GroupAnagrams groups words that are anagrams of each other. Each group is
+// sorted, and the groups are sorted by their first word.
+func GroupAnagrams(words []string) [][]string {
+	groups := map[string][]string{}
+	for _, w := range words {
+		key := []rune(w)
+		slices.Sort(key) // anagrams have the same letters in sorted order
+		groups[string(key)] = append(groups[string(key)], w)
+	}
+	out := make([][]string, 0, len(groups))
+	for _, g := range groups { // map order is random, so sort afterwards
+		slices.Sort(g)
+		out = append(out, g)
+	}
+	slices.SortFunc(out, func(a, b []string) int { return strings.Compare(a[0], b[0]) })
+	return out
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex12" data-topic="11-strings" data-part="Part 1" data-level="warm-up">
+    <header class="ex-head">
+      <span class="ex-n">12</span>
+      <h3>Reverse a string</h3>
+      <span class="ex-level ex-level-warm-up">Warm-up</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 11: <a href="topics/11-strings.html">Strings, Bytes &amp; Runes</a></p>
+    <p>Reverse a string so that multi-byte characters (é, ✓, Devanagari) stay intact.</p>
+    <pre class="ex-example">ReverseString("héllo") → "olléh"
+ReverseString("Go✓")   → "✓oG"</pre>
+    <figure class="code" data-src="practice/ex12-reversestring/reversestring.go"><pre><code class="language-go">// Package reversestring is exercise 12.
+package reversestring
+
+// ReverseString reverses s rune by rune, so multi-byte characters stay intact.
+func ReverseString(s string) string {
+	panic(&#34;TODO: work on []rune, not bytes (Topic 11)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex12-reversestring/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex12-reversestring/reversestring_test.go"><pre><code class="language-go">package reversestring
+
+import &#34;testing&#34;
+
+func TestReverseString(t *testing.T) {
+	cases := map[string]string{
+		&#34;&#34;:       &#34;&#34;,
+		&#34;a&#34;:      &#34;a&#34;,
+		&#34;hello&#34;:  &#34;olleh&#34;,
+		&#34;héllo&#34;:  &#34;olléh&#34;,
+		&#34;Go✓&#34;:    &#34;✓oG&#34;,
+		&#34;नमस्ते&#34;: &#34;ेत्समन&#34;,
+	}
+	for in, want := range cases {
+		if got := ReverseString(in); got != want {
+			t.Errorf(&#34;ReverseString(%q) = %q, want %q&#34;, in, got, want)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Reversing bytes splits multi-byte characters. Convert to <code>[]rune</code>, reverse, convert back.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex12-reversestring/reversestring.go"><pre><code class="language-go">// Package reversestring is exercise 12.
+package reversestring
+
+// ReverseString reverses s rune by rune, so multi-byte characters stay intact.
+func ReverseString(s string) string {
+	r := []rune(s) // reversing bytes would split multi-byte characters
+	for i, j := 0, len(r)-1; i &lt; j; i, j = i+1, j-1 {
+		r[i], r[j] = r[j], r[i]
+	}
+	return string(r)
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex13" data-topic="11-strings" data-part="Part 1" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">13</span>
+      <h3>Palindrome</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 11: <a href="topics/11-strings.html">Strings, Bytes &amp; Runes</a></p>
+    <p>Report whether a string reads the same backwards, counting only letters and digits and ignoring case. It should work for any Unicode text.</p>
+    <pre class="ex-example">IsPalindrome("A man, a plan, a canal: Panama") → true
+IsPalindrome("race a car")                     → false</pre>
+    <figure class="code" data-src="practice/ex13-palindrome/palindrome.go"><pre><code class="language-go">// Package palindrome is exercise 13.
+package palindrome
+
+// IsPalindrome reports whether s reads the same backwards, looking only at
+// letters and digits and ignoring case. Works for any Unicode text.
+func IsPalindrome(s string) bool {
+	panic(&#34;TODO: keep letters and digits (lower-cased), then compare both ends&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex13-palindrome/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex13-palindrome/palindrome_test.go"><pre><code class="language-go">package palindrome
+
+import &#34;testing&#34;
+
+func TestIsPalindrome(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{&#34;A man, a plan, a canal: Panama&#34;, true},
+		{&#34;No &#39;x&#39; in Nixon&#34;, true},
+		{&#34;race a car&#34;, false},
+		{&#34;12321&#34;, true},
+		{&#34;123&#34;, false},
+		{&#34;Été&#34;, true},
+		{&#34;&#34;, true},
+		{&#34;!!&#34;, true},
+		{&#34;ab&#34;, false},
+	}
+	for _, tc := range cases {
+		if got := IsPalindrome(tc.in); got != tc.want {
+			t.Errorf(&#34;IsPalindrome(%q) = %t, want %t&#34;, tc.in, got, tc.want)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Build a <code>[]rune</code> of <code>unicode.ToLower(c)</code> for each letter or digit, then compare from both ends.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex13-palindrome/palindrome.go"><pre><code class="language-go">// Package palindrome is exercise 13.
+package palindrome
+
+import &#34;unicode&#34;
+
+// IsPalindrome reports whether s reads the same backwards, looking only at
+// letters and digits and ignoring case. Works for any Unicode text.
+func IsPalindrome(s string) bool {
+	var r []rune
+	for _, c := range s {
+		if unicode.IsLetter(c) || unicode.IsDigit(c) {
+			r = append(r, unicode.ToLower(c))
+		}
+	}
+	for i, j := 0, len(r)-1; i &lt; j; i, j = i+1, j-1 {
+		if r[i] != r[j] {
+			return false
+		}
+	}
+	return true
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex14" data-topic="12-pointers" data-part="Part 1" data-level="warm-up">
+    <header class="ex-head">
+      <span class="ex-n">14</span>
+      <h3>Swap through pointers</h3>
+      <span class="ex-level ex-level-warm-up">Warm-up</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 12: <a href="topics/12-pointers.html">Pointers</a></p>
+    <p>Exchange the values two <code>*int</code>s point to.</p>
+    <pre class="ex-example">a, b := 1, 2
+Swap(&amp;a, &amp;b)
+a, b → 2, 1</pre>
+    <figure class="code" data-src="practice/ex14-swap/swap.go"><pre><code class="language-go">// Package swap is exercise 14.
+package swap
+
+// Swap exchanges the values that a and b point to.
+func Swap(a, b *int) {
+	panic(&#34;TODO: assign through the pointers with *&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex14-swap/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex14-swap/swap_test.go"><pre><code class="language-go">package swap
+
+import &#34;testing&#34;
+
+func TestSwap(t *testing.T) {
+	a, b := 1, 2
+	Swap(&amp;a, &amp;b)
+	if a != 2 || b != 1 {
+		t.Fatalf(&#34;after Swap: a=%d b=%d, want a=2 b=1&#34;, a, b)
+	}
+}
+
+func TestSwapSameVariable(t *testing.T) {
+	a := 5
+	Swap(&amp;a, &amp;a)
+	if a != 5 {
+		t.Fatalf(&#34;Swap(&amp;a, &amp;a) changed a to %d&#34;, a)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>When you assign two values at once, Go reads both right-hand values first: <code>*a, *b = *b, *a</code>.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex14-swap/swap.go"><pre><code class="language-go">// Package swap is exercise 14.
+package swap
+
+// Swap exchanges the values that a and b point to.
+func Swap(a, b *int) {
+	*a, *b = *b, *a // both right-hand values are read before either is assigned
+}
+</code></pre></figure>
+    </details>
+  </article>
+</section>
+<section class="px-part" data-part="Part 1B">
+  <h2>Part 1B — Everyday Basics</h2>
+  <article class="ex" id="ex15" data-topic="56-input-formatting" data-part="Part 1B" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">15</span>
+      <h3>Format a receipt</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 56: <a href="topics/56-input-formatting.html">Printing, Formatting &amp; Reading Input</a></p>
+    <p>Format one line per item as <code>%-12s%4d%9.2f</code> (name, quantity, line total), then a total line formatted as <code>%-16s%9.2f</code> with the label <code>TOTAL</code>. Every line ends with a newline.</p>
+    <pre class="ex-example">Coffee         2     7.00
+Croissant      1     2.25
+TOTAL                9.25</pre>
+    <figure class="code" data-src="practice/ex15-receipt/receipt.go"><pre><code class="language-go">// Package receipt is exercise 15.
+package receipt
+
+// Item is one line on a receipt.
+type Item struct {
+	Name  string
+	Price float64
+	Qty   int
+}
+
+// Receipt formats one line per item as &#34;%-12s%4d%9.2f&#34; (name, quantity, line
+// total), then a &#34;TOTAL&#34; line formatted as &#34;%-16s%9.2f&#34;. Each line ends in &#34;\n&#34;.
+func Receipt(items []Item) string {
+	panic(&#34;TODO: fmt.Fprintf into a strings.Builder (Topic 56)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex15-receipt/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex15-receipt/receipt_test.go"><pre><code class="language-go">package receipt
+
+import &#34;testing&#34;
+
+func TestReceipt(t *testing.T) {
+	items := []Item{
+		{Name: &#34;Coffee&#34;, Price: 3.5, Qty: 2},
+		{Name: &#34;Croissant&#34;, Price: 2.25, Qty: 1},
+		{Name: &#34;Water&#34;, Price: 1, Qty: 12},
+	}
+	want := &#34;&#34; +
+		&#34;Coffee         2     7.00\n&#34; +
+		&#34;Croissant      1     2.25\n&#34; +
+		&#34;Water         12    12.00\n&#34; +
+		&#34;TOTAL               21.25\n&#34;
+	if got := Receipt(items); got != want {
+		t.Fatalf(&#34;Receipt =\n%s\nwant\n%s&#34;, got, want)
+	}
+}
+
+func TestReceiptEmpty(t *testing.T) {
+	want := &#34;TOTAL                0.00\n&#34;
+	if got := Receipt(nil); got != want {
+		t.Fatalf(&#34;Receipt(nil) = %q, want %q&#34;, got, want)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p><code>fmt.Fprintf(&amp;b, ...)</code> writes into a <code>strings.Builder</code>. The total line's 16 columns line up with 12 + 4 on the item lines (Topic 56).</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex15-receipt/receipt.go"><pre><code class="language-go">// Package receipt is exercise 15.
+package receipt
+
+import (
+	&#34;fmt&#34;
+	&#34;strings&#34;
+)
+
+// Item is one line on a receipt.
+type Item struct {
+	Name  string
+	Price float64
+	Qty   int
+}
+
+// Receipt formats one line per item as &#34;%-12s%4d%9.2f&#34; (name, quantity, line
+// total), then a &#34;TOTAL&#34; line formatted as &#34;%-16s%9.2f&#34;. Each line ends in &#34;\n&#34;.
+func Receipt(items []Item) string {
+	var b strings.Builder
+	total := 0.0
+	for _, it := range items {
+		line := it.Price * float64(it.Qty)
+		total += line
+		fmt.Fprintf(&amp;b, &#34;%-12s%4d%9.2f\n&#34;, it.Name, it.Qty, line)
+	}
+	fmt.Fprintf(&amp;b, &#34;%-16s%9.2f\n&#34;, &#34;TOTAL&#34;, total)
+	return b.String()
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex16" data-topic="56-input-formatting" data-part="Part 1B" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">16</span>
+      <h3>Read numbers from input</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 56: <a href="topics/56-input-formatting.html">Printing, Formatting &amp; Reading Input</a></p>
+    <p>Read whitespace-separated integers from an <code>io.Reader</code>, across any number of lines. A token that isn't an integer stops with an error that quotes the token.</p>
+    <pre class="ex-example">ReadNumbers(strings.NewReader("1 2\n3")) → [1 2 3], nil
+ReadNumbers(... "1 two 3")            → error: bad number "two": ...</pre>
+    <figure class="code" data-src="practice/ex16-readnumbers/readnumbers.go"><pre><code class="language-go">// Package readnumbers is exercise 16.
+package readnumbers
+
+import &#34;io&#34;
+
+// ReadNumbers reads whitespace-separated integers from r, across any number of
+// lines. A token that isn&#39;t an integer stops reading with an error that
+// quotes the token.
+func ReadNumbers(r io.Reader) ([]int, error) {
+	panic(&#34;TODO: bufio.Scanner with bufio.ScanWords, then strconv.Atoi&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex16-readnumbers/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex16-readnumbers/readnumbers_test.go"><pre><code class="language-go">package readnumbers
+
+import (
+	&#34;slices&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+func TestReadNumbers(t *testing.T) {
+	got, err := ReadNumbers(strings.NewReader(&#34;1 2\n3\t-4\n\n  50  &#34;))
+	if err != nil {
+		t.Fatalf(&#34;unexpected error: %v&#34;, err)
+	}
+	if want := []int{1, 2, 3, -4, 50}; !slices.Equal(got, want) {
+		t.Fatalf(&#34;got %v, want %v&#34;, got, want)
+	}
+}
+
+func TestReadNumbersEmpty(t *testing.T) {
+	got, err := ReadNumbers(strings.NewReader(&#34;&#34;))
+	if err != nil || len(got) != 0 {
+		t.Fatalf(&#34;got %v, %v; want no numbers and no error&#34;, got, err)
+	}
+}
+
+func TestReadNumbersBadToken(t *testing.T) {
+	_, err := ReadNumbers(strings.NewReader(&#34;1 two 3&#34;))
+	if err == nil {
+		t.Fatal(&#34;want an error for the token \&#34;two\&#34;&#34;)
+	}
+	if !strings.Contains(err.Error(), `&#34;two&#34;`) {
+		t.Fatalf(&#34;error %q should name the bad token \&#34;two\&#34;&#34;, err)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>A <code>bufio.Scanner</code> with <code>sc.Split(bufio.ScanWords)</code> gives one token per <code>Scan</code>. Quote the token with <code>%q</code> and wrap the strconv error with <code>%w</code>; check <code>sc.Err()</code> at the end.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex16-readnumbers/readnumbers.go"><pre><code class="language-go">// Package readnumbers is exercise 16.
+package readnumbers
+
+import (
+	&#34;bufio&#34;
+	&#34;fmt&#34;
+	&#34;io&#34;
+	&#34;strconv&#34;
+)
+
+// ReadNumbers reads whitespace-separated integers from r, across any number of
+// lines. A token that isn&#39;t an integer stops reading with an error that
+// quotes the token.
+func ReadNumbers(r io.Reader) ([]int, error) {
+	sc := bufio.NewScanner(r)
+	sc.Split(bufio.ScanWords) // one token per Scan, whatever the whitespace
+	var nums []int
+	for sc.Scan() {
+		n, err := strconv.Atoi(sc.Text())
+		if err != nil {
+			return nil, fmt.Errorf(&#34;bad number %q: %w&#34;, sc.Text(), err)
+		}
+		nums = append(nums, n)
+	}
+	return nums, sc.Err() // a read error, if any
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex17" data-topic="57-time" data-part="Part 1B" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">17</span>
+      <h3>Days until</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 57: <a href="topics/57-time.html">Dates, Times &amp; Durations</a></p>
+    <p>Count calendar days from <code>from</code> to <code>to</code> as seen on a calendar in <code>from</code>'s time zone: 23:00 today to 01:00 tomorrow is 1 day. The result is negative for past dates and must be right across DST changes.</p>
+    <pre class="ex-example">DaysUntil(Dec 29 23:00, Dec 30 01:00) → 1
+DaysUntil(Dec 29, Dec 25)             → -4</pre>
+    <figure class="code" data-src="practice/ex17-daysuntil/daysuntil.go"><pre><code class="language-go">// Package daysuntil is exercise 17.
+package daysuntil
+
+import &#34;time&#34;
+
+// DaysUntil counts calendar days from from to to, as seen on a calendar in
+// from&#39;s time zone: 23:00 today to 01:00 tomorrow is 1 day. It is negative
+// when to is in the past.
+func DaysUntil(from, to time.Time) int {
+	panic(&#34;TODO: compare calendar dates, not durations (Topic 57)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex17-daysuntil/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex17-daysuntil/daysuntil_test.go"><pre><code class="language-go">package daysuntil
+
+import (
+	&#34;testing&#34;
+	&#34;time&#34;
+	_ &#34;time/tzdata&#34; // zone data for the test, on any machine
+)
+
+func zone(t *testing.T, name string) *time.Location {
+	t.Helper()
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loc
+}
+
+func TestDaysUntil(t *testing.T) {
+	ist := zone(t, &#34;Asia/Kolkata&#34;)
+	ny := zone(t, &#34;America/New_York&#34;)
+	cases := []struct {
+		name     string
+		from, to time.Time
+		want     int
+	}{
+		{&#34;same day&#34;, time.Date(2026, 12, 29, 10, 0, 0, 0, ist), time.Date(2026, 12, 29, 22, 0, 0, 0, ist), 0},
+		{&#34;two hours but next day&#34;, time.Date(2026, 12, 29, 23, 0, 0, 0, ist), time.Date(2026, 12, 30, 1, 0, 0, 0, ist), 1},
+		{&#34;across a year&#34;, time.Date(2026, 12, 31, 12, 0, 0, 0, ist), time.Date(2027, 1, 1, 9, 0, 0, 0, ist), 1},
+		{&#34;past is negative&#34;, time.Date(2026, 12, 29, 9, 0, 0, 0, ist), time.Date(2026, 12, 25, 9, 0, 0, 0, ist), -4},
+		{&#34;to is read in from&#39;s zone&#34;, time.Date(2026, 12, 29, 10, 0, 0, 0, ist), time.Date(2026, 12, 29, 20, 0, 0, 0, time.UTC), 1},
+		{&#34;across a DST change&#34;, time.Date(2026, 3, 7, 12, 0, 0, 0, ny), time.Date(2026, 3, 9, 12, 0, 0, 0, ny), 2},
+		{&#34;leap day&#34;, time.Date(2028, 2, 28, 0, 0, 0, 0, ist), time.Date(2028, 3, 1, 0, 0, 0, 0, ist), 2},
+	}
+	for _, tc := range cases {
+		if got := DaysUntil(tc.from, tc.to); got != tc.want {
+			t.Errorf(&#34;%s: DaysUntil = %d, want %d&#34;, tc.name, got, tc.want)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p><code>to.Sub(from).Hours() / 24</code> counts 24-hour periods, not calendar days, and a DST day is 23 or 25 hours long. Take each date's year, month and day (after <code>to.In(from.Location())</code>), rebuild both at midnight UTC, then divide.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex17-daysuntil/daysuntil.go"><pre><code class="language-go">// Package daysuntil is exercise 17.
+package daysuntil
+
+import &#34;time&#34;
+
+// DaysUntil counts calendar days from from to to, as seen on a calendar in
+// from&#39;s time zone: 23:00 today to 01:00 tomorrow is 1 day. It is negative
+// when to is in the past.
+func DaysUntil(from, to time.Time) int {
+	loc := from.Location()
+	y1, m1, d1 := from.Date()
+	y2, m2, d2 := to.In(loc).Date()
+	// Midnight UTC on each calendar date: every UTC day is exactly 24 hours
+	// long, so DST changes can&#39;t make the division come out wrong.
+	a := time.Date(y1, m1, d1, 0, 0, 0, 0, time.UTC)
+	b := time.Date(y2, m2, d2, 0, 0, 0, 0, time.UTC)
+	return int(b.Sub(a).Hours() / 24)
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex18" data-topic="57-time" data-part="Part 1B" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">18</span>
+      <h3>Time ago</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 57: <a href="topics/57-time.html">Dates, Times &amp; Durations</a></p>
+    <p>Describe a duration like a social feed: <code>"just now"</code> under a minute (and for negative durations), then <code>"1 minute ago"</code>, <code>"5 minutes ago"</code>, hours and days, always rounding down.</p>
+    <pre class="ex-example">Ago(90 * time.Second) → "1 minute ago"
+Ago(72 * time.Hour)   → "3 days ago"</pre>
+    <figure class="code" data-src="practice/ex18-ago/ago.go"><pre><code class="language-go">// Package ago is exercise 18.
+package ago
+
+import &#34;time&#34;
+
+// Ago describes how long ago something happened: &#34;just now&#34; under a minute
+// (including negative durations), then &#34;N minute(s) ago&#34;, &#34;N hour(s) ago&#34; and
+// &#34;N day(s) ago&#34;, always rounding down.
+func Ago(d time.Duration) string {
+	panic(&#34;TODO: divide the Duration by time.Minute, time.Hour, ...&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex18-ago/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex18-ago/ago_test.go"><pre><code class="language-go">package ago
+
+import (
+	&#34;testing&#34;
+	&#34;time&#34;
+)
+
+func TestAgo(t *testing.T) {
+	cases := []struct {
+		d    time.Duration
+		want string
+	}{
+		{-5 * time.Second, &#34;just now&#34;},
+		{0, &#34;just now&#34;},
+		{59 * time.Second, &#34;just now&#34;},
+		{time.Minute, &#34;1 minute ago&#34;},
+		{5*time.Minute + 30*time.Second, &#34;5 minutes ago&#34;},
+		{59 * time.Minute, &#34;59 minutes ago&#34;},
+		{time.Hour, &#34;1 hour ago&#34;},
+		{23*time.Hour + 59*time.Minute, &#34;23 hours ago&#34;},
+		{24 * time.Hour, &#34;1 day ago&#34;},
+		{72*time.Hour + time.Minute, &#34;3 days ago&#34;},
+	}
+	for _, tc := range cases {
+		if got := Ago(tc.d); got != tc.want {
+			t.Errorf(&#34;Ago(%v) = %q, want %q&#34;, tc.d, got, tc.want)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Dividing durations gives a count: <code>int(d / time.Minute)</code>. A small helper can handle the singular and plural forms.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex18-ago/ago.go"><pre><code class="language-go">// Package ago is exercise 18.
+package ago
+
+import (
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+// Ago describes how long ago something happened: &#34;just now&#34; under a minute
+// (including negative durations), then &#34;N minute(s) ago&#34;, &#34;N hour(s) ago&#34; and
+// &#34;N day(s) ago&#34;, always rounding down.
+func Ago(d time.Duration) string {
+	switch {
+	case d &lt; time.Minute:
+		return &#34;just now&#34;
+	case d &lt; time.Hour:
+		return plural(int(d/time.Minute), &#34;minute&#34;)
+	case d &lt; 24*time.Hour:
+		return plural(int(d/time.Hour), &#34;hour&#34;)
+	default:
+		return plural(int(d/(24*time.Hour)), &#34;day&#34;)
+	}
+}
+
+func plural(n int, unit string) string {
+	if n == 1 {
+		return fmt.Sprintf(&#34;1 %s ago&#34;, unit)
+	}
+	return fmt.Sprintf(&#34;%d %ss ago&#34;, n, unit)
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex19" data-topic="58-recursion" data-part="Part 1B" data-level="warm-up">
+    <header class="ex-head">
+      <span class="ex-n">19</span>
+      <h3>Fast power</h3>
+      <span class="ex-level ex-level-warm-up">Warm-up</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 58: <a href="topics/58-recursion.html">Recursion</a></p>
+    <p>Compute <code>base</code> to the power <code>exp</code> (<code>exp</code> ≥ 0) recursively, in about log₂(exp) steps.</p>
+    <pre class="ex-example">Power(2, 10) → 1024
+Power(1, 1_000_000_000) → 1, instantly</pre>
+    <figure class="code" data-src="practice/ex19-power/power.go"><pre><code class="language-go">// Package power is exercise 19.
+package power
+
+// Power returns base raised to exp (exp &gt;= 0) using recursion and
+// exponentiation by squaring, so it needs about log2(exp) steps.
+func Power(base, exp int) int {
+	panic(&#34;TODO: x^n = (x^(n/2))^2, times x when n is odd (Topic 58)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex19-power/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex19-power/power_test.go"><pre><code class="language-go">package power
+
+import &#34;testing&#34;
+
+func TestPower(t *testing.T) {
+	cases := []struct{ base, exp, want int }{
+		{2, 10, 1024},
+		{3, 0, 1},
+		{0, 0, 1},
+		{0, 5, 0},
+		{5, 3, 125},
+		{-2, 3, -8},
+		{-2, 4, 16},
+		{2, 62, 1 &lt;&lt; 62},
+		{1, 1_000_000_000, 1}, // a loop of a billion steps would be slow
+	}
+	for _, tc := range cases {
+		if got := Power(tc.base, tc.exp); got != tc.want {
+			t.Errorf(&#34;Power(%d, %d) = %d, want %d&#34;, tc.base, tc.exp, got, tc.want)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>x<sup>n</sup> = (x<sup>n/2</sup>)², times x when n is odd. Compute the half once and square it; calling <code>Power</code> twice would undo the speed-up. Base case: exp 0 → 1.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex19-power/power.go"><pre><code class="language-go">// Package power is exercise 19.
+package power
+
+// Power returns base raised to exp (exp &gt;= 0) using recursion and
+// exponentiation by squaring, so it needs about log2(exp) steps.
+func Power(base, exp int) int {
+	if exp == 0 {
+		return 1 // base case
+	}
+	half := Power(base, exp/2) // solve the half-size problem once
+	if exp%2 == 0 {
+		return half * half
+	}
+	return half * half * base
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex20" data-topic="58-recursion" data-part="Part 1B" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">20</span>
+      <h3>Tree depth</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 58: <a href="topics/58-recursion.html">Recursion</a></p>
+    <p>Return the number of nodes on the longest path from a node down to a leaf. A nil tree has depth 0 and a single node has depth 1.</p>
+    <pre class="ex-example">1 → (2, 3 → 4 → 5, 6)
+Depth → 4</pre>
+    <figure class="code" data-src="practice/ex20-treedepth/treedepth.go"><pre><code class="language-go">// Package treedepth is exercise 20.
+package treedepth
+
+// Node is a tree node with any number of children.
+type Node struct {
+	Val      int
+	Children []*Node
+}
+
+// Depth returns the number of nodes on the longest path from n down to a
+// leaf. A nil tree has depth 0, a single node depth 1.
+func Depth(n *Node) int {
+	panic(&#34;TODO: 1 + the deepest child; what&#39;s the base case?&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex20-treedepth/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex20-treedepth/treedepth_test.go"><pre><code class="language-go">package treedepth
+
+import &#34;testing&#34;
+
+func TestDepth(t *testing.T) {
+	leaf := func(v int) *Node { return &amp;Node{Val: v} }
+	deep := &amp;Node{Val: 1, Children: []*Node{
+		leaf(2),
+		{Val: 3, Children: []*Node{
+			{Val: 4, Children: []*Node{leaf(5)}},
+		}},
+		leaf(6),
+	}}
+	cases := []struct {
+		name string
+		n    *Node
+		want int
+	}{
+		{&#34;nil&#34;, nil, 0},
+		{&#34;single node&#34;, leaf(1), 1},
+		{&#34;one level of children&#34;, &amp;Node{Val: 1, Children: []*Node{leaf(2), leaf(3)}}, 2},
+		{&#34;uneven branches&#34;, deep, 4},
+	}
+	for _, tc := range cases {
+		if got := Depth(tc.n); got != tc.want {
+			t.Errorf(&#34;%s: Depth = %d, want %d&#34;, tc.name, got, tc.want)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Depth is 1 plus the deepest child's depth. The base case is the nil node; a leaf then needs no special case.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex20-treedepth/treedepth.go"><pre><code class="language-go">// Package treedepth is exercise 20.
+package treedepth
+
+// Node is a tree node with any number of children.
+type Node struct {
+	Val      int
+	Children []*Node
+}
+
+// Depth returns the number of nodes on the longest path from n down to a
+// leaf. A nil tree has depth 0, a single node depth 1.
+func Depth(n *Node) int {
+	if n == nil {
+		return 0 // base case
+	}
+	deepest := 0
+	for _, c := range n.Children {
+		deepest = max(deepest, Depth(c))
+	}
+	return 1 + deepest
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex21" data-topic="59-text-processing" data-part="Part 1B" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">21</span>
+      <h3>Parse key=value pairs</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 59: <a href="topics/59-text-processing.html">Text Processing: strconv, regexp &amp; unicode</a></p>
+    <p>Parse <code>"a=1, b=22"</code> into <code>map[string]int</code>. Ignore spaces around keys and values; a repeated key keeps its last value; <code>""</code> gives an empty map. A pair without <code>=</code> or a key, or a non-integer value, is an error, and number errors must be wrapped.</p>
+    <pre class="ex-example">ParseKV("a=1, b=22") → map[a:1 b:22], nil
+ParseKV("b=two")     → error wrapping *strconv.NumError</pre>
+    <figure class="code" data-src="practice/ex21-parsekv/parsekv.go"><pre><code class="language-go">// Package parsekv is exercise 21.
+package parsekv
+
+// ParseKV parses &#34;key=value&#34; pairs separated by commas, such as &#34;a=1, b=22&#34;,
+// into a map. Spaces around keys and values are ignored, a repeated key keeps
+// its last value, and &#34;&#34; gives an empty map. A pair without &#34;=&#34; or a key, or
+// a value that isn&#39;t an integer, is an error; number errors are wrapped.
+func ParseKV(s string) (map[string]int, error) {
+	panic(&#34;TODO: strings.Split, strings.Cut, strings.TrimSpace, strconv.Atoi&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex21-parsekv/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex21-parsekv/parsekv_test.go"><pre><code class="language-go">package parsekv
+
+import (
+	&#34;errors&#34;
+	&#34;maps&#34;
+	&#34;strconv&#34;
+	&#34;testing&#34;
+)
+
+func TestParseKV(t *testing.T) {
+	cases := []struct {
+		in   string
+		want map[string]int
+	}{
+		{&#34;a=1, b=22&#34;, map[string]int{&#34;a&#34;: 1, &#34;b&#34;: 22}},
+		{&#34;  x = -3 ,y=4&#34;, map[string]int{&#34;x&#34;: -3, &#34;y&#34;: 4}},
+		{&#34;a=1,a=2&#34;, map[string]int{&#34;a&#34;: 2}},
+		{&#34;&#34;, map[string]int{}},
+	}
+	for _, tc := range cases {
+		got, err := ParseKV(tc.in)
+		if err != nil || got == nil || !maps.Equal(got, tc.want) {
+			t.Errorf(&#34;ParseKV(%q) = %v, %v; want %v, nil&#34;, tc.in, got, err, tc.want)
+		}
+	}
+}
+
+func TestParseKVBadNumber(t *testing.T) {
+	_, err := ParseKV(&#34;a=1, b=two&#34;)
+	var numErr *strconv.NumError
+	if !errors.As(err, &amp;numErr) {
+		t.Fatalf(&#34;error %v should wrap the *strconv.NumError (use %%w)&#34;, err)
+	}
+}
+
+func TestParseKVMissingEquals(t *testing.T) {
+	for _, in := range []string{&#34;a&#34;, &#34;a=1, b&#34;, &#34;=3&#34;} {
+		if _, err := ParseKV(in); err == nil {
+			t.Errorf(&#34;ParseKV(%q): want an error&#34;, in)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p><code>strings.Split</code> on commas, <code>strings.Cut</code> on <code>=</code>, <code>strings.TrimSpace</code>, then <code>strconv.Atoi</code>. Wrap with <code>fmt.Errorf("key %q: %w", k, err)</code> so <code>errors.As</code> still finds the <code>*strconv.NumError</code>.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex21-parsekv/parsekv.go"><pre><code class="language-go">// Package parsekv is exercise 21.
+package parsekv
+
+import (
+	&#34;fmt&#34;
+	&#34;strconv&#34;
+	&#34;strings&#34;
+)
+
+// ParseKV parses &#34;key=value&#34; pairs separated by commas, such as &#34;a=1, b=22&#34;,
+// into a map. Spaces around keys and values are ignored, a repeated key keeps
+// its last value, and &#34;&#34; gives an empty map. A pair without &#34;=&#34; or a key, or
+// a value that isn&#39;t an integer, is an error; number errors are wrapped.
+func ParseKV(s string) (map[string]int, error) {
+	out := map[string]int{}
+	if strings.TrimSpace(s) == &#34;&#34; {
+		return out, nil
+	}
+	for pair := range strings.SplitSeq(s, &#34;,&#34;) {
+		k, v, ok := strings.Cut(pair, &#34;=&#34;)
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		if !ok || k == &#34;&#34; {
+			return nil, fmt.Errorf(&#34;pair %q: want key=value&#34;, strings.TrimSpace(pair))
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return nil, fmt.Errorf(&#34;key %q: %w&#34;, k, err)
+		}
+		out[k] = n
+	}
+	return out, nil
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex22" data-topic="59-text-processing" data-part="Part 1B" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">22</span>
+      <h3>Extract emails</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 59: <a href="topics/59-text-processing.html">Text Processing: strconv, regexp &amp; unicode</a></p>
+    <p>Find the email addresses in a text with a regular expression. Return each once, in the order they first appear.</p>
+    <pre class="ex-example">ExtractEmails("Mail a@b.in or Ops@Shop.com; again a@b.in.")
+→ ["a@b.in" "Ops@Shop.com"]</pre>
+    <figure class="code" data-src="practice/ex22-emails/emails.go"><pre><code class="language-go">// Package emails is exercise 22.
+package emails
+
+// ExtractEmails returns the email addresses found in text, without
+// duplicates, in the order they first appear.
+func ExtractEmails(text string) []string {
+	panic(&#34;TODO: a package-level regexp, FindAllString, and a seen map&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex22-emails/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex22-emails/emails_test.go"><pre><code class="language-go">package emails
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func TestExtractEmails(t *testing.T) {
+	cases := []struct {
+		in   string
+		want []string
+	}{
+		{&#34;Mail a@b.in or Ops@Shop.com; again a@b.in.&#34;, []string{&#34;a@b.in&#34;, &#34;Ops@Shop.com&#34;}},
+		{&#34;&lt;asha.k+orders@mail.example.co.in&gt;, ravi_99@x.io&#34;, []string{&#34;asha.k+orders@mail.example.co.in&#34;, &#34;ravi_99@x.io&#34;}},
+		{&#34;not an email: a@b, @x.com, user@&#34;, nil},
+	}
+	for _, tc := range cases {
+		got := ExtractEmails(tc.in)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf(&#34;ExtractEmails(%q) = %q, want %q&#34;, tc.in, got, tc.want)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Compile the pattern once at package level. The domain needs at least one dot and a final part of two or more letters, so <code>a@b</code> doesn't match and the trailing full stop isn't included. Use a <code>map[string]bool</code> for seen addresses.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex22-emails/emails.go"><pre><code class="language-go">// Package emails is exercise 22.
+package emails
+
+import &#34;regexp&#34;
+
+// Compile once, at package level.
+var emailRe = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`)
+
+// ExtractEmails returns the email addresses found in text, without
+// duplicates, in the order they first appear.
+func ExtractEmails(text string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, m := range emailRe.FindAllString(text, -1) {
+		if !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	return out
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex23" data-topic="60-sort-math-rand" data-part="Part 1B" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">23</span>
+      <h3>Top N</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 60: <a href="topics/60-sort-math-rand.html">Sorting, Math &amp; Random Numbers</a></p>
+    <p>Return the names with the <code>n</code> highest scores: score high to low, ties by name A to Z. <code>n</code> larger than the map returns everyone; <code>n</code> ≤ 0 returns an empty, non-nil slice.</p>
+    <pre class="ex-example">scores: asha 90, zoe 90, li 99, ravi 75
+TopN(scores, 3) → ["li" "asha" "zoe"]</pre>
+    <figure class="code" data-src="practice/ex23-topn/topn.go"><pre><code class="language-go">// Package topn is exercise 23.
+package topn
+
+// TopN returns the names of the n highest scores: score high to low, ties by
+// name A to Z. n larger than the map returns everyone; n &lt;= 0 returns an
+// empty, non-nil slice.
+func TopN(scores map[string]int, n int) []string {
+	panic(&#34;TODO: collect the keys, slices.SortFunc with cmp.Or (Topic 60)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex23-topn/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex23-topn/topn_test.go"><pre><code class="language-go">package topn
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func TestTopN(t *testing.T) {
+	scores := map[string]int{&#34;asha&#34;: 90, &#34;ravi&#34;: 75, &#34;zoe&#34;: 90, &#34;ben&#34;: 60, &#34;li&#34;: 99}
+	cases := []struct {
+		n    int
+		want []string
+	}{
+		{3, []string{&#34;li&#34;, &#34;asha&#34;, &#34;zoe&#34;}},
+		{1, []string{&#34;li&#34;}},
+		{10, []string{&#34;li&#34;, &#34;asha&#34;, &#34;zoe&#34;, &#34;ravi&#34;, &#34;ben&#34;}},
+		{0, []string{}},
+		{-1, []string{}},
+	}
+	for _, tc := range cases {
+		got := TopN(scores, tc.n)
+		if got == nil || !slices.Equal(got, tc.want) {
+			t.Errorf(&#34;TopN(scores, %d) = %q, want %q&#34;, tc.n, got, tc.want)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p><code>slices.Collect(maps.Keys(scores))</code>, then <code>slices.SortFunc</code> with <code>cmp.Or(cmp.Compare(scores[b], scores[a]), cmp.Compare(a, b))</code>. Clamp <code>n</code> before slicing.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex23-topn/topn.go"><pre><code class="language-go">// Package topn is exercise 23.
+package topn
+
+import (
+	&#34;cmp&#34;
+	&#34;maps&#34;
+	&#34;slices&#34;
+)
+
+// TopN returns the names of the n highest scores: score high to low, ties by
+// name A to Z. n larger than the map returns everyone; n &lt;= 0 returns an
+// empty, non-nil slice.
+func TopN(scores map[string]int, n int) []string {
+	names := slices.Collect(maps.Keys(scores)) // map order is random
+	slices.SortFunc(names, func(a, b string) int {
+		return cmp.Or(cmp.Compare(scores[b], scores[a]), cmp.Compare(a, b))
+	})
+	return names[:max(0, min(n, len(names)))]
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex24" data-topic="60-sort-math-rand" data-part="Part 1B" data-level="stretch">
+    <header class="ex-head">
+      <span class="ex-n">24</span>
+      <h3>Random sample</h3>
+      <span class="ex-level ex-level-stretch">Stretch</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 60: <a href="topics/60-sort-math-rand.html">Sorting, Math &amp; Random Numbers</a></p>
+    <p>Return <code>k</code> different items in random order, using the given <code>*rand.Rand</code> so the same seed always gives the same result. <code>k</code> larger than the input returns everything, shuffled; <code>k</code> ≤ 0 returns nothing. Don't modify the input.</p>
+    <pre class="ex-example">r := rand.New(rand.NewPCG(7, 7))
+Sample(r, letters, 3) → 3 distinct letters, same every run</pre>
+    <figure class="code" data-src="practice/ex24-sample/sample.go"><pre><code class="language-go">// Package sample is exercise 24.
+package sample
+
+import &#34;math/rand/v2&#34;
+
+// Sample returns k different items of s in random order, using r so that the
+// same seed always gives the same result. k larger than len(s) returns all of
+// s, shuffled; k &lt;= 0 returns none. s is not modified.
+func Sample(r *rand.Rand, s []string, k int) []string {
+	panic(&#34;TODO: picking r.IntN(len(s)) k times can repeat items; think shuffle&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex24-sample/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex24-sample/sample_test.go"><pre><code class="language-go">package sample
+
+import (
+	&#34;math/rand/v2&#34;
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+var letters = []string{&#34;a&#34;, &#34;b&#34;, &#34;c&#34;, &#34;d&#34;, &#34;e&#34;, &#34;f&#34;, &#34;g&#34;, &#34;h&#34;}
+
+func TestSampleNoRepeats(t *testing.T) {
+	for seed := uint64(1); seed &lt;= 50; seed++ {
+		got := Sample(rand.New(rand.NewPCG(seed, 0)), letters, 5)
+		if len(got) != 5 {
+			t.Fatalf(&#34;seed %d: got %d items, want 5&#34;, seed, len(got))
+		}
+		seen := map[string]bool{}
+		for _, s := range got {
+			if seen[s] || !slices.Contains(letters, s) {
+				t.Fatalf(&#34;seed %d: %q has a repeat or an unknown item&#34;, seed, got)
+			}
+			seen[s] = true
+		}
+	}
+}
+
+func TestSampleSameSeedSameResult(t *testing.T) {
+	a := Sample(rand.New(rand.NewPCG(7, 7)), letters, 4)
+	b := Sample(rand.New(rand.NewPCG(7, 7)), letters, 4)
+	if !slices.Equal(a, b) {
+		t.Fatalf(&#34;same seed gave %q and %q&#34;, a, b)
+	}
+}
+
+func TestSampleIsRandom(t *testing.T) {
+	first := Sample(rand.New(rand.NewPCG(1, 0)), letters, 3)
+	for seed := uint64(2); seed &lt;= 20; seed++ {
+		if !slices.Equal(first, Sample(rand.New(rand.NewPCG(seed, 0)), letters, 3)) {
+			return
+		}
+	}
+	t.Fatal(&#34;20 different seeds all gave the same sample&#34;)
+}
+
+func TestSampleAllShuffled(t *testing.T) {
+	shuffled := false
+	for seed := uint64(1); seed &lt;= 20; seed++ {
+		got := Sample(rand.New(rand.NewPCG(seed, 0)), letters, 100)
+		sorted := slices.Sorted(slices.Values(got))
+		if !slices.Equal(sorted, letters) {
+			t.Fatalf(&#34;k &gt; len should return every item once, got %q&#34;, got)
+		}
+		if !slices.Equal(got, letters) {
+			shuffled = true
+		}
+	}
+	if !shuffled {
+		t.Fatal(&#34;k &gt; len should shuffle, but the order never changed&#34;)
+	}
+}
+
+func TestSampleKeepsInputAndEdges(t *testing.T) {
+	in := slices.Clone(letters)
+	Sample(rand.New(rand.NewPCG(3, 3)), in, 8)
+	if !slices.Equal(in, letters) {
+		t.Fatalf(&#34;Sample modified its input: %q&#34;, in)
+	}
+	if got := Sample(rand.New(rand.NewPCG(1, 1)), letters, 0); len(got) != 0 {
+		t.Fatalf(&#34;k = 0 gave %q&#34;, got)
+	}
+	if got := Sample(rand.New(rand.NewPCG(1, 1)), nil, 3); len(got) != 0 {
+		t.Fatalf(&#34;empty input gave %q&#34;, got)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Picking <code>r.IntN(len(s))</code> <code>k</code> times can pick the same item twice. Shuffle a copy (<code>slices.Clone</code>, then <code>r.Shuffle</code>) and take the first <code>k</code>.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex24-sample/sample.go"><pre><code class="language-go">// Package sample is exercise 24.
+package sample
+
+import (
+	&#34;math/rand/v2&#34;
+	&#34;slices&#34;
+)
+
+// Sample returns k different items of s in random order, using r so that the
+// same seed always gives the same result. k larger than len(s) returns all of
+// s, shuffled; k &lt;= 0 returns none. s is not modified.
+func Sample(r *rand.Rand, s []string, k int) []string {
+	out := slices.Clone(s) // shuffle a copy, never the caller&#39;s slice
+	r.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+	return out[:max(0, min(k, len(out)))]
+}
+</code></pre></figure>
+    </details>
+  </article>
+</section>
+<section class="px-part" data-part="Part 2">
+  <h2>Part 2 — Types &amp; Design</h2>
+  <article class="ex" id="ex25" data-topic="13-structs-methods" data-part="Part 2" data-level="warm-up">
+    <header class="ex-head">
+      <span class="ex-n">25</span>
+      <h3>Rectangle methods</h3>
+      <span class="ex-level ex-level-warm-up">Warm-up</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 13: <a href="topics/13-structs-methods.html">Structs &amp; Methods</a></p>
+    <p>Give <code>Rect</code> value-receiver methods <code>Area</code> and <code>Perimeter</code>, and a <code>Scale(f)</code> method that changes the rectangle itself.</p>
+    <pre class="ex-example">r := Rect{W: 3, H: 4}
+r.Area() → 12; r.Scale(2); r → {W:6 H:8}</pre>
+    <figure class="code" data-src="practice/ex25-rect/rect.go"><pre><code class="language-go">// Package rect is exercise 25.
+package rect
+
+// Rect is a rectangle with width W and height H.
+type Rect struct{ W, H float64 }
+
+// Area returns W × H.
+func (r Rect) Area() float64 { panic(&#34;TODO&#34;) }
+
+// Perimeter returns the length around the rectangle.
+func (r Rect) Perimeter() float64 { panic(&#34;TODO&#34;) }
+
+// Scale multiplies both sides by f, changing r itself.
+func (r *Rect) Scale(f float64) {
+	panic(&#34;TODO: why does this method have a pointer receiver?&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex25-rect/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex25-rect/rect_test.go"><pre><code class="language-go">package rect
+
+import &#34;testing&#34;
+
+func TestRect(t *testing.T) {
+	r := Rect{W: 3, H: 4}
+	if r.Area() != 12 || r.Perimeter() != 14 {
+		t.Fatalf(&#34;Rect{3,4}: area %v perimeter %v, want 12 and 14&#34;, r.Area(), r.Perimeter())
+	}
+}
+
+func TestRectScale(t *testing.T) {
+	r := Rect{W: 3, H: 4}
+	r.Scale(2) // needs a pointer receiver to change r
+	if r.W != 6 || r.H != 8 {
+		t.Fatalf(&#34;after Scale(2): %+v, want {W:6 H:8}&#34;, r)
+	}
+	if r.Area() != 48 {
+		t.Fatalf(&#34;area after Scale(2) = %v, want 48&#34;, r.Area())
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p><code>Scale</code> needs a pointer receiver, <code>(r *Rect)</code>; with a value receiver it would scale a copy. <code>r.Scale(2)</code> still works on a <code>Rect</code> variable, because Go takes its address for you.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex25-rect/rect.go"><pre><code class="language-go">// Package rect is exercise 25.
+package rect
+
+// Rect is a rectangle with width W and height H.
+type Rect struct{ W, H float64 }
+
+// Area returns W × H.
+func (r Rect) Area() float64 { return r.W * r.H }
+
+// Perimeter returns the length around the rectangle.
+func (r Rect) Perimeter() float64 { return 2 * (r.W + r.H) }
+
+// Scale multiplies both sides by f, changing r itself.
+func (r *Rect) Scale(f float64) {
+	r.W *= f // pointer receiver: changes the caller&#39;s Rect, not a copy
+	r.H *= f
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex26" data-topic="13-structs-methods" data-part="Part 2" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">26</span>
+      <h3>Bank account</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 13: <a href="topics/13-structs-methods.html">Structs &amp; Methods</a></p>
+    <p>Write an <code>Account</code> whose zero value is ready to use, with <code>Deposit</code>, <code>Withdraw</code> (false, and no change, if the amount isn't positive or the balance can't cover it) and <code>Balance</code>. Ignore non-positive deposits.</p>
+    <pre class="ex-example">var a Account
+a.Deposit(100)
+a.Withdraw(101) → false; a.Balance() → 100</pre>
+    <figure class="code" data-src="practice/ex26-account/account.go"><pre><code class="language-go">// Package account is exercise 26.
+package account
+
+// Account holds money in paise. The balance is unexported, so the only way
+// to change it is through the methods, which keep it from going negative.
+type Account struct {
+	// TODO: add an unexported field
+}
+
+// Deposit adds amount; non-positive amounts are ignored.
+func (a *Account) Deposit(amount int) { panic(&#34;TODO&#34;) }
+
+// Withdraw removes amount if it is positive and the balance covers it, and
+// reports whether it did.
+func (a *Account) Withdraw(amount int) bool { panic(&#34;TODO&#34;) }
+
+// Balance returns the current balance.
+func (a *Account) Balance() int { panic(&#34;TODO&#34;) }
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex26-account/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex26-account/account_test.go"><pre><code class="language-go">package account
+
+import &#34;testing&#34;
+
+func TestAccount(t *testing.T) {
+	var a Account // the zero value must be ready to use
+	if a.Balance() != 0 {
+		t.Fatalf(&#34;new account balance = %d, want 0&#34;, a.Balance())
+	}
+	a.Deposit(500)
+	a.Deposit(250)
+	if !a.Withdraw(300) {
+		t.Fatal(&#34;Withdraw(300) with 750 available returned false&#34;)
+	}
+	if got := a.Balance(); got != 450 {
+		t.Fatalf(&#34;balance = %d, want 450&#34;, got)
+	}
+}
+
+func TestAccountRejectsOverdraft(t *testing.T) {
+	var a Account
+	a.Deposit(100)
+	if a.Withdraw(101) {
+		t.Fatal(&#34;Withdraw(101) with 100 available returned true&#34;)
+	}
+	if a.Balance() != 100 {
+		t.Fatalf(&#34;a failed withdrawal changed the balance to %d&#34;, a.Balance())
+	}
+}
+
+func TestAccountIgnoresNonPositive(t *testing.T) {
+	var a Account
+	a.Deposit(100)
+	a.Deposit(-50)
+	a.Deposit(0)
+	if a.Withdraw(-10) || a.Withdraw(0) {
+		t.Fatal(&#34;Withdraw of a non-positive amount returned true&#34;)
+	}
+	if a.Balance() != 100 {
+		t.Fatalf(&#34;balance = %d, want 100&#34;, a.Balance())
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Keep the balance in an unexported field so only the methods can change it, and give every method a pointer receiver.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex26-account/account.go"><pre><code class="language-go">// Package account is exercise 26.
+package account
+
+// Account holds money in paise. The balance is unexported, so the only way
+// to change it is through the methods, which keep it from going negative.
+type Account struct {
+	balance int
+}
+
+// Deposit adds amount; non-positive amounts are ignored.
+func (a *Account) Deposit(amount int) {
+	if amount &gt; 0 {
+		a.balance += amount
+	}
+}
+
+// Withdraw removes amount if it is positive and the balance covers it, and
+// reports whether it did.
+func (a *Account) Withdraw(amount int) bool {
+	if amount &lt;= 0 || amount &gt; a.balance {
+		return false
+	}
+	a.balance -= amount
+	return true
+}
+
+// Balance returns the current balance.
+func (a *Account) Balance() int { return a.balance }
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex27" data-topic="14-interfaces" data-part="Part 2" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">27</span>
+      <h3>Shapes and interfaces</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 14: <a href="topics/14-interfaces.html">Interfaces</a></p>
+    <p>Implement <code>Area</code> for <code>Circle</code> and <code>Square</code>, then <code>TotalArea</code>, which adds up the areas of any <code>[]Shape</code>.</p>
+    <pre class="ex-example">TotalArea([]Shape{Circle{R: 1}, Square{Side: 2}}) → π + 4</pre>
+    <figure class="code" data-src="practice/ex27-shapes/shapes.go"><pre><code class="language-go">// Package shapes is exercise 27.
+package shapes
+
+// Shape is anything with an area.
+type Shape interface {
+	Area() float64
+}
+
+// Circle has radius R.
+type Circle struct{ R float64 }
+
+// Square has side length Side.
+type Square struct{ Side float64 }
+
+// Area of a circle: π r².
+func (c Circle) Area() float64 { panic(&#34;TODO: math.Pi&#34;) }
+
+// Area of a square: side².
+func (s Square) Area() float64 { panic(&#34;TODO&#34;) }
+
+// TotalArea adds up the areas of all shapes. It works for any type with an
+// Area method, including ones written later.
+func TotalArea(shapes []Shape) float64 {
+	panic(&#34;TODO&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex27-shapes/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex27-shapes/shapes_test.go"><pre><code class="language-go">package shapes
+
+import (
+	&#34;math&#34;
+	&#34;testing&#34;
+)
+
+func near(a, b float64) bool { return math.Abs(a-b) &lt; 1e-9 }
+
+func TestAreas(t *testing.T) {
+	if got := (Circle{R: 2}).Area(); !near(got, 4*math.Pi) {
+		t.Errorf(&#34;Circle{R: 2}.Area() = %v, want %v&#34;, got, 4*math.Pi)
+	}
+	if got := (Square{Side: 3}).Area(); !near(got, 9) {
+		t.Errorf(&#34;Square{Side: 3}.Area() = %v, want 9&#34;, got)
+	}
+}
+
+func TestTotalArea(t *testing.T) {
+	shapes := []Shape{Circle{R: 1}, Square{Side: 2}, Square{Side: 1}}
+	if got, want := TotalArea(shapes), math.Pi+5; !near(got, want) {
+		t.Fatalf(&#34;TotalArea = %v, want %v&#34;, got, want)
+	}
+	if got := TotalArea(nil); got != 0 {
+		t.Fatalf(&#34;TotalArea(nil) = %v, want 0&#34;, got)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p><code>Circle</code> and <code>Square</code> satisfy <code>Shape</code> just by having an <code>Area() float64</code> method; no declaration needed. <code>TotalArea</code> only calls <code>s.Area()</code>.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex27-shapes/shapes.go"><pre><code class="language-go">// Package shapes is exercise 27.
+package shapes
+
+import &#34;math&#34;
+
+// Shape is anything with an area.
+type Shape interface {
+	Area() float64
+}
+
+// Circle has radius R.
+type Circle struct{ R float64 }
+
+// Square has side length Side.
+type Square struct{ Side float64 }
+
+// Area of a circle: π r².
+func (c Circle) Area() float64 { return math.Pi * c.R * c.R }
+
+// Area of a square: side².
+func (s Square) Area() float64 { return s.Side * s.Side }
+
+// TotalArea adds up the areas of all shapes. It works for any type with an
+// Area method, including ones written later.
+func TotalArea(shapes []Shape) float64 {
+	total := 0.0
+	for _, s := range shapes {
+		total += s.Area() // dynamic dispatch through the interface
+	}
+	return total
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex28" data-topic="14-interfaces" data-part="Part 2" data-level="warm-up">
+    <header class="ex-head">
+      <span class="ex-n">28</span>
+      <h3>A Stringer</h3>
+      <span class="ex-level ex-level-warm-up">Warm-up</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 14: <a href="topics/14-interfaces.html">Interfaces</a></p>
+    <p>Make <code>Stack</code> print as <code>[1 2 3]</code> (bottom first), both through <code>String()</code> and through <code>fmt.Print</code>.</p>
+    <pre class="ex-example">fmt.Sprint(Stack{1, 2, 3}) → "[1 2 3]"
+fmt.Sprint(Stack{})        → "[]"</pre>
+    <figure class="code" data-src="practice/ex28-stringer/stringer.go"><pre><code class="language-go">// Package stringer is exercise 28.
+package stringer
+
+// Stack is a stack of ints; the top is the last element.
+type Stack []int
+
+// String formats the stack like &#34;[1 2 3]&#34;, bottom first.
+func (s Stack) String() string {
+	panic(&#34;TODO: careful, fmt.Sprint(s) in here calls String again&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex28-stringer/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex28-stringer/stringer_test.go"><pre><code class="language-go">package stringer
+
+import (
+	&#34;fmt&#34;
+	&#34;testing&#34;
+)
+
+func TestStackString(t *testing.T) {
+	cases := []struct {
+		s    Stack
+		want string
+	}{
+		{Stack{1, 2, 3}, &#34;[1 2 3]&#34;},
+		{Stack{42}, &#34;[42]&#34;},
+		{Stack{}, &#34;[]&#34;},
+		{nil, &#34;[]&#34;},
+	}
+	for _, tc := range cases {
+		if got := tc.s.String(); got != tc.want {
+			t.Errorf(&#34;String() = %q, want %q&#34;, got, tc.want)
+		}
+		// fmt uses the String method automatically.
+		if got := fmt.Sprint(tc.s); got != tc.want {
+			t.Errorf(&#34;fmt.Sprint = %q, want %q&#34;, got, tc.want)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Careful: <code>fmt.Sprint(s)</code> inside <code>String</code> calls <code>String</code> again, forever. Build the text with <code>strconv.Itoa</code> and <code>strings.Join</code>, or format <code>[]int(s)</code>, which has no methods.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex28-stringer/stringer.go"><pre><code class="language-go">// Package stringer is exercise 28.
+package stringer
+
+import (
+	&#34;strconv&#34;
+	&#34;strings&#34;
+)
+
+// Stack is a stack of ints; the top is the last element.
+type Stack []int
+
+// String formats the stack like &#34;[1 2 3]&#34;, bottom first.
+func (s Stack) String() string {
+	// fmt.Sprint(s) here would call String again, forever. Build the text
+	// by hand (or format []int(s), which has no String method).
+	parts := make([]string, len(s))
+	for i, v := range s {
+		parts[i] = strconv.Itoa(v)
+	}
+	return &#34;[&#34; + strings.Join(parts, &#34; &#34;) + &#34;]&#34;
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex29" data-topic="15-embedding" data-part="Part 2" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">29</span>
+      <h3>Embedding</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 15: <a href="topics/15-embedding.html">Embedding &amp; Composition</a></p>
+    <p><code>Animal.Describe</code> returns <code>"&lt;Name&gt; is an animal"</code>. <code>Dog</code> embeds <code>Animal</code> and has its own <code>Describe</code> returning <code>"&lt;Name&gt; is a &lt;Breed&gt;"</code>.</p>
+    <pre class="ex-example">d := Dog{Animal: Animal{Name: "Rex"}, Breed: "Labrador"}
+d.Describe()        → "Rex is a Labrador"
+d.Animal.Describe() → "Rex is an animal"</pre>
+    <figure class="code" data-src="practice/ex29-embedding/embedding.go"><pre><code class="language-go">// Package embedding is exercise 29.
+package embedding
+
+// Animal has a name.
+type Animal struct{ Name string }
+
+// Describe returns &#34;&lt;Name&gt; is an animal&#34;.
+func (a Animal) Describe() string { panic(&#34;TODO&#34;) }
+
+// Dog embeds Animal, so it gets Name and Describe, and adds a breed.
+type Dog struct {
+	Animal
+	Breed string
+}
+
+// Describe returns &#34;&lt;Name&gt; is a &lt;Breed&gt;&#34;. It shadows Animal.Describe, which
+// is still reachable as d.Animal.Describe().
+func (d Dog) Describe() string { panic(&#34;TODO: d.Name works through embedding&#34;) }
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex29-embedding/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex29-embedding/embedding_test.go"><pre><code class="language-go">package embedding
+
+import &#34;testing&#34;
+
+func TestDescribe(t *testing.T) {
+	a := Animal{Name: &#34;Mittens&#34;}
+	if got := a.Describe(); got != &#34;Mittens is an animal&#34; {
+		t.Errorf(&#34;Animal.Describe() = %q&#34;, got)
+	}
+	d := Dog{Animal: Animal{Name: &#34;Rex&#34;}, Breed: &#34;Labrador&#34;}
+	if d.Name != &#34;Rex&#34; {
+		t.Errorf(&#34;d.Name = %q, want the promoted field \&#34;Rex\&#34;&#34;, d.Name)
+	}
+	if got := d.Describe(); got != &#34;Rex is a Labrador&#34; {
+		t.Errorf(&#34;Dog.Describe() = %q, want \&#34;Rex is a Labrador\&#34;&#34;, got)
+	}
+	if got := d.Animal.Describe(); got != &#34;Rex is an animal&#34; {
+		t.Errorf(&#34;d.Animal.Describe() = %q, want the embedded type&#39;s method&#34;, got)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p><code>d.Name</code> comes straight from the embedded <code>Animal</code>. <code>Dog</code>'s own <code>Describe</code> hides the one from <code>Animal</code>. It isn't an override, and <code>d.Animal.Describe()</code> still reaches the original.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex29-embedding/embedding.go"><pre><code class="language-go">// Package embedding is exercise 29.
+package embedding
+
+// Animal has a name.
+type Animal struct{ Name string }
+
+// Describe returns &#34;&lt;Name&gt; is an animal&#34;.
+func (a Animal) Describe() string { return a.Name + &#34; is an animal&#34; }
+
+// Dog embeds Animal, so it gets Name and Describe, and adds a breed.
+type Dog struct {
+	Animal
+	Breed string
+}
+
+// Describe returns &#34;&lt;Name&gt; is a &lt;Breed&gt;&#34;. It shadows Animal.Describe, which
+// is still reachable as d.Animal.Describe().
+func (d Dog) Describe() string { return d.Name + &#34; is a &#34; + d.Breed }
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex30" data-topic="16-generics" data-part="Part 2" data-level="warm-up">
+    <header class="ex-head">
+      <span class="ex-n">30</span>
+      <h3>Generic filter</h3>
+      <span class="ex-level ex-level-warm-up">Warm-up</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 16: <a href="topics/16-generics.html">Generics</a></p>
+    <p>Write <code>Filter[T any]</code>, returning a new slice with the elements for which <code>keep</code> returns true. Don't modify the input, and never return nil.</p>
+    <pre class="ex-example">Filter([]int{1,2,3,4}, isEven)    → [2 4]
+Filter([]string{...}, hasPrefixG) → [go gleam]</pre>
+    <figure class="code" data-src="practice/ex30-filter/filter.go"><pre><code class="language-go">// Package filter is exercise 30.
+package filter
+
+// Filter returns a new slice with the elements of s for which keep returns
+// true, in order. s is not modified; the result is never nil.
+func Filter[T any](s []T, keep func(T) bool) []T {
+	panic(&#34;TODO: a type parameter works like any other type inside the body&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex30-filter/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex30-filter/filter_test.go"><pre><code class="language-go">package filter
+
+import (
+	&#34;slices&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+func TestFilterInts(t *testing.T) {
+	in := []int{1, 2, 3, 4, 5, 6}
+	got := Filter(in, func(n int) bool { return n%2 == 0 })
+	if !slices.Equal(got, []int{2, 4, 6}) {
+		t.Fatalf(&#34;got %v, want [2 4 6]&#34;, got)
+	}
+	if !slices.Equal(in, []int{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf(&#34;Filter modified its input: %v&#34;, in)
+	}
+}
+
+func TestFilterStrings(t *testing.T) {
+	got := Filter([]string{&#34;go&#34;, &#34;rust&#34;, &#34;gleam&#34;}, func(s string) bool { return strings.HasPrefix(s, &#34;g&#34;) })
+	if !slices.Equal(got, []string{&#34;go&#34;, &#34;gleam&#34;}) {
+		t.Fatalf(&#34;got %q, want [go gleam]&#34;, got)
+	}
+}
+
+func TestFilterNothingKept(t *testing.T) {
+	got := Filter([]int{1, 3}, func(n int) bool { return n &gt; 10 })
+	if got == nil || len(got) != 0 {
+		t.Fatalf(&#34;got %#v, want an empty, non-nil slice&#34;, got)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Inside the function, <code>T</code> works like any other type: <code>out := make([]T, 0)</code>, then append.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex30-filter/filter.go"><pre><code class="language-go">// Package filter is exercise 30.
+package filter
+
+// Filter returns a new slice with the elements of s for which keep returns
+// true, in order. s is not modified; the result is never nil.
+func Filter[T any](s []T, keep func(T) bool) []T {
+	out := make([]T, 0) // a new backing array: never write into s
+	for _, v := range s {
+		if keep(v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex31" data-topic="16-generics" data-part="Part 2" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">31</span>
+      <h3>Generic set</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 16: <a href="topics/16-generics.html">Generics</a></p>
+    <p>Write <code>Set[T cmp.Ordered]</code> with <code>NewSet(items...)</code>, <code>Add</code>, <code>Has</code>, <code>Len</code> and <code>Items</code>, which returns the values sorted.</p>
+    <pre class="ex-example">s := NewSet(3, 1, 3); s.Add(2)
+s.Len() → 3; s.Items() → [1 2 3]</pre>
+    <figure class="code" data-src="practice/ex31-set/set.go"><pre><code class="language-go">// Package set is exercise 31.
+package set
+
+import &#34;cmp&#34;
+
+// Set is a set of ordered values.
+type Set[T cmp.Ordered] struct {
+	// TODO: a map makes a good set
+}
+
+// NewSet returns a set containing items.
+func NewSet[T cmp.Ordered](items ...T) *Set[T] { panic(&#34;TODO&#34;) }
+
+// Add puts v in the set; adding it again does nothing.
+func (s *Set[T]) Add(v T) { panic(&#34;TODO&#34;) }
+
+// Has reports whether v is in the set.
+func (s *Set[T]) Has(v T) bool { panic(&#34;TODO&#34;) }
+
+// Len returns the number of values in the set.
+func (s *Set[T]) Len() int { panic(&#34;TODO&#34;) }
+
+// Items returns the values in ascending order.
+func (s *Set[T]) Items() []T { panic(&#34;TODO: map order is random, so sort&#34;) }
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex31-set/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex31-set/set_test.go"><pre><code class="language-go">package set
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func TestSetInts(t *testing.T) {
+	s := NewSet(3, 1, 3)
+	s.Add(2)
+	s.Add(1)
+	if s.Len() != 3 {
+		t.Fatalf(&#34;Len() = %d, want 3 (duplicates count once)&#34;, s.Len())
+	}
+	if !s.Has(2) || s.Has(5) {
+		t.Fatalf(&#34;Has(2) = %t, Has(5) = %t; want true, false&#34;, s.Has(2), s.Has(5))
+	}
+	if got := s.Items(); !slices.Equal(got, []int{1, 2, 3}) {
+		t.Fatalf(&#34;Items() = %v, want [1 2 3]&#34;, got)
+	}
+}
+
+func TestSetStrings(t *testing.T) {
+	s := NewSet[string]()
+	if s.Len() != 0 || len(s.Items()) != 0 {
+		t.Fatal(&#34;an empty set should have no items&#34;)
+	}
+	s.Add(&#34;pear&#34;)
+	s.Add(&#34;apple&#34;)
+	if got := s.Items(); !slices.Equal(got, []string{&#34;apple&#34;, &#34;pear&#34;}) {
+		t.Fatalf(&#34;Items() = %q, want [apple pear]&#34;, got)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>A <code>map[T]struct{}</code> is the usual set. <code>slices.Sorted(maps.Keys(s.m))</code> gives sorted items. <code>NewSet[string]()</code> needs the type written out, because there are no items for Go to work it out from.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex31-set/set.go"><pre><code class="language-go">// Package set is exercise 31.
+package set
+
+import (
+	&#34;cmp&#34;
+	&#34;maps&#34;
+	&#34;slices&#34;
+)
+
+// Set is a set of ordered values.
+type Set[T cmp.Ordered] struct {
+	m map[T]struct{} // struct{} takes no space: only the keys matter
+}
+
+// NewSet returns a set containing items.
+func NewSet[T cmp.Ordered](items ...T) *Set[T] {
+	s := &amp;Set[T]{m: make(map[T]struct{}, len(items))}
+	for _, v := range items {
+		s.Add(v)
+	}
+	return s
+}
+
+// Add puts v in the set; adding it again does nothing.
+func (s *Set[T]) Add(v T) { s.m[v] = struct{}{} }
+
+// Has reports whether v is in the set.
+func (s *Set[T]) Has(v T) bool {
+	_, ok := s.m[v]
+	return ok
+}
+
+// Len returns the number of values in the set.
+func (s *Set[T]) Len() int { return len(s.m) }
+
+// Items returns the values in ascending order.
+func (s *Set[T]) Items() []T { return slices.Sorted(maps.Keys(s.m)) }
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex32" data-topic="18-iterators" data-part="Part 2" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">32</span>
+      <h3>An iterator</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 18: <a href="topics/18-iterators.html">Iterators &amp; the slices/maps Packages</a></p>
+    <p>Return an <code>iter.Seq[int]</code> that gives the even numbers from 0 up to, but not including, <code>limit</code>, which stops as soon as the caller's loop breaks.</p>
+    <pre class="ex-example">for n := range Evens(10) { ... } // 0 2 4 6 8</pre>
+    <figure class="code" data-src="practice/ex32-evens/evens.go"><pre><code class="language-go">// Package evens is exercise 32.
+package evens
+
+import &#34;iter&#34;
+
+// Evens yields the even numbers n with 0 &lt;= n &lt; limit, in order, and stops
+// as soon as the caller&#39;s loop breaks.
+func Evens(limit int) iter.Seq[int] {
+	panic(&#34;TODO: return a func(yield func(int) bool) (Topic 18)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex32-evens/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex32-evens/evens_test.go"><pre><code class="language-go">package evens
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func TestEvens(t *testing.T) {
+	if got := slices.Collect(Evens(10)); !slices.Equal(got, []int{0, 2, 4, 6, 8}) {
+		t.Fatalf(&#34;Evens(10) = %v, want [0 2 4 6 8]&#34;, got)
+	}
+	if got := slices.Collect(Evens(1)); !slices.Equal(got, []int{0}) {
+		t.Fatalf(&#34;Evens(1) = %v, want [0]&#34;, got)
+	}
+	if got := slices.Collect(Evens(0)); len(got) != 0 {
+		t.Fatalf(&#34;Evens(0) = %v, want nothing&#34;, got)
+	}
+}
+
+// If the iterator ignores yield&#39;s false result, Go panics:
+// &#34;range function continued iteration after function for loop body returned false&#34;.
+func TestEvensStopsOnBreak(t *testing.T) {
+	var got []int
+	for n := range Evens(1_000_000) {
+		if n &gt; 4 {
+			break
+		}
+		got = append(got, n)
+	}
+	if !slices.Equal(got, []int{0, 2, 4}) {
+		t.Fatalf(&#34;got %v, want [0 2 4]&#34;, got)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Return <code>func(yield func(int) bool)</code>. When <code>yield</code> returns false the loop body has broken; return right away, or Go panics (Topic 18).</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex32-evens/evens.go"><pre><code class="language-go">// Package evens is exercise 32.
+package evens
+
+import &#34;iter&#34;
+
+// Evens yields the even numbers n with 0 &lt;= n &lt; limit, in order, and stops
+// as soon as the caller&#39;s loop breaks.
+func Evens(limit int) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		for n := 0; n &lt; limit; n += 2 {
+			if !yield(n) { // false means the loop body broke or returned
+				return
+			}
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+  </article>
+</section>
+<section class="px-part" data-part="Part 3">
+  <h2>Part 3 — Errors</h2>
+  <article class="ex" id="ex33" data-topic="19-errors" data-part="Part 3" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">33</span>
+      <h3>Wrapped errors</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 19: <a href="topics/19-errors.html">Errors as Values</a></p>
+    <p>Parse an age, ignoring surrounding spaces. A non-number returns an error wrapping strconv's error; a negative number returns an error wrapping <code>ErrNegative</code>.</p>
+    <pre class="ex-example">ParseAge(" 7 ")  → 7, nil
+ParseAge("-3")   → errors.Is(err, ErrNegative) is true
+ParseAge("forty") → errors.Is(err, strconv.ErrSyntax) is true</pre>
+    <figure class="code" data-src="practice/ex33-parseage/parseage.go"><pre><code class="language-go">// Package parseage is exercise 33.
+package parseage
+
+import &#34;errors&#34;
+
+// ErrNegative is returned for ages below zero. Callers check it with errors.Is.
+var ErrNegative = errors.New(&#34;age is negative&#34;)
+
+// ParseAge parses an age, ignoring surrounding spaces. A non-number returns
+// an error wrapping strconv&#39;s error; a negative number wraps ErrNegative.
+func ParseAge(s string) (int, error) {
+	panic(&#34;TODO: fmt.Errorf with %w keeps errors.Is working (Topic 19)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex33-parseage/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex33-parseage/parseage_test.go"><pre><code class="language-go">package parseage
+
+import (
+	&#34;errors&#34;
+	&#34;strconv&#34;
+	&#34;testing&#34;
+)
+
+func TestParseAge(t *testing.T) {
+	for in, want := range map[string]int{&#34;42&#34;: 42, &#34;0&#34;: 0, &#34; 7 &#34;: 7} {
+		got, err := ParseAge(in)
+		if err != nil || got != want {
+			t.Errorf(&#34;ParseAge(%q) = %d, %v; want %d, nil&#34;, in, got, err, want)
+		}
+	}
+}
+
+func TestParseAgeNegative(t *testing.T) {
+	_, err := ParseAge(&#34;-3&#34;)
+	if !errors.Is(err, ErrNegative) {
+		t.Fatalf(&#34;ParseAge(\&#34;-3\&#34;) error = %v; want errors.Is(err, ErrNegative)&#34;, err)
+	}
+}
+
+func TestParseAgeNotANumber(t *testing.T) {
+	_, err := ParseAge(&#34;forty&#34;)
+	if !errors.Is(err, strconv.ErrSyntax) {
+		t.Fatalf(&#34;ParseAge(\&#34;forty\&#34;) error = %v; want it to wrap strconv.ErrSyntax&#34;, err)
+	}
+	if errors.Is(err, ErrNegative) {
+		t.Fatal(&#34;a syntax error should not match ErrNegative&#34;)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p><code>fmt.Errorf("parse age %q: %w", s, err)</code> adds context and keeps the chain, so <code>errors.Is</code> finds both named error values (Topic 19).</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex33-parseage/parseage.go"><pre><code class="language-go">// Package parseage is exercise 33.
+package parseage
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;strconv&#34;
+	&#34;strings&#34;
+)
+
+// ErrNegative is returned for ages below zero. Callers check it with errors.Is.
+var ErrNegative = errors.New(&#34;age is negative&#34;)
+
+// ParseAge parses an age, ignoring surrounding spaces. A non-number returns
+// an error wrapping strconv&#39;s error; a negative number wraps ErrNegative.
+func ParseAge(s string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil {
+		return 0, fmt.Errorf(&#34;parse age %q: %w&#34;, s, err)
+	}
+	if n &lt; 0 {
+		return 0, fmt.Errorf(&#34;parse age %q: %w&#34;, s, ErrNegative)
+	}
+	return n, nil
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex34" data-topic="19-errors" data-part="Part 3" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">34</span>
+      <h3>Custom error type</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 19: <a href="topics/19-errors.html">Errors as Values</a></p>
+    <p>Return a <code>*ValidationError</code> naming the field for the first problem: a blank name or an age outside 0–150. Its <code>Error()</code> is <code>"&lt;Field&gt;: &lt;Msg&gt;"</code>. On success return nil.</p>
+    <pre class="ex-example">ValidateUser("", 30)   → name: must not be empty
+ValidateUser("Asha", 30) → nil</pre>
+    <figure class="code" data-src="practice/ex34-validation/validation.go"><pre><code class="language-go">// Package validation is exercise 34.
+package validation
+
+// ValidationError says which field is invalid and why.
+type ValidationError struct {
+	Field, Msg string
+}
+
+// Error formats the error as &#34;&lt;Field&gt;: &lt;Msg&gt;&#34;.
+func (e *ValidationError) Error() string { panic(&#34;TODO&#34;) }
+
+// ValidateUser checks that name isn&#39;t blank and age is between 0 and 150,
+// returning a *ValidationError for the first problem, or nil.
+func ValidateUser(name string, age int) error {
+	panic(&#34;TODO: return a plain nil on success, not a nil *ValidationError&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex34-validation/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex34-validation/validation_test.go"><pre><code class="language-go">package validation
+
+import (
+	&#34;errors&#34;
+	&#34;testing&#34;
+)
+
+func TestValidateUserOK(t *testing.T) {
+	// Comparing to nil catches the typed-nil trap: returning a nil
+	// *ValidationError as an error gives a non-nil error.
+	if err := ValidateUser(&#34;Asha&#34;, 30); err != nil {
+		t.Fatalf(&#34;ValidateUser(\&#34;Asha\&#34;, 30) = %v, want nil&#34;, err)
+	}
+}
+
+func TestValidateUserErrors(t *testing.T) {
+	cases := []struct {
+		name      string
+		age       int
+		wantField string
+	}{
+		{&#34;&#34;, 30, &#34;name&#34;},
+		{&#34;   &#34;, 30, &#34;name&#34;},
+		{&#34;Asha&#34;, -1, &#34;age&#34;},
+		{&#34;Asha&#34;, 151, &#34;age&#34;},
+		{&#34;&#34;, -1, &#34;name&#34;}, // the first problem found is reported
+	}
+	for _, tc := range cases {
+		err := ValidateUser(tc.name, tc.age)
+		var ve *ValidationError
+		if !errors.As(err, &amp;ve) {
+			t.Errorf(&#34;ValidateUser(%q, %d) = %v; want a *ValidationError&#34;, tc.name, tc.age, err)
+			continue
+		}
+		if ve.Field != tc.wantField || ve.Msg == &#34;&#34; {
+			t.Errorf(&#34;ValidateUser(%q, %d): Field=%q Msg=%q; want Field %q and a message&#34;, tc.name, tc.age, ve.Field, ve.Msg, tc.wantField)
+		}
+		if want := ve.Field + &#34;: &#34; + ve.Msg; err.Error() != want {
+			t.Errorf(&#34;Error() = %q, want %q&#34;, err.Error(), want)
+		}
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>On success write <code>return nil</code>. Returning a nil <code>*ValidationError</code> variable as <code>error</code> gives a non-nil interface (the typed-nil trap, Topic 14). Callers use <code>errors.As(err, &amp;ve)</code>.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex34-validation/validation.go"><pre><code class="language-go">// Package validation is exercise 34.
+package validation
+
+import &#34;strings&#34;
+
+// ValidationError says which field is invalid and why.
+type ValidationError struct {
+	Field, Msg string
+}
+
+// Error formats the error as &#34;&lt;Field&gt;: &lt;Msg&gt;&#34;.
+func (e *ValidationError) Error() string { return e.Field + &#34;: &#34; + e.Msg }
+
+// ValidateUser checks that name isn&#39;t blank and age is between 0 and 150,
+// returning a *ValidationError for the first problem, or nil.
+func ValidateUser(name string, age int) error {
+	if strings.TrimSpace(name) == &#34;&#34; {
+		return &amp;ValidationError{Field: &#34;name&#34;, Msg: &#34;must not be empty&#34;}
+	}
+	if age &lt; 0 || age &gt; 150 {
+		return &amp;ValidationError{Field: &#34;age&#34;, Msg: &#34;must be between 0 and 150&#34;}
+	}
+	return nil // a literal nil, never a nil *ValidationError
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex35" data-topic="20-panic-recover" data-part="Part 3" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">35</span>
+      <h3>Recover from a panic</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 20: <a href="topics/20-panic-recover.html">panic &amp; recover</a></p>
+    <p>Return <code>a / b</code>; when <code>b</code> is 0, recover the runtime panic and return it as an error instead of crashing.</p>
+    <pre class="ex-example">SafeDivide(7, 2) → 3, nil
+SafeDivide(1, 0) → 0, safe divide: runtime error: integer divide by zero</pre>
+    <figure class="code" data-src="practice/ex35-safedivide/safedivide.go"><pre><code class="language-go">// Package safedivide is exercise 35.
+package safedivide
+
+// SafeDivide returns a / b. Instead of crashing when b is 0, it recovers the
+// runtime panic and returns it as an error.
+func SafeDivide(a, b int) (q int, err error) {
+	panic(&#34;TODO: let a / b panic, and recover() in a deferred func (Topic 20)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test ./ex35-safedivide/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex35-safedivide/safedivide_test.go"><pre><code class="language-go">package safedivide
+
+import (
+	&#34;strings&#34;
+	&#34;testing&#34;
+)
+
+func TestSafeDivide(t *testing.T) {
+	q, err := SafeDivide(7, 2)
+	if err != nil || q != 3 {
+		t.Fatalf(&#34;SafeDivide(7, 2) = %d, %v; want 3, nil&#34;, q, err)
+	}
+	q, err = SafeDivide(-9, 3)
+	if err != nil || q != -3 {
+		t.Fatalf(&#34;SafeDivide(-9, 3) = %d, %v; want -3, nil&#34;, q, err)
+	}
+}
+
+func TestSafeDivideByZero(t *testing.T) {
+	q, err := SafeDivide(1, 0) // must not crash the test
+	if err == nil {
+		t.Fatal(&#34;SafeDivide(1, 0): want an error&#34;)
+	}
+	if !strings.Contains(err.Error(), &#34;divide by zero&#34;) {
+		t.Fatalf(&#34;error %q should mention \&#34;divide by zero\&#34;&#34;, err)
+	}
+	if q != 0 {
+		t.Fatalf(&#34;q = %d, want 0 on error&#34;, q)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p><code>recover()</code> only works in a deferred function. Named results <code>(q int, err error)</code> let that function set what the caller receives.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex35-safedivide/safedivide.go"><pre><code class="language-go">// Package safedivide is exercise 35.
+package safedivide
+
+import &#34;fmt&#34;
+
+// SafeDivide returns a / b. Instead of crashing when b is 0, it recovers the
+// runtime panic and returns it as an error.
+func SafeDivide(a, b int) (q int, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			// Named results let the deferred function set the return values.
+			q, err = 0, fmt.Errorf(&#34;safe divide: %v&#34;, r)
+		}
+	}()
+	return a / b, nil // panics with &#34;runtime error: integer divide by zero&#34;
+}
+</code></pre></figure>
+    </details>
+  </article>
+</section>
+<section class="px-part" data-part="Part 4">
+  <h2>Part 4 — Concurrency</h2>
+  <article class="ex" id="ex36" data-topic="21-goroutines" data-part="Part 4" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">36</span>
+      <h3>Parallel sum</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 21: <a href="topics/21-goroutines.html">Goroutines</a></p>
+    <p>Add up a slice by splitting it into <code>parts</code> pieces summed in separate goroutines. <code>parts</code> ≤ 0 means 1; more parts than numbers is fine. Must pass <code>go test -race</code>.</p>
+    <pre class="ex-example">ParallelSum(nums, 4) == sum of nums</pre>
+    <figure class="code" data-src="practice/ex36-parallelsum/parallelsum.go"><pre><code class="language-go">// Package parallelsum is exercise 36.
+package parallelsum
+
+// ParallelSum adds nums by splitting them into parts pieces summed in
+// separate goroutines. parts &lt;= 0 means 1; more parts than numbers is fine.
+func ParallelSum(nums []int, parts int) int {
+	panic(&#34;TODO: a sync.WaitGroup, and one result slot per goroutine (Topic 21)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test -race ./ex36-parallelsum/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex36-parallelsum/parallelsum_test.go"><pre><code class="language-go">package parallelsum
+
+import &#34;testing&#34;
+
+func TestParallelSum(t *testing.T) {
+	nums := make([]int, 10_000)
+	want := 0
+	for i := range nums {
+		nums[i] = i - 3_000
+		want += nums[i]
+	}
+	for _, parts := range []int{1, 4, 7, 100, 20_000} {
+		if got := ParallelSum(nums, parts); got != want {
+			t.Errorf(&#34;ParallelSum(nums, %d) = %d, want %d&#34;, parts, got, want)
+		}
+	}
+}
+
+func TestParallelSumEdges(t *testing.T) {
+	if got := ParallelSum(nil, 4); got != 0 {
+		t.Errorf(&#34;ParallelSum(nil, 4) = %d, want 0&#34;, got)
+	}
+	if got := ParallelSum([]int{1, 2, 3}, 0); got != 6 {
+		t.Errorf(&#34;parts = 0 should mean one part: got %d, want 6&#34;, got)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Give each goroutine its own slot in a <code>sums</code> slice, so no two write the same memory, and wait with a <code>sync.WaitGroup</code> before adding the slots up.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex36-parallelsum/parallelsum.go"><pre><code class="language-go">// Package parallelsum is exercise 36.
+package parallelsum
+
+import &#34;sync&#34;
+
+// ParallelSum adds nums by splitting them into parts pieces summed in
+// separate goroutines. parts &lt;= 0 means 1; more parts than numbers is fine.
+func ParallelSum(nums []int, parts int) int {
+	parts = max(1, min(parts, len(nums)))
+	sums := make([]int, parts) // each goroutine writes only its own index: no race
+	size := (len(nums) + parts - 1) / parts
+	var wg sync.WaitGroup
+	for p := range parts {
+		lo, hi := min(p*size, len(nums)), min((p+1)*size, len(nums))
+		wg.Go(func() { // Go 1.25+: Add, go and Done in one call
+			for _, n := range nums[lo:hi] {
+				sums[p] += n
+			}
+		})
+	}
+	wg.Wait()
+	total := 0
+	for _, s := range sums {
+		total += s
+	}
+	return total
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex37" data-topic="22-channels" data-part="Part 4" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">37</span>
+      <h3>A channel pipeline</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 22: <a href="topics/22-channels.html">Channels</a></p>
+    <p>Return a receive-only channel that yields the square of each number, in order, from a goroutine, and is closed at the end.</p>
+    <pre class="ex-example">for v := range Squares([]int{1, 2, 3}) { ... } // 1 4 9</pre>
+    <figure class="code" data-src="practice/ex37-pipeline/pipeline.go"><pre><code class="language-go">// Package pipeline is exercise 37.
+package pipeline
+
+// Squares sends the square of each number on the returned channel, in order,
+// from a new goroutine, and closes the channel when done.
+func Squares(nums []int) &lt;-chan int {
+	panic(&#34;TODO: make a channel, start a goroutine that sends and closes (Topic 22)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test -race ./ex37-pipeline/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex37-pipeline/pipeline_test.go"><pre><code class="language-go">package pipeline
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+)
+
+// collect reads the channel until it is closed, failing instead of hanging.
+func collect(t *testing.T, ch &lt;-chan int) []int {
+	t.Helper()
+	var got []int
+	timeout := time.After(time.Second)
+	for {
+		select {
+		case v, ok := &lt;-ch:
+			if !ok {
+				return got
+			}
+			got = append(got, v)
+		case &lt;-timeout:
+			t.Fatalf(&#34;channel not closed after 1s; got %v so far&#34;, got)
+		}
+	}
+}
+
+func TestSquares(t *testing.T) {
+	if got := collect(t, Squares([]int{1, 2, 3, -4})); !slices.Equal(got, []int{1, 4, 9, 16}) {
+		t.Fatalf(&#34;got %v, want [1 4 9 16]&#34;, got)
+	}
+}
+
+func TestSquaresEmpty(t *testing.T) {
+	if got := collect(t, Squares(nil)); len(got) != 0 {
+		t.Fatalf(&#34;got %v, want nothing&#34;, got)
+	}
+}
+
+func TestSquaresMany(t *testing.T) {
+	in := make([]int, 1000)
+	want := make([]int, 1000)
+	for i := range in {
+		in[i], want[i] = i, i*i
+	}
+	if got := collect(t, Squares(in)); !slices.Equal(got, want) {
+		t.Fatal(&#34;1000 squares came back wrong or out of order&#34;)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Make the channel, start a goroutine that sends and then closes it (<code>defer close(out)</code>), and return the channel right away. The sender always closes.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex37-pipeline/pipeline.go"><pre><code class="language-go">// Package pipeline is exercise 37.
+package pipeline
+
+// Squares sends the square of each number on the returned channel, in order,
+// from a new goroutine, and closes the channel when done.
+func Squares(nums []int) &lt;-chan int {
+	out := make(chan int)
+	go func() {
+		defer close(out) // the sender closes, so the receiver&#39;s range ends
+		for _, n := range nums {
+			out &lt;- n * n
+		}
+	}()
+	return out // returned immediately; values arrive as they&#39;re read
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex38" data-topic="23-select" data-part="Part 4" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">38</span>
+      <h3>Timeout</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 23: <a href="topics/23-select.html">select, Timeouts &amp; Tickers</a></p>
+    <p>Run <code>f</code> and return its result with <code>true</code>, unless it takes longer than <code>d</code>: then return <code>0, false</code> straight away.</p>
+    <pre class="ex-example">WithTimeout(fast, 100*time.Millisecond) → 7, true
+WithTimeout(slow, 20*time.Millisecond)  → 0, false after ~20ms</pre>
+    <figure class="code" data-src="practice/ex38-timeout/timeout.go"><pre><code class="language-go">// Package timeout is exercise 38.
+package timeout
+
+import &#34;time&#34;
+
+// WithTimeout runs f and returns its result with ok true, unless f takes
+// longer than d: then it returns 0, false right away (f keeps running in the
+// background, but its goroutine can still finish and exit).
+func WithTimeout(f func() int, d time.Duration) (int, bool) {
+	panic(&#34;TODO: select on a result channel and time.After (Topic 23)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test -race ./ex38-timeout/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex38-timeout/timeout_test.go"><pre><code class="language-go">package timeout
+
+import (
+	&#34;testing&#34;
+	&#34;time&#34;
+)
+
+func TestWithTimeoutFast(t *testing.T) {
+	v, ok := WithTimeout(func() int { return 7 }, 100*time.Millisecond)
+	if !ok || v != 7 {
+		t.Fatalf(&#34;got %d, %t; want 7, true&#34;, v, ok)
+	}
+}
+
+func TestWithTimeoutSlow(t *testing.T) {
+	start := time.Now()
+	v, ok := WithTimeout(func() int {
+		time.Sleep(150 * time.Millisecond)
+		return 7
+	}, 20*time.Millisecond)
+	if ok || v != 0 {
+		t.Fatalf(&#34;got %d, %t; want 0, false&#34;, v, ok)
+	}
+	if elapsed := time.Since(start); elapsed &gt; 100*time.Millisecond {
+		t.Fatalf(&#34;returned after %v; it should give up after about 20ms&#34;, elapsed)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p><code>select</code> on the result channel and <code>time.After(d)</code>. Make the result channel buffered (size 1) so the goroutine can still send and exit after you've given up; otherwise it leaks.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex38-timeout/timeout.go"><pre><code class="language-go">// Package timeout is exercise 38.
+package timeout
+
+import &#34;time&#34;
+
+// WithTimeout runs f and returns its result with ok true, unless f takes
+// longer than d: then it returns 0, false right away (f keeps running in the
+// background, but its goroutine can still finish and exit).
+func WithTimeout(f func() int, d time.Duration) (int, bool) {
+	// Buffered: if we&#39;ve already timed out, the goroutine&#39;s send still
+	// succeeds and the goroutine exits instead of blocking forever.
+	result := make(chan int, 1)
+	go func() { result &lt;- f() }()
+	select {
+	case v := &lt;-result:
+		return v, true
+	case &lt;-time.After(d):
+		return 0, false
+	}
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex39" data-topic="24-sync" data-part="Part 4" data-level="core">
+    <header class="ex-head">
+      <span class="ex-n">39</span>
+      <h3>Concurrency-safe counter</h3>
+      <span class="ex-level ex-level-core">Core</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 24: <a href="topics/24-sync.html">sync &amp; atomic</a></p>
+    <p>Count by key from many goroutines at once. The zero value must be ready to use. Must pass <code>go test -race</code>.</p>
+    <pre class="ex-example">var c SafeCounter
+100 goroutines × c.Inc("hits") ×100
+c.Value("hits") → 10000</pre>
+    <figure class="code" data-src="practice/ex39-safecounter/safecounter.go"><pre><code class="language-go">// Package safecounter is exercise 39.
+package safecounter
+
+// SafeCounter counts by key and is safe to use from many goroutines. The zero
+// value is ready to use. Don&#39;t copy a SafeCounter after first use.
+type SafeCounter struct {
+	// TODO: a sync.Mutex and a map
+}
+
+// Inc adds one to key&#39;s count.
+func (c *SafeCounter) Inc(key string) { panic(&#34;TODO&#34;) }
+
+// Value returns key&#39;s count (0 if it was never incremented).
+func (c *SafeCounter) Value(key string) int {
+	panic(&#34;TODO: reads need the lock too; run go test -race&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test -race ./ex39-safecounter/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex39-safecounter/safecounter_test.go"><pre><code class="language-go">package safecounter
+
+import (
+	&#34;sync&#34;
+	&#34;testing&#34;
+)
+
+func TestSafeCounter(t *testing.T) {
+	var c SafeCounter // the zero value must be ready to use
+	var wg sync.WaitGroup
+	for i := range 100 {
+		wg.Go(func() {
+			for range 100 {
+				c.Inc(&#34;hits&#34;)
+			}
+			if i%2 == 0 {
+				c.Inc(&#34;even&#34;)
+			}
+			c.Value(&#34;hits&#34;) // reads race with writes too
+		})
+	}
+	wg.Wait()
+	if got := c.Value(&#34;hits&#34;); got != 10_000 {
+		t.Fatalf(&#34;Value(\&#34;hits\&#34;) = %d, want 10000&#34;, got)
+	}
+	if got := c.Value(&#34;even&#34;); got != 50 {
+		t.Fatalf(&#34;Value(\&#34;even\&#34;) = %d, want 50&#34;, got)
+	}
+	if got := c.Value(&#34;missing&#34;); got != 0 {
+		t.Fatalf(&#34;Value(\&#34;missing\&#34;) = %d, want 0&#34;, got)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>A <code>sync.Mutex</code> plus a map; lock in both <code>Inc</code> and <code>Value</code>, since reads race with writes too. Create the map inside <code>Inc</code> the first time it's needed, so the zero value works.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex39-safecounter/safecounter.go"><pre><code class="language-go">// Package safecounter is exercise 39.
+package safecounter
+
+import &#34;sync&#34;
+
+// SafeCounter counts by key and is safe to use from many goroutines. The zero
+// value is ready to use. Don&#39;t copy a SafeCounter after first use.
+type SafeCounter struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+// Inc adds one to key&#39;s count.
+func (c *SafeCounter) Inc(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.counts == nil {
+		c.counts = make(map[string]int) // lazy init keeps the zero value useful
+	}
+	c.counts[key]++
+}
+
+// Value returns key&#39;s count (0 if it was never incremented).
+func (c *SafeCounter) Value(key string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counts[key] // reading a nil map is fine
+}
+</code></pre></figure>
+    </details>
+  </article>
+  <article class="ex" id="ex40" data-topic="26-concurrency-patterns" data-part="Part 4" data-level="stretch">
+    <header class="ex-head">
+      <span class="ex-n">40</span>
+      <h3>Worker pool</h3>
+      <span class="ex-level ex-level-stretch">Stretch</span>
+      <label class="ex-solved"><input type="checkbox"> Solved</label>
+    </header>
+    <p class="ex-topic">Topic 26: <a href="topics/26-concurrency-patterns.html">Concurrency Patterns</a></p>
+    <p>Apply <code>f</code> to every job using exactly <code>workers</code> goroutines (≤ 0 means 1) and return the results in the same order as the jobs, even though jobs finish out of order.</p>
+    <pre class="ex-example">WorkerPool([]int{1, 2, 3}, 4, square) → [1 4 9]</pre>
+    <figure class="code" data-src="practice/ex40-workerpool/workerpool.go"><pre><code class="language-go">// Package workerpool is exercise 40.
+package workerpool
+
+// WorkerPool applies f to every job using a fixed number of goroutines
+// (workers &lt;= 0 means 1) and returns the results in the same order as jobs.
+func WorkerPool(jobs []int, workers int, f func(int) int) []int {
+	panic(&#34;TODO: workers read job indexes from a channel (Topic 26)&#34;)
+}
+</code></pre></figure>
+    <p class="ex-run">Run: <code>cd code/practice &amp;&amp; go test -race ./ex40-workerpool/</code></p>
+    <details class="ex-more"><summary>Tests</summary>
+      <figure class="code" data-src="practice/ex40-workerpool/workerpool_test.go"><pre><code class="language-go">package workerpool
+
+import (
+	&#34;sync/atomic&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+)
+
+func TestWorkerPoolOrderAndConcurrency(t *testing.T) {
+	jobs := make([]int, 200)
+	for i := range jobs {
+		jobs[i] = i
+	}
+	var running, peak, calls atomic.Int32
+	f := func(n int) int {
+		calls.Add(1)
+		now := running.Add(1)
+		for {
+			old := peak.Load()
+			if now &lt;= old || peak.CompareAndSwap(old, now) {
+				break
+			}
+		}
+		// Uneven work, so jobs finish out of order.
+		time.Sleep(time.Duration((n*37)%5) * 200 * time.Microsecond)
+		running.Add(-1)
+		return n * n
+	}
+	got := WorkerPool(jobs, 4, f)
+	if len(got) != len(jobs) {
+		t.Fatalf(&#34;got %d results, want %d&#34;, len(got), len(jobs))
+	}
+	for i, v := range got {
+		if v != i*i {
+			t.Fatalf(&#34;result %d = %d, want %d: results must be in input order&#34;, i, v, i*i)
+		}
+	}
+	if calls.Load() != 200 {
+		t.Fatalf(&#34;f was called %d times, want 200 (once per job)&#34;, calls.Load())
+	}
+	if p := peak.Load(); p &lt; 2 || p &gt; 4 {
+		t.Fatalf(&#34;at most %d jobs ran at once; want between 2 and 4 with 4 workers&#34;, p)
+	}
+}
+
+func TestWorkerPoolEdges(t *testing.T) {
+	if got := WorkerPool(nil, 4, func(n int) int { return n }); len(got) != 0 {
+		t.Fatalf(&#34;no jobs gave %v&#34;, got)
+	}
+	got := WorkerPool([]int{1, 2, 3}, 0, func(n int) int { return n * 10 })
+	if len(got) != 3 || got[0] != 10 || got[2] != 30 {
+		t.Fatalf(&#34;workers = 0 should mean one worker: got %v&#34;, got)
+	}
+}
+</code></pre></figure>
+    </details>
+    <details class="ex-more"><summary>Hint</summary><p>Send job <em>indexes</em> on a channel; each worker writes <code>results[i]</code>, a different slot each time, so no lock is needed. Close the channel after the last job, then wait for the workers.</p></details>
+    <details class="ex-more ex-solution"><summary>Solution</summary>
+      <figure class="code" data-src="exercises/ex40-workerpool/workerpool.go"><pre><code class="language-go">// Package workerpool is exercise 40.
+package workerpool
+
+import &#34;sync&#34;
+
+// WorkerPool applies f to every job using a fixed number of goroutines
+// (workers &lt;= 0 means 1) and returns the results in the same order as jobs.
+func WorkerPool(jobs []int, workers int, f func(int) int) []int {
+	workers = max(1, workers)
+	results := make([]int, len(jobs))
+	idx := make(chan int) // send job indexes, so each result knows its slot
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := range idx { // ends when idx is closed
+				results[i] = f(jobs[i]) // distinct indexes: no race
+			}
+		})
+	}
+	for i := range jobs {
+		idx &lt;- i
+	}
+	close(idx)
+	wg.Wait()
+	return results
+}
+</code></pre></figure>
+    </details>
+  </article>
+</section>
+</main>
+</body>
+</html>

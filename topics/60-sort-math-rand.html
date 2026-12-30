@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sorting, Math &amp; Random Numbers · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/sort-compare.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="60-sort-math-rand">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1B, topic 60</p>
+  <h1>Sorting, Math &amp; Random Numbers</h1>
+  <p class="lede">Leaderboards, "newest first" lists, price calculations, A/B test buckets, retry jitter, password-reset tokens: everyday backend features that need sorting, arithmetic or randomness. This topic covers sorting with the <code>slices</code> and <code>cmp</code> packages (including multi-key sorts), the number traps in floats and integers, and when to use <code>math/rand/v2</code> versus <code>crypto/rand</code>.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Sorting</h3>
+  <ul>
+    <li><code>slices.Sort(s)</code> sorts numbers or strings in place, ascending (Go 1.21+).</li>
+    <li><code>slices.SortFunc(s, cmp)</code> sorts by your comparison function, which returns a negative number if <code>a</code> comes first, positive if <code>b</code> does, and 0 if they're equal. <code>cmp.Compare(x, y)</code> produces exactly that for ordered values.</li>
+    <li><b>Several keys</b>: <code>cmp.Or(c1, c2, c3)</code> (Go 1.22+) returns the first non-zero comparison, so ties on the first key fall through to the next. For descending order on a key, swap the arguments: <code>cmp.Compare(b.Score, a.Score)</code>.</li>
+    <li><code>slices.SortStableFunc</code> keeps equal elements in their original order. Plain <code>SortFunc</code> doesn't promise that.</li>
+    <li><code>slices.BinarySearch(sorted, x)</code> finds <code>x</code> by halving the search each step (O(log n), very fast), and returns where it would be inserted if missing.</li>
+    <li>Older code uses <code>sort.Ints</code>, <code>sort.Strings</code> and <code>sort.Slice(s, less)</code>, where <code>less(i, j)</code> returns a bool. They still work.</li>
+  </ul>
+  <aside class="hook"><p>Sorting by several keys is a school register: first by class, and only when two children are in the same class, by name. <code>cmp.Or</code> moves to the next key only when the earlier keys tie.</p><p><b>Remember:</b> <code>cmp.Or(first key, next key, …)</code> breaks ties in order.</p></aside>
+
+  <h3>Numbers</h3>
+  <ul>
+    <li><code>math</code> has the usual functions (<code>Sqrt</code>, <code>Pow</code>, <code>Abs</code>, <code>Floor</code>, <code>Ceil</code>, <code>Round</code>) and limits (<code>math.MaxInt64</code>, <code>math.MaxUint32</code>). They work on <code>float64</code>; built-in <code>min</code> and <code>max</code> (Go 1.21) work on any ordered type.</li>
+    <li><b>Floats are approximations</b>: <code>0.1 + 0.2</code> computed at run time is <code>0.30000000000000004</code>. Compare with a tolerance, and never store money in floats: count paise or cents in an <code>int64</code>.</li>
+    <li>Division by zero with floats gives <code>+Inf</code> or <code>NaN</code> instead of panicking, and <code>NaN != NaN</code>. Integer division by zero panics.</li>
+    <li><b>Integers wrap silently</b> on overflow (an <code>int8</code> at 127 plus 1 is −128), and <code>/</code> truncates toward zero (Topic 5). <code>math/big</code> handles numbers of any size.</li>
+  </ul>
+
+  <h3>Randomness</h3>
+  <ul>
+    <li><b><code>math/rand/v2</code></b> (Go 1.22+) is for simulations, sampling, shuffling, load-balancing choices and retry jitter. The top-level functions (<code>rand.IntN</code>, <code>rand.N</code>, <code>rand.Shuffle</code>) start from a random seed (the generator's starting value) and safe to call from many goroutines. For reproducible results (tests, demos, simulations), create your own generator: <code>rand.New(rand.NewPCG(seed1, seed2))</code>.</li>
+    <li><b><code>crypto/rand</code></b> is for anything an attacker must not guess: session IDs, reset tokens, API keys, salts. <code>rand.Text()</code> (Go 1.24+) returns a ready-to-use token; <code>rand.Read</code> fills a byte slice. Topic 44 covers why <code>math/rand</code> tokens are a vulnerability.</li>
+  </ul>
+  <aside class="hook"><p><code>math/rand</code> is dice: fair enough for shuffling, but nothing stops someone from predicting it. <code>crypto/rand</code> is a bank vault's lock: use it for anything an attacker must not guess.</p><p><b>Remember:</b> Secrets come from <code>crypto/rand</code>, never <code>math/rand</code>.</p></aside>
+
+  <aside class="js-note"><b>In JS →</b> <code>arr.sort()</code> sorts as <em>strings</em> by default, so <code>[10, 9, 1].sort()</code> gives <code>[1, 10, 9]</code>; Go's <code>slices.Sort</code> sorts numbers numerically. A JS comparator <code>(a, b) =&gt; a - b</code> becomes <code>cmp.Compare(a, b)</code>. <code>Math.random()</code> matches <code>rand.Float64()</code>, and neither is suitable for secrets: use <code>crypto.getRandomValues</code> in JS and <code>crypto/rand</code> in Go. Go has separate integer and float types, so <code>7 / 2</code> is 3, not 3.5.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: a three-key comparison</h2>
+  <div class="anim" data-anim="sort-compare" aria-label="Animation of cmp.Or comparing two players by score, then join order, then name, with the first non-zero comparison deciding the order"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Leaderboards, prices, experiments and jitter</h3>
+    <ul>
+      <li><strong>A leaderboard that doesn't flicker:</strong> a game API sorted players by score only. Players with equal scores swapped places between requests, because the sort isn't stable and the database returned rows in varying order. Adding tie-breakers (join order, then name) with <code>cmp.Or</code> made the order deterministic; that's the <code>leaderboard</code> package below.</li>
+      <li><strong>Prices in paise:</strong> an e-commerce cart stored prices as <code>float64</code> rupees, and a discount calculation produced totals like ₹599.9999999. Switching to <code>int64</code> paise, with rounding rules applied once at well-defined points, removed the class of bug entirely.</li>
+      <li><strong>Stable A/B buckets:</strong> randomly assigning a user on every request would flip their experience. Instead, hash the user ID (Topic 48's canary does this) so the bucket is the same every time. Randomness is for sampling and jitter, not identity.</li>
+      <li><strong>Retry jitter:</strong> when a dependency recovers, thousands of clients retrying on the same schedule knock it over again. Adding <code>rand.N(backoff)</code> spreads them out (Topic 43).</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Sorting</h3>
+  <figure class="code" data-src="60-sort-math-rand/sorting/main.go"><pre><code class="language-go">// Sorting with the slices package (Go 1.21+), multi-key comparisons with
+// cmp.Or (Go 1.22+), stability, binary search, and the older sort package.
+package main
+
+import (
+	&#34;cmp&#34;
+	&#34;fmt&#34;
+	&#34;slices&#34;
+	&#34;sort&#34;
+	&#34;strings&#34;
+
+	&#34;goguide/60-sort-math-rand/leaderboard&#34;
+)
+
+type Order struct {
+	ID     int
+	City   string
+	Amount int
+}
+
+func main() {
+	nums := []int{42, 7, 19, 7, 3}
+	slices.Sort(nums) // in place, ascending
+	fmt.Println(nums, slices.IsSorted(nums))
+
+	words := []string{&#34;banana&#34;, &#34;apple&#34;, &#34;Cherry&#34;}
+	slices.Sort(words) // byte order: uppercase before lowercase
+	fmt.Println(words)
+	slices.SortFunc(words, func(a, b string) int { return cmp.Compare(strings.ToLower(a), strings.ToLower(b)) })
+	fmt.Println(words)
+
+	// Descending: swap the arguments, or sort then reverse.
+	slices.SortFunc(nums, func(a, b int) int { return cmp.Compare(b, a) })
+	fmt.Println(nums)
+
+	// Stable sort keeps equal elements in their original order.
+	orders := []Order{{1, &#34;Pune&#34;, 300}, {2, &#34;Delhi&#34;, 120}, {3, &#34;Pune&#34;, 120}, {4, &#34;Delhi&#34;, 300}, {5, &#34;Agra&#34;, 120}}
+	slices.SortStableFunc(orders, func(a, b Order) int { return cmp.Compare(a.Amount, b.Amount) })
+	fmt.Println(&#34;by amount, stable:&#34;, ids(orders)) // 2,3,5 keep their order among the 120s
+
+	// Several keys: cmp.Or returns the first non-zero comparison.
+	slices.SortFunc(orders, func(a, b Order) int {
+		return cmp.Or(cmp.Compare(a.City, b.City), cmp.Compare(b.Amount, a.Amount))
+	})
+	for _, o := range orders {
+		fmt.Printf(&#34;  %-6s %4d  #%d\n&#34;, o.City, o.Amount, o.ID)
+	}
+
+	// Binary search needs sorted input: O(log n) instead of O(n).
+	sorted := []int{3, 7, 7, 19, 42}
+	i, found := slices.BinarySearch(sorted, 19)
+	j, found2 := slices.BinarySearch(sorted, 20)
+	fmt.Println(i, found, &#34;|&#34;, j, found2, &#34;(20 would go at index&#34;, j, &#34;to keep it sorted)&#34;)
+
+	// You&#39;ll still see the sort package in older code.
+	legacy := []int{5, 2, 8}
+	sort.Ints(legacy)
+	people := []string{&#34;zoe&#34;, &#34;ben&#34;, &#34;asha&#34;}
+	sort.Slice(people, func(i, j int) bool { return people[i] &lt; people[j] }) // less func, not -1/0/+1
+	fmt.Println(legacy, people)
+
+	ranked := leaderboard.Rank([]leaderboard.Player{
+		{Name: &#34;ravi&#34;, Score: 90, JoinedAt: 3},
+		{Name: &#34;asha&#34;, Score: 120, JoinedAt: 5},
+		{Name: &#34;zoe&#34;, Score: 90, JoinedAt: 1},
+	})
+	fmt.Println(ranked)
+}
+
+func ids(os []Order) []int {
+	out := make([]int, len(os))
+	for i, o := range os {
+		out[i] = o.ID
+	}
+	return out
+}
+</code></pre><pre class="output" data-run="60-sort-math-rand/sorting">[3 7 7 19 42] true
+[Cherry apple banana]
+[apple banana Cherry]
+[42 19 7 7 3]
+by amount, stable: [2 3 5 1 4]
+  Agra    120  #5
+  Delhi   300  #4
+  Delhi   120  #2
+  Pune    300  #1
+  Pune    120  #3
+3 true | 4 false (20 would go at index 4 to keep it sorted)
+[2 5 8] [asha ben zoe]
+[{asha 120 5} {zoe 90 1} {ravi 90 3}]</pre></figure>
+
+  <h3>A leaderboard with tie-breakers, tested</h3>
+  <figure class="code" data-src="60-sort-math-rand/leaderboard/leaderboard.go"><pre><code class="language-go">// Package leaderboard ranks players with a multi-key sort.
+package leaderboard
+
+import (
+	&#34;cmp&#34;
+	&#34;slices&#34;
+)
+
+// Player is one entry. JoinedAt is a sequence number: lower joined earlier.
+type Player struct {
+	Name     string
+	Score    int
+	JoinedAt int
+}
+
+// Rank returns the players ordered by score (highest first), then by who
+// joined first, then by name. It doesn&#39;t modify ps.
+func Rank(ps []Player) []Player {
+	out := slices.Clone(ps) // sort a copy: callers keep their order
+	if out == nil {
+		out = []Player{} // Clone(nil) is nil; return an empty list instead
+	}
+	slices.SortFunc(out, func(a, b Player) int {
+		return cmp.Or(
+			cmp.Compare(b.Score, a.Score), // b before a: descending
+			cmp.Compare(a.JoinedAt, b.JoinedAt),
+			cmp.Compare(a.Name, b.Name),
+		)
+	})
+	return out
+}
+</code></pre></figure>
+  <figure class="code" data-src="60-sort-math-rand/leaderboard/leaderboard_test.go"><pre><code class="language-go">package leaderboard
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func names(ps []Player) []string {
+	out := make([]string, len(ps))
+	for i, p := range ps {
+		out[i] = p.Name
+	}
+	return out
+}
+
+func TestRank(t *testing.T) {
+	in := []Player{
+		{Name: &#34;ravi&#34;, Score: 90, JoinedAt: 3},
+		{Name: &#34;asha&#34;, Score: 120, JoinedAt: 5},
+		{Name: &#34;zoe&#34;, Score: 90, JoinedAt: 1}, // ties ravi on score, joined earlier
+		{Name: &#34;ben&#34;, Score: 90, JoinedAt: 3}, // ties ravi on score and JoinedAt: name decides
+		{Name: &#34;li&#34;, Score: 150, JoinedAt: 9},
+		{Name: &#34;omar&#34;, Score: 10, JoinedAt: 0},
+	}
+	before := slices.Clone(in)
+	got := names(Rank(in))
+	want := []string{&#34;li&#34;, &#34;asha&#34;, &#34;zoe&#34;, &#34;ben&#34;, &#34;ravi&#34;, &#34;omar&#34;}
+	if !slices.Equal(got, want) {
+		t.Fatalf(&#34;Rank = %v, want %v&#34;, got, want)
+	}
+	if !slices.Equal(in, before) {
+		t.Fatalf(&#34;Rank modified its input: %v&#34;, in)
+	}
+}
+
+func TestRankEmpty(t *testing.T) {
+	got := Rank(nil)
+	if got == nil || len(got) != 0 {
+		t.Fatalf(&#34;Rank(nil) = %#v, want an empty non-nil slice&#34;, got)
+	}
+}
+</code></pre><pre class="output" data-test="60-sort-math-rand/leaderboard">=== RUN   TestRank
+--- PASS: TestRank
+=== RUN   TestRankEmpty
+--- PASS: TestRankEmpty
+PASS
+ok  	goguide/60-sort-math-rand/leaderboard</pre></figure>
+  <p><code>Rank</code> sorts a clone, so the caller's slice keeps its order, and the test checks exactly that. Sorting in place is fine when the caller expects it, but surprising when they don't.</p>
+
+  <h3>Math, floats and integers</h3>
+  <figure class="code" data-src="60-sort-math-rand/floats/main.go"><pre><code class="language-go">// The math package, and the floating-point and integer surprises that come with numbers.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;math&#34;
+	&#34;math/big&#34;
+	&#34;slices&#34;
+)
+
+func main() {
+	fmt.Println(math.Sqrt(2), math.Pow(2, 10), math.Abs(-3.5), math.Floor(-2.5), math.Ceil(-2.5))
+	fmt.Println(math.Round(2.5), math.Round(-2.5), math.RoundToEven(2.5), math.Trunc(-2.7))
+	fmt.Println(math.MaxInt64, math.MinInt64, math.MaxUint32, math.Pi)
+
+	// Floats are binary approximations.
+	x, y := 0.1, 0.2
+	a := x + y // float64 arithmetic at run time
+	fmt.Println(a, a == 0.3, math.Abs(a-0.3) &lt; 1e-9)
+	fmt.Printf(&#34;%.2f\n&#34;, a)                     // round for display, not for storage
+	fmt.Println(0.1+0.2 == 0.3, &#34;&lt;- constants&#34;) // computed exactly at compile time
+
+	// Money: count the smallest unit in an integer.
+	priceCents := int64(1999)
+	fmt.Printf(&#34;3 x ₹%d.%02d = ₹%d.%02d\n&#34;, priceCents/100, priceCents%100, 3*priceCents/100, 3*priceCents%100)
+
+	// Infinity and NaN don&#39;t panic; NaN isn&#39;t even equal to itself.
+	zero := 0.0
+	inf, nan := 1/zero, zero/zero
+	fmt.Println(inf, -inf, nan, nan == nan, math.IsNaN(nan), math.IsInf(inf, 1))
+	vals := []float64{3, nan, 1, 2}
+	slices.Sort(vals) // slices.Sort puts NaNs first
+	fmt.Println(vals)
+
+	// Integers wrap silently on overflow; integer division truncates toward zero.
+	var i8 int8 = 127
+	i8++
+	fmt.Println(i8, -7/2, -7%2, 7/2.0)
+
+	// Arbitrary precision when int64 isn&#39;t enough.
+	f := new(big.Int).MulRange(1, 30) // 30!
+	fmt.Println(&#34;30! =&#34;, f, &#34;| fits in int64:&#34;, f.IsInt64())
+}
+</code></pre><pre class="output" data-run="60-sort-math-rand/floats">1.4142135623730951 1024 3.5 -3 -2
+3 -3 2 -2
+9223372036854775807 -9223372036854775808 4294967295 3.141592653589793
+0.30000000000000004 false true
+0.30
+true &lt;- constants
+3 x ₹19.99 = ₹59.97
++Inf -Inf NaN false true true
+[NaN 1 2 3]
+-128 -3 -1 3.5
+30! = 265252859812191058636308480000000 | fits in int64: false</pre></figure>
+  <p>Two things in this output trip people up. <code>0.1+0.2 == 0.3</code> is <code>true</code> when written with constants, because Go evaluates constant expressions exactly at compile time, but <code>false</code> with variables, because <code>float64</code> arithmetic happens at run time in binary. And <code>math.Round(2.5)</code> is 3 (half away from zero), while <code>fmt</code>'s <code>%.0f</code> and <code>math.RoundToEven</code> give 2 (Topic 56).</p>
+
+  <h3>Random numbers</h3>
+  <figure class="code" data-src="60-sort-math-rand/random/main.go"><pre><code class="language-go">// math/rand/v2 (Go 1.22+) for simulations, sampling and jitter; crypto/rand
+// for anything secret. Seeded generators give the same sequence every run.
+package main
+
+import (
+	crand &#34;crypto/rand&#34;
+	&#34;fmt&#34;
+	&#34;math/rand/v2&#34;
+	&#34;strings&#34;
+)
+
+func main() {
+	// A seeded generator: same seed, same numbers. Good for tests and demos.
+	r := rand.New(rand.NewPCG(1, 2))
+	fmt.Println(r.IntN(100), r.IntN(100), r.IntN(100)) // [0, 100)
+	fmt.Printf(&#34;%.4f\n&#34;, r.Float64())                  // [0.0, 1.0)
+
+	r2 := rand.New(rand.NewPCG(1, 2))
+	fmt.Println(r2.IntN(100), &#34;&lt;- same seed, same first number&#34;)
+
+	// Dice, shuffles and picks.
+	dice := make([]int, 10)
+	for i := range dice {
+		dice[i] = r.IntN(6) + 1 // 1..6
+	}
+	fmt.Println(dice)
+	deck := []string{&#34;A&#34;, &#34;K&#34;, &#34;Q&#34;, &#34;J&#34;, &#34;10&#34;}
+	r.Shuffle(len(deck), func(i, j int) { deck[i], deck[j] = deck[j], deck[i] })
+	fmt.Println(deck, deck[r.IntN(len(deck))])
+	fmt.Println(r.Perm(5)) // a random permutation of 0..4
+
+	// The top-level functions (rand.IntN, rand.N) use a random seed:
+	// different every run, and safe from many goroutines. Fine for jitter:
+	//   time.Sleep(rand.N(100 * time.Millisecond))
+
+	// Secrets (tokens, passwords, keys) must come from crypto/rand.
+	token := crand.Text() // Go 1.24+: 26 base32 characters, about 128 bits
+	fmt.Println(&#34;token length:&#34;, len(token), &#34;| alphabet ok:&#34;, strings.Trim(token, &#34;ABCDEFGHIJKLMNOPQRSTUVWXYZ234567&#34;) == &#34;&#34;)
+}
+</code></pre><pre class="output" data-run="60-sort-math-rand/random">76 61 78
+0.4298
+76 &lt;- same seed, same first number
+[2 1 3 3 1 2 4 3 6 1]
+[10 A Q J K] 10
+[0 2 3 4 1]
+token length: 26 | alphabet ok: true</pre></figure>
+  <p>The seeded generator prints the same numbers on every run, which is why this page can show them. The token comes from <code>crypto/rand</code> and is different every time, so the program prints only its length and alphabet.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <ul>
+    <li><b>Ties without tie-breakers.</b> Sorting by one key leaves equal elements in an unspecified order that can change between runs. Add keys until the order is total, or use a stable sort on purpose.</li>
+    <li><b>Comparators that subtract.</b> <code>return a.Score - b.Score</code> can overflow for large values and give the wrong sign. Use <code>cmp.Compare</code>.</li>
+    <li><b>Inconsistent comparators.</b> A comparison that isn't transitive (for example one based on random values or on mutable state) produces garbage orderings.</li>
+    <li><b>Sorting shared data.</b> <code>slices.Sort</code> sorts in place, so sorting a slice you received changes the caller's data. Clone first when in doubt.</li>
+    <li><b>Binary search on unsorted data</b> returns wrong answers silently.</li>
+    <li><b>Money in floats.</b> Use integer minor units, or a decimal library for complex rates.</li>
+    <li><b>Comparing floats with <code>==</code>.</b> Use a tolerance, and remember <code>NaN</code> is never equal to anything, including itself.</li>
+    <li><b>Integer overflow is silent.</b> Check before multiplying large counts, use <code>int64</code>, or <code>math/big</code>.</li>
+    <li><b><code>math/rand</code> for secrets.</b> Its output is predictable. Tokens, passwords and keys come from <code>crypto/rand</code>.</li>
+    <li><b>Old seeding habits.</b> Code calling <code>rand.Seed(time.Now().UnixNano())</code> is from before Go 1.20; the top-level functions have been randomly seeded since then. In new code, import <code>math/rand/v2</code>.</li>
+  </ul>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Sort the catalog by price or by name, and make <code>main</code> print the real catalog. The CSV file is built into the program with <code>//go:embed</code> (Topic 51 explains it), so it runs from any folder.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/sortprod.go</code>:
+      <figure class="code" data-src="shop/part-01b/cmd/dukaan/sortprod.go"><pre><code class="language-go">package main
+
+import (
+	&#34;cmp&#34;
+	&#34;fmt&#34;
+	&#34;slices&#34;
+)
+
+// sortEntries sorts the catalog in place, by &#34;price&#34; (cheapest first,
+// then by name) or by &#34;name&#34;. cmp.Or uses the first comparison that
+// isn&#39;t a tie.
+func sortEntries(items []catalogEntry, by string) error {
+	switch by {
+	case &#34;price&#34;:
+		slices.SortFunc(items, func(a, b catalogEntry) int {
+			return cmp.Or(cmp.Compare(a.price, b.price), cmp.Compare(a.name, b.name))
+		})
+	case &#34;name&#34;:
+		slices.SortFunc(items, func(a, b catalogEntry) int {
+			return cmp.Or(cmp.Compare(a.name, b.name), cmp.Compare(a.sku, b.sku))
+		})
+	default:
+		return fmt.Errorf(&#34;can&#39;t sort by %q: use price or name&#34;, by)
+	}
+	return nil
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/sortprod_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-01b/cmd/dukaan/sortprod_test.go"><pre><code class="language-go">package main
+
+import &#34;testing&#34;
+
+func skus(items []catalogEntry) string {
+	s := &#34;&#34;
+	for _, it := range items {
+		s += it.sku + &#34; &#34;
+	}
+	return s
+}
+
+func TestSortEntries(t *testing.T) {
+	items := []catalogEntry{
+		{sku: &#34;C-3&#34;, name: &#34;Chai&#34;, price: 500},
+		{sku: &#34;A-1&#34;, name: &#34;Atta&#34;, price: 900},
+		{sku: &#34;B-2&#34;, name: &#34;Bread&#34;, price: 500},
+	}
+	if err := sortEntries(items, &#34;price&#34;); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := skus(items), &#34;B-2 C-3 A-1 &#34;; got != want { // same price: by name
+		t.Errorf(&#34;by price: %s, want %s&#34;, got, want)
+	}
+	if err := sortEntries(items, &#34;name&#34;); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := skus(items), &#34;A-1 B-2 C-3 &#34;; got != want {
+		t.Errorf(&#34;by name: %s, want %s&#34;, got, want)
+	}
+	if err := sortEntries(items, &#34;colour&#34;); err == nil {
+		t.Error(`sortEntries by &#34;colour&#34;: want an error`)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01b/cmd/dukaan" data-test-run="TestSortEntries">=== RUN   TestSortEntries
+--- PASS: TestSortEntries
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+    <li>Create the catalog, <code>cmd/dukaan/catalog.csv</code>:
+      <figure class="code" data-src="shop/part-01b/cmd/dukaan/catalog.csv"><pre><code class="language-text">sku,name,category,price,stock
+TEA-01,Assam tea 250g,Tea,250.00,40
+MUG-02,Steel mug,Kitchen,199.00,12
+JAR-03,Mango pickle 500g,Pantry,180.00,25
+RICE-04,Basmati rice 1kg,Pantry,145.50,60
+KETL-05,Electric kettle,Kitchen,1299.00,8
+</code></pre></figure></li>
+    <li>Replace <code>main.go</code> so it loads, sorts and prints the catalog, then run it:
+      <figure class="code" data-src="shop/part-01b/cmd/dukaan/main.go"><pre><code class="language-go">// Command dukaan is the online shop backend you build through the guide.
+package main
+
+import (
+	_ &#34;embed&#34;
+	&#34;fmt&#34;
+	&#34;log&#34;
+	&#34;strings&#34;
+)
+
+// The catalog file is built into the program (Topic 51 explains embed),
+// so `go run ./cmd/dukaan` works from any folder.
+//
+//go:embed catalog.csv
+var catalogCSV string
+
+func main() {
+	fmt.Println(welcome())
+
+	items, err := parseCatalog(strings.NewReader(catalogCSV))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := sortEntries(items, &#34;price&#34;); err != nil {
+		log.Fatal(err)
+	}
+	for _, it := range items {
+		fmt.Printf(&#34;%-8s %-18s %10s  (%d in stock)\n&#34;, it.sku, it.name, formatINR(it.price), it.stock)
+	}
+}
+</code></pre>
+<pre class="output" data-run="shop/part-01b/cmd/dukaan">dukaan 0.1.0 is open for orders
+RICE-04  Basmati rice 1kg      ₹145.50  (60 in stock)
+JAR-03   Mango pickle 500g     ₹180.00  (25 in stock)
+MUG-02   Steel mug             ₹199.00  (12 in stock)
+TEA-01   Assam tea 250g        ₹250.00  (40 in stock)
+KETL-05  Electric kettle      ₹1299.00  (8 in stock)</pre></figure></li>
+  </ol>
+  <p>That's Part 1B. Your shop reads its catalog from a file, prints receipts, knows the time in India and delivers on working days. Part 2 splits the code into packages, the way real Go projects are laid out.</p>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01b</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>How do you sort a slice of integers, and a slice of structs by a field?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>slices.Sort(s)</code> for numbers or strings; <code>slices.SortFunc(s, func(a, b T) int { return cmp.Compare(a.Field, b.Field) })</code> for structs.</p>
+    <p>Integers: <code>slices.Sort(nums)</code>. Structs: <code>slices.SortFunc(users, func(a, b User) int { return cmp.Compare(a.Age, b.Age) })</code>. Both sort in place. In older code you'll see <code>sort.Ints(nums)</code> and <code>sort.Slice(users, func(i, j int) bool { return users[i].Age &lt; users[j].Age })</code>.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why is <code>0.1 + 0.2 != 0.3</code> with float variables?</summary><div class="answer">
+    <p><b>Short answer:</b> floats are stored in binary, and 0.1 and 0.2 can't be written exactly in binary, so the tiny errors add up.</p>
+    <p><code>float64</code> stores numbers in binary, and 0.1, 0.2 and 0.3 have no exact binary representation, so the sum is <code>0.30000000000000004</code>. Compare with a small tolerance (<code>math.Abs(a-b) &lt; 1e-9</code>), round only for display, and use integers for money. Interesting detail: written as constants, <code>0.1+0.2 == 0.3</code> is true in Go, because constant expressions are evaluated exactly at compile time.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you generate a random number between 1 and 6?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>rand.IntN(6) + 1</code>, using <code>math/rand/v2</code>.</p>
+    <p><code>rand.IntN(6) + 1</code> with <code>math/rand/v2</code>: <code>IntN(n)</code> returns a value in [0, n). For reproducible results in tests, use a seeded generator: <code>r := rand.New(rand.NewPCG(1, 2))</code> and <code>r.IntN(6) + 1</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you sort by several keys, for example score descending then name ascending?</summary><div class="answer">
+    <p><b>Short answer:</b> combine the comparisons with <code>cmp.Or</code>, and swap the arguments for the descending key.</p>
+    <p>Use <code>cmp.Or</code> inside <code>SortFunc</code>: <code>return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(a.Name, b.Name))</code>. <code>cmp.Or</code> returns its first non-zero argument, so the name only matters when scores tie. Swapping <code>a</code> and <code>b</code> in the first comparison makes it descending. Before Go 1.22 you'd write the same logic with if statements.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What's a stable sort, and when do you need one?</summary><div class="answer">
+    <p><b>Short answer:</b> one that keeps equal items in their original order; you need it when that order carries meaning, such as sorting by one column after another.</p>
+    <p>A stable sort keeps elements that compare equal in their original relative order. You need it when sorting in several passes (sort by date, then stable-sort by status, and items with the same status stay date-ordered), or when the input order carries meaning and you only want to group by a key. Use <code>slices.SortStableFunc</code>; plain <code>SortFunc</code> makes no such promise and is usually a little faster.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What's the difference between <code>math/rand</code> and <code>crypto/rand</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>math/rand</code> is fast but guessable, for simulations and shuffling; <code>crypto/rand</code> can't be predicted, for tokens and keys.</p>
+    <p><code>math/rand</code> (and <code>math/rand/v2</code>) are fast pseudo-random generators: fine for simulations, shuffling and jitter, but their output can be predicted, especially with a known seed. <code>crypto/rand</code> reads from the operating system's cryptographically secure source, so outputs can't be predicted. Anything security-related, such as session IDs, reset tokens, API keys, nonces and salts, must use <code>crypto/rand</code> (<code>rand.Text()</code> or <code>rand.Read</code>).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why shouldn't you write a comparator as <code>return a - b</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> because subtracting two large numbers can overflow and flip the sign, giving the wrong order; use <code>cmp.Compare</code>.</p>
+    <p>For large values the subtraction can overflow and wrap around, flipping the sign and corrupting the sort. It also doesn't work for strings, and with floats it mishandles <code>NaN</code>. <code>cmp.Compare</code> returns −1, 0 or +1 correctly for any ordered type, including NaN handling for floats.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>A paginated API sorts by <code>created_at</code> and users report duplicate or missing items across pages. What's wrong?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>created_at</code> isn't unique, so rows with the same time can come back in any order; add a unique tie-breaker such as the ID.</p>
+    <p>The sort key isn't unique: many rows share a <code>created_at</code>, so their order between queries is unspecified, and offset pagination can show a row on two pages or skip it. Add a unique tie-breaker (<code>ORDER BY created_at DESC, id DESC</code>), and prefer keyset (cursor) pagination, <code>WHERE (created_at, id) &lt; ($1, $2)</code>, which is also stable when new rows arrive. In Go code that sorts in memory, the same rule applies: add <code>cmp.Compare(a.ID, b.ID)</code> as the last key.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you test code that uses randomness?</summary><div class="answer">
+    <p><b>Short answer:</b> pass in the random source, and in tests use a generator with a fixed seed, or check properties that are true for any outcome.</p>
+    <p>Inject the source: accept a <code>*rand.Rand</code> (or an interface, or a function returning numbers) instead of calling the top-level functions directly. Tests pass <code>rand.New(rand.NewPCG(seed1, seed2))</code> and get the same sequence every run, so results can be asserted exactly. Also test properties that hold for any seed (a shuffle is a permutation, a sample has no duplicates, a value is in range), optionally across many seeds. Never seed from the clock in tests: failures wouldn't reproduce.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you handle money calculations in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> use whole paise or cents in an <code>int64</code> (or a decimal library), never floats, with clear rounding rules.</p>
+    <p>Store amounts as integers in the smallest unit (paise, cents) with an explicit currency, typically an <code>int64</code> inside a <code>Money</code> type with methods and a <code>String()</code>. Do arithmetic in integers, apply rounding rules deliberately at specific points (tax, discount, currency conversion), and state the rule (half up, half even). For rates and divisions needing more precision, use a decimal library or <code>math/big.Rat</code>. Never <code>float64</code>, because binary rounding errors accumulate and break reconciliation. Store them in the database as integers or <code>NUMERIC</code>.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>slices.Sort</code>, <code>slices.SortFunc</code> with <code>cmp.Compare</code>; <code>cmp.Or</code> for multi-key sorts; swap arguments for descending.</li>
+    <li>Add tie-breakers until the order is total; use <code>SortStableFunc</code> when original order matters; clone before sorting someone else's slice.</li>
+    <li>Floats approximate: compare with a tolerance; money goes in integers. NaN ≠ NaN.</li>
+    <li>Integers overflow silently; use <code>math/big</code> for huge values.</li>
+    <li><code>math/rand/v2</code> for simulations and jitter (seeded <code>NewPCG</code> for tests); <code>crypto/rand</code> for secrets.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex23">Top N</a>, <a href="../practice.html#ex24">Random sample</a></p>
+</section>
+</main>
+</body>
+</html>

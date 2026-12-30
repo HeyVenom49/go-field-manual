@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Basic Types &amp; Conversions · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/int-overflow.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="04-types">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1, topic 4</p>
+  <h1>Basic Types &amp; Conversions</h1>
+  <p class="lede">Go's numbers, strings and booleans, why Go never converts between types for you, what happens when a number gets too big, and why money must never be a <code>float64</code>.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>The built-in types</h3>
+  <table>
+    <tr><th>Kind</th><th>Types</th><th>Notes</th></tr>
+    <tr><td>Whole numbers (can be negative)</td><td><code>int8 int16 int32 int64 int</code></td><td>The number is the size in bits. <code>int</code> is 64 bits on 64-bit machines. Use it by default.</td></tr>
+    <tr><td>Whole numbers (never negative)</td><td><code>uint8 uint16 uint32 uint64 uint uintptr</code></td><td>Only for working with bits, sizes that APIs give you, or binary formats.</td></tr>
+    <tr><td>Decimal numbers</td><td><code>float32 float64</code></td><td>Use <code>float64</code> by default. Never for money.</td></tr>
+    <tr><td>Complex numbers</td><td><code>complex64 complex128</code></td><td>Rare in backends.</td></tr>
+    <tr><td>Other names (aliases)</td><td><code>byte</code> = <code>uint8</code>, <code>rune</code> = <code>int32</code></td><td><code>byte</code> for raw data, <code>rune</code> for one Unicode character (Topic 11).</td></tr>
+    <tr><td>Text and true/false</td><td><code>string bool</code></td><td>A string is a sequence of bytes that can't be changed, usually UTF-8 text.</td></tr>
+  </table>
+
+  <aside class="js-note"><b>In JS →</b> JavaScript has one <code>number</code> type, a 64-bit float, so <code>2**53 + 1</code> loses precision. Go has many whole-number types of fixed sizes that are always exact, and floats only when you ask for them.</aside>
+
+  <h3>No automatic conversions</h3>
+  <p>Go never converts between types for you. Not even <code>int32</code> to <code>int64</code>, or <code>int</code> to <code>float64</code>. You write <code>T(value)</code> each time. It's a bit more typing, but it removes a whole family of hidden bugs: you can always see where a value might lose precision.</p>
+  <aside class="hook"><p>Go's number types are plugs of different shapes. An <code>int32</code> plug doesn't fit an <code>int64</code> socket until you use an adapter, <code>int64(x)</code>, and Go never adds the adapter for you.</p><p><b>Remember:</b> No automatic conversions: write <code>T(x)</code> every time.</p></aside>
+  <ul>
+    <li><code>float64 → int</code> <strong>drops the decimal part</strong>: <code>int(19.99)</code> is <code>19</code>. Use <code>math.Round</code> first if you want rounding.</li>
+    <li>Converting to a smaller whole-number type <strong>keeps only the lowest bits</strong>, without any error.</li>
+    <li>Numbers to text and back go through the <code>strconv</code> package (<code>Itoa</code>, <code>Atoi</code>, <code>ParseFloat</code>, <code>FormatInt</code>). <code>string(65)</code> gives <code>"A"</code>, not <code>"65"</code>.</li>
+  </ul>
+
+  <h3>Overflow</h3>
+  <p>When a whole-number variable goes past the biggest value its type can hold, it quietly wraps around to the other end, like a car's odometer rolling over. This is called <strong>overflow</strong>. The compiler only catches it for <em>constants</em>, like <code>var x int8 = 200</code>.</p>
+  <aside class="hook"><p>A whole number is a car's odometer: after its biggest reading it rolls over, with no warning light. (Unlike an odometer, a signed int rolls over to a big negative number.)</p><p><b>Remember:</b> Whole numbers wrap around silently when they overflow.</p></aside>
+
+  <h3>Defined types and aliases</h3>
+  <p><code>type Celsius float64</code> creates a <strong>defined type</strong>: a new type of its own that is stored as a <code>float64</code> underneath (its <em>underlying type</em>). The compiler won't let you pass a plain <code>float64</code>, or a <code>Fahrenheit</code>, where a <code>Celsius</code> is expected. You must convert on purpose with <code>Celsius(f)</code>. That costs nothing when the program runs, and it makes your intent clear. You can also add methods to it, such as <code>String()</code> or <code>ToF()</code>. The standard library uses these everywhere: <code>time.Duration</code> is a defined type stored as an <code>int64</code>, with methods like <code>Minutes()</code>.</p>
+  <p><code>type Temp = float64</code> (note the <code>=</code>) is an <strong>alias</strong>: just a second name for exactly the same type. No conversion is needed, <code>%T</code> prints <code>float64</code>, and it has exactly the same methods as the original. <code>byte</code> and <code>rune</code> are aliases.</p>
+  <ul>
+    <li>Use <b>defined types</b> for values from your business that must not be mixed up: IDs, money, units, statuses. Most new types in Go code are these.</li>
+    <li>Use <b>aliases</b> rarely, mainly when moving a type from one package to another bit by bit, so the old and new names both keep working.</li>
+    <li>A defined type does <em>not</em> get the methods of the type underneath: <code>type MyDuration time.Duration</code> has no <code>Minutes()</code>. (Embedding, Topic 15, is how you reuse methods.)</li>
+  </ul>
+  <aside class="hook"><p>A defined type is a coloured envelope. <code>paise</code> and <code>rupees</code> might both hold an <code>int64</code> inside, but a blue envelope won't go in the red slot, so you can't mix them up by accident.</p><p><b>Remember:</b> <code>type paise int64</code> makes a new type, not just a new name.</p></aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: overflow and float rounding</h2>
+  <div class="anim" data-anim="int-overflow" aria-label="Animation of int8 overflow and float64 rounding"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>A checkout total that's off by a paisa</h3>
+    <p>An online shop stores prices as <code>float64</code>. Applying a 10% discount and adding GST to thousands of carts gives totals like <code>1179.9999999</code>. Rounding in different places gives different answers. The payment gateway rejects amounts that don't match the invoice, and the finance team's numbers are off by a few rupees every day.</p>
+    <p>The fix: store prices in paise as whole numbers, <code>amount_paise BIGINT</code> in Postgres and <code>int64</code> in Go. Do all the maths in paise with clear rounding rules, and only format it as <code>₹1,180.00</code> in the response. Many teams also wrap it in <code>type Money struct { Amount int64; Currency string }</code>. Separate ID types (<code>UserID</code>, <code>OrderID</code>) prevent the other classic bug: refunding order 42 to user 42.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Sizes and ranges</h3>
+  <figure class="code" data-src="04-types/sizes/main.go"><pre><code class="language-go">// Go&#39;s basic types and their ranges.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;math&#34;
+	&#34;unsafe&#34;
+)
+
+func main() {
+	var i int // 64 bits on 64-bit platforms (what servers run)
+	fmt.Println(&#34;int bytes:    &#34;, unsafe.Sizeof(i))
+	fmt.Println(&#34;int8 range:   &#34;, math.MinInt8, &#34;to&#34;, math.MaxInt8)
+	fmt.Println(&#34;uint8 range:   0 to&#34;, math.MaxUint8)
+	fmt.Println(&#34;int32 max:    &#34;, math.MaxInt32)
+	fmt.Println(&#34;int64 max:    &#34;, math.MaxInt64)
+	fmt.Println(&#34;float64 max:  &#34;, math.MaxFloat64)
+
+	var b byte = &#39;A&#39; // byte is an alias for uint8
+	var r rune = &#39;₹&#39; // rune is an alias for int32: one Unicode code point
+	fmt.Println(&#34;byte &#39;A&#39; =&#34;, b, &#34;| rune &#39;₹&#39; =&#34;, r, &#34;| as string:&#34;, string(r))
+	fmt.Printf(&#34;%T %T\n&#34;, b, r)
+}
+</code></pre><pre class="output" data-run="04-types/sizes">int bytes:     8
+int8 range:    -128 to 127
+uint8 range:   0 to 255
+int32 max:     2147483647
+int64 max:     9223372036854775807
+float64 max:   1.7976931348623157e+308
+byte &#39;A&#39; = 65 | rune &#39;₹&#39; = 8377 | as string: ₹
+uint8 int32</pre></figure>
+
+  <h3>Explicit conversions</h3>
+  <p>Converting the <em>constant</em> <code>-2.7</code> to <code>int</code> doesn't compile, because a constant must convert exactly. A float <em>variable</em> converts by dropping the decimals.</p>
+  <figure class="code" data-src="04-types/conversion/main.go"><pre><code class="language-go">// Go never converts between types implicitly. You write T(value).
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;strconv&#34;
+)
+
+func main() {
+	var qty int = 3
+	var price float64 = 19.99
+
+	// total := qty * price // compile error: mismatched types int and float64
+	total := float64(qty) * price
+	fmt.Printf(&#34;total: %.2f\n&#34;, total)
+
+	// float -&gt; int truncates toward zero (it does not round)
+	neg := -2.7 // int(-2.7) on a constant would not even compile
+	fmt.Println(&#34;int(19.99) =&#34;, int(price), &#34;| int(-2.7) =&#34;, int(neg))
+
+	var small int32 = 1000
+	var big int64 = int64(small) // even int32 -&gt; int64 needs a conversion
+	fmt.Println(&#34;int64:&#34;, big)
+
+	// Numbers &lt;-&gt; strings use strconv, NOT string(n)
+	s := strconv.Itoa(65)
+	fmt.Printf(&#34;strconv.Itoa(65) = %q, string(rune(65)) = %q\n&#34;, s, string(rune(65)))
+
+	n, err := strconv.Atoi(&#34;42x&#34;)
+	fmt.Println(&#34;Atoi(\&#34;42x\&#34;):&#34;, n, err)
+
+	f, _ := strconv.ParseFloat(&#34;2.50&#34;, 64)
+	fmt.Println(&#34;ParseFloat:&#34;, f, &#34;| FormatFloat:&#34;, strconv.FormatFloat(f, &#39;f&#39;, 2, 64))
+}
+</code></pre><pre class="output" data-run="04-types/conversion">total: 59.97
+int(19.99) = 19 | int(-2.7) = -2
+int64: 1000
+strconv.Itoa(65) = &#34;65&#34;, string(rune(65)) = &#34;A&#34;
+Atoi(&#34;42x&#34;): 0 strconv.Atoi: parsing &#34;42x&#34;: invalid syntax
+ParseFloat: 2.5 | FormatFloat: 2.50</pre></figure>
+
+  <h3>Silent overflow</h3>
+  <figure class="code" data-src="04-types/overflow/main.go"><pre><code class="language-go">// Integer overflow wraps around silently at run time.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;math&#34;
+)
+
+func main() {
+	var counter int8 = 127
+	counter++ // no panic: wraps to the minimum
+	fmt.Println(&#34;int8 127 + 1 =&#34;, counter)
+
+	var stock uint = 0
+	stock-- // unsigned wraps to the maximum
+	fmt.Println(&#34;uint 0 - 1   =&#34;, stock)
+
+	big := int64(math.MaxInt32) + 1
+	fmt.Println(&#34;int64 -&gt; int32 conversion:&#34;, int32(big)) // truncates high bits
+
+	// Detect overflow before it happens
+	a, b := int64(math.MaxInt64), int64(1)
+	if a &gt; math.MaxInt64-b {
+		fmt.Println(&#34;would overflow: refusing to add&#34;)
+	}
+
+	// var x int8 = 200 // compile error: constant 200 overflows int8
+}
+</code></pre><pre class="output" data-run="04-types/overflow">int8 127 + 1 = -128
+uint 0 - 1   = 18446744073709551615
+int64 -&gt; int32 conversion: -2147483648
+would overflow: refusing to add</pre></figure>
+
+  <h3>Money: float vs whole paise</h3>
+  <p>The first line prints <code>0.3</code> because maths on constants is exact when the program is built. The variables show what really happens when it runs.</p>
+  <figure class="code" data-src="04-types/money/main.go"><pre><code class="language-go">// Why money must not be float64: binary floating point can&#39;t store 0.1 exactly.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	fmt.Println(&#34;0.1 + 0.2 =&#34;, 0.1+0.2) // constants: computed exactly at compile time
+
+	a, b := 0.1, 0.2 // float64 variables: computed at run time in binary
+	fmt.Println(&#34;a + b     =&#34;, a+b, &#34;| equal to 0.3?&#34;, a+b == 0.3)
+
+	// Adding 10 cents a thousand times drifts
+	var total float64
+	for range 1000 {
+		total += 0.10
+	}
+	fmt.Println(&#34;float total:&#34;, total)
+
+	// Store money as integer minor units (paise / cents)
+	var cents int64
+	for range 1000 {
+		cents += 10
+	}
+	fmt.Printf(&#34;int total:   %d.%02d\n&#34;, cents/100, cents%100)
+}
+</code></pre><pre class="output" data-run="04-types/money">0.1 + 0.2 = 0.3
+a + b     = 0.30000000000000004 | equal to 0.3? false
+float total: 99.9999999999986
+int total:   100.00</pre></figure>
+
+  <h3>Separate ID types</h3>
+  <figure class="code" data-src="04-types/typedefs/main.go"><pre><code class="language-go">// A type definition creates a NEW type; an alias is just another name.
+package main
+
+import &#34;fmt&#34;
+
+type UserID int64  // definition: distinct type with int64 underneath
+type OrderID int64 // another distinct type
+
+type Cents = int64 // alias: Cents and int64 are the SAME type
+
+func findUser(id UserID) string { return fmt.Sprintf(&#34;user-%d&#34;, id) }
+
+func main() {
+	uid := UserID(7)
+	oid := OrderID(7)
+
+	fmt.Println(findUser(uid))
+	// fmt.Println(findUser(oid)) // compile error: cannot use oid (OrderID) as UserID
+	fmt.Println(findUser(UserID(oid))) // explicit conversion is allowed
+
+	var price Cents = 4999
+	var raw int64 = price // no conversion needed: alias
+	fmt.Printf(&#34;%T %T %d\n&#34;, uid, price, raw)
+}
+</code></pre><pre class="output" data-run="04-types/typedefs">user-7
+user-7
+main.UserID int64 4999</pre></figure>
+
+  <h3>Defined types, methods and aliases</h3>
+  <figure class="code" data-src="04-types/definedtypes/main.go"><pre><code class="language-go">// Defined types (type Celsius float64) versus aliases (type Temp = float64).
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;time&#34;
+)
+
+type Celsius float64    // a defined type: new and distinct, underlying type float64
+type Fahrenheit float64 // another distinct type with the same underlying type
+type Temp = float64     // an alias: just another name for float64
+
+// Defined types can have methods.
+func (c Celsius) ToF() Fahrenheit   { return Fahrenheit(c*9/5 + 32) }
+func (c Celsius) String() string    { return fmt.Sprintf(&#34;%.1f°C&#34;, float64(c)) }
+func (f Fahrenheit) String() string { return fmt.Sprintf(&#34;%.1f°F&#34;, float64(f)) }
+
+func boil(c Celsius) bool { return c &gt;= 100 }
+
+func main() {
+	reading := 36.6 // float64
+
+	// boil(reading) would not compile: float64 is not Celsius.
+	c := Celsius(reading) // explicit conversion: same representation, new meaning
+	fmt.Println(c, c.ToF(), boil(c))
+	fmt.Println(boil(100)) // untyped constants convert automatically
+
+	var t Temp = reading // alias: Temp IS float64, no conversion
+	var f float64 = t
+	fmt.Printf(&#34;%T %T\n&#34;, t, f) // both print float64: the alias name disappears
+
+	// Gotcha: conversion between defined types only checks the representation.
+	wrong := Fahrenheit(c) // compiles, but 36.6°C is not 36.6°F
+	fmt.Println(wrong, &#34;&lt;- converted the type, not the units; use c.ToF()&#34;)
+
+	// A defined type doesn&#39;t get the methods of its underlying type...
+	type MyDuration time.Duration
+	d := MyDuration(90 * time.Second)
+	// d.Minutes() would not compile: MyDuration has no methods
+	fmt.Println(time.Duration(d).Minutes())
+
+	// ...while an alias has exactly the same methods, because it&#39;s the same type.
+	type Dur = time.Duration
+	var a Dur = 90 * time.Second
+	fmt.Println(a.Minutes(), a)
+}
+</code></pre><pre class="output" data-run="04-types/definedtypes">36.6°C 97.9°F false
+true
+float64 float64
+36.6°F &lt;- converted the type, not the units; use c.ToF()
+1.5
+1.5 1m30s</pre></figure>
+  <p>Look at the <code>Fahrenheit(c)</code> line. Converting between two defined types with the same underlying type always compiles, because the compiler only checks that they're stored the same way. It changes the label, not the number. Put unit changes in methods like <code>ToF()</code> so nobody converts by hand.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong><code>string(n)</code> doesn't turn a number into text</strong><p><code>string(65)</code> is <code>"A"</code> (the character with code 65). <code>go vet</code> warns about <code>string(int)</code>. Use <code>strconv.Itoa(n)</code> or <code>fmt.Sprint(n)</code>.</p></div>
+  <div class="gotcha"><strong>Unsigned numbers going below zero</strong><p><code>len(items) - 1</code> is fine because <code>len</code> returns an <code>int</code>. But with a <code>uint</code> counter, <code>0 - 1</code> becomes 18446744073709551615. And a loop like <code>for i := n - 1; i &gt;= 0; i--</code> with a <code>uint</code> never ends, because <code>i &gt;= 0</code> is always true.</p></div>
+  <div class="gotcha"><strong>Comparing floats with <code>==</code></strong><p>Allow a small difference instead: <code>math.Abs(a-b) &lt; 1e-9</code>. Also watch for <code>NaN</code> ("not a number"): <code>math.NaN() == math.NaN()</code> is <code>false</code>.</p></div>
+  <div class="gotcha"><strong>Converting between unit types compiles without a warning</strong><p><code>Fahrenheit(c)</code> compiles whenever both types are stored the same way, but it changes the label, not the number. Keep unit changes in methods such as <code>c.ToF()</code>.</p></div>
+  <div class="gotcha"><strong>Big JSON numbers get corrupted in JavaScript</strong><p>Browsers read JSON numbers as floats, so an <code>int64</code> ID above 2<sup>53</sup> gets changed. IDs like Twitter's are often sent as strings instead: <code>ID int64 `json:"id,string"`</code>.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Every price in the shop is stored as whole paise in its own type, <code>paise</code>. A float can't hold 0.1 exactly, so adding floats can lose a paisa; whole numbers never do. Then add a function that shows an amount the way a customer reads it.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/price.go</code>:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/price.go"><pre><code class="language-go">package main
+
+import &#34;fmt&#34;
+
+// paise is an amount of money in paise (100 paise = ₹1).
+// Whole numbers only: floats can&#39;t hold 0.1 exactly, and money must add up.
+type paise int64
+
+// formatINR shows an amount the way a customer reads it: 1250 → &#34;₹12.50&#34;.
+func formatINR(p paise) string {
+	sign := &#34;&#34;
+	if p &lt; 0 {
+		sign = &#34;-&#34;
+		p = -p
+	}
+	return fmt.Sprintf(&#34;%s₹%d.%02d&#34;, sign, p/100, p%100)
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/price_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/price_test.go"><pre><code class="language-go">package main
+
+import &#34;testing&#34;
+
+func TestFormatINR(t *testing.T) {
+	cases := []struct {
+		in   paise
+		want string
+	}{
+		{0, &#34;₹0.00&#34;},
+		{1250, &#34;₹12.50&#34;},
+		{5, &#34;₹0.05&#34;},
+		{-1250, &#34;-₹12.50&#34;},
+		{123456789, &#34;₹1234567.89&#34;},
+	}
+	for _, c := range cases {
+		if got := formatINR(c.in); got != c.want {
+			t.Errorf(&#34;formatINR(%d) = %q, want %q&#34;, c.in, got, c.want)
+		}
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01/cmd/dukaan" data-test-run="TestFormatINR">=== RUN   TestFormatINR
+--- PASS: TestFormatINR
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is the size of <code>int</code> in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> it depends on the machine: 64 bits on 64-bit systems (nearly all servers) and 32 bits on 32-bit systems.</p>
+    <p>Use <code>int</code> for normal counting and indexing; it's what <code>len</code> returns. Use a type with a fixed size, like <code>int64</code> or <code>int32</code>, when the size matters: database columns, binary formats, file formats.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What are <code>byte</code> and <code>rune</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> two other names: <code>byte</code> is <code>uint8</code> (one byte of raw data), and <code>rune</code> is <code>int32</code> (one Unicode character).</p>
+    <p><code>[]byte</code> is used for file and network data. A character in single quotes, like <code>'₹'</code>, is a rune. The difference matters with strings, which are made of bytes: one character like <code>₹</code> takes 3 bytes in UTF-8.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Does Go convert types automatically, e.g. <code>int</code> to <code>float64</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> no, every conversion is written out with <code>T(x)</code>.</p>
+    <p>This is true even between <code>int32</code> and <code>int64</code>. Mixing types in one expression is a compile error. The exception is untyped constants, which fit themselves to where they're used: <code>var f float64 = 3</code> works because <code>3</code> is an untyped constant.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you convert a string to an int and back?</summary><div class="answer">
+    <p><b>Short answer:</b> with the <code>strconv</code> package: <code>strconv.Atoi("42")</code> and <code>strconv.Itoa(42)</code>.</p>
+    <p><code>Atoi</code> also returns an error, so write <code>n, err := strconv.Atoi("42")</code>. For other sizes or number bases there are <code>strconv.ParseInt(s, 10, 64)</code> and <code>strconv.FormatInt(n, 16)</code>. Always check the error when parsing what a user typed. Don't use <code>string(n)</code>: it gives the character with that code.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What happens on integer overflow in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> when the program runs, it silently wraps around to the other end of the range; there's no error.</p>
+    <p><code>int8(127) + 1</code> becomes <code>-128</code>, and <code>uint(0) - 1</code> becomes the biggest uint. This is how numbers are stored in binary (two's complement). There's no panic. Overflow in constant expressions is caught when you build. For maths that must be right, like money or quotas, check the limits before you calculate (<code>if a &gt; math.MaxInt64 - b</code>) or use <code>math/big</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why shouldn't you use <code>float64</code> for money? What do you use instead?</summary><div class="answer">
+    <p><b>Short answer:</b> floats can't store most decimal amounts exactly, so small errors add up; use whole paise or cents in an <code>int64</code>, or a decimal type.</p>
+    <p>Floats are stored in binary, and 0.1 can't be written exactly in binary (like 1/3 in decimal). Adding amounts piles up rounding errors, and equality checks fail: <code>0.1+0.2 != 0.3</code>. For money, store whole minor units (paise or cents) in an <code>int64</code> and only format them for display. Or use a decimal library such as <code>shopspring/decimal</code>, or Postgres <code>NUMERIC</code> in the database. You also need clear rounding rules, agreed with the finance team (for example banker's rounding, or rounding each line item).</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is the difference between <code>type A int</code> and <code>type A = int</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>type A int</code> makes a new, separate type; <code>type A = int</code> just gives <code>int</code> a second name.</p>
+    <p>With <code>type A int</code> (a <em>type definition</em>), you can't mix <code>A</code> and <code>int</code> without converting. <code>A</code> starts with no methods, and you can add your own. With <code>type A = int</code> (an <em>alias</em>), A and int are exactly the same type. Aliases are mainly for moving a type between packages step by step. Definitions are what you use for types like <code>UserID</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>If you declare <code>type MyDuration time.Duration</code>, can you call <code>d.Minutes()</code>? Why or why not?</summary><div class="answer">
+    <p><b>Short answer:</b> no; a defined type copies how the value is stored, but not its methods.</p>
+    <p><code>MyDuration</code> is stored as an int64 and supports the same operators, but it has no methods at all. You can convert back, <code>time.Duration(d).Minutes()</code>, or embed <code>time.Duration</code> in a struct to reuse its methods (Topic 15). An alias, <code>type Dur = time.Duration</code>, keeps every method because it is the same type. This is also why <code>type MyMutex sync.Mutex</code> has no <code>Lock</code> method.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What does <code>int(-2.7)</code> return? What about <code>int(x)</code> where <code>x := -2.7</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> the constant version doesn't compile; the variable version gives <code>-2</code>.</p>
+    <p>A constant must fit the new type exactly, and -2.7 isn't a whole number, so <code>int(-2.7)</code> fails to compile. With a variable, converting drops the decimals, moving toward zero, so you get <code>-2</code>, not <code>-3</code>. To round, use <code>math.Round</code>, <code>math.Floor</code> or <code>math.Ceil</code> before converting. If the float is too big for the integer type, the result isn't defined, so check the range first.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you design a Money type for a payments service in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> a struct with a whole-number amount in the smallest unit plus a currency code, with methods that refuse to mix currencies and never use floats.</p>
+    <p>Use <code>type Money struct { Amount int64; Currency string }</code>, with the amount in the currency's smallest unit (careful: JPY has 0 decimal places and KWD has 3). Make operations methods that reject mixed currencies (<code>Add(o Money) (Money, error)</code>). Provide a split function that hands out the leftover paise (₹100 split three ways is 33.34 + 33.33 + 33.33). Check for overflow when multiplying. Send it in JSON as a string, or as an object with the minor units, never as a float. Store it in the database as BIGINT plus a currency code, or as NUMERIC. Keep exchange rates as exact decimals or fractions, and round only at one agreed point.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>Why might you send <code>int64</code> IDs as JSON strings?</summary><div class="answer">
+    <p><b>Short answer:</b> JavaScript reads JSON numbers as floats, which are only exact up to 2<sup>53</sup>, so big IDs get silently changed.</p>
+    <p>JavaScript numbers are 64-bit floats (the IEEE-754 standard), exact only up to 2<sup>53</sup>−1. Snowflake-style IDs or large database IDs go past that, so a browser rounds them and asks for the wrong record. Go's <code>json:",string"</code> tag writes the number as a JSON string and reads it back. Many public APIs (Twitter's <code>id_str</code>, for example) send both forms or only the string. Protobuf's JSON format writes int64 as a string for the same reason.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>When would you choose a sized type like <code>int32</code> over <code>int</code> in a struct?</summary><div class="answer">
+    <p><b>Short answer:</b> when the size is fixed by something outside your code, or when you need to save memory.</p>
+    <p>Examples of outside requirements: a database column (INTEGER vs BIGINT), a network or file format, protobuf fields, or atomic operations on a specific size. For memory: 10 million records with <code>int32</code> fields use half the memory of <code>int</code> on a 64-bit machine, and the order of fields affects wasted padding space (Topic 13). Otherwise prefer <code>int</code>, because conversions everywhere add clutter and can cut off values by mistake.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Use <code>int</code> and <code>float64</code> by default. Use fixed-size types when a format or database needs them.</li>
+    <li><code>byte</code> = <code>uint8</code> (raw data), <code>rune</code> = <code>int32</code> (one Unicode character).</li>
+    <li>Every conversion is written out: <code>T(x)</code>. Float to int drops the decimals.</li>
+    <li>Whole numbers wrap around silently when they get too big. Unsigned ones wrap to huge numbers below zero.</li>
+    <li>Money is whole paise or cents (or a decimal type), never <code>float64</code>.</li>
+    <li><code>type UserID int64</code> is a new type. <code>type X = Y</code> is an alias.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex03">Average</a></p>
+</section>
+</main>
+</body>
+</html>

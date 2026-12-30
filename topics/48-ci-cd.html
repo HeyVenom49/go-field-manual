@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CI/CD &amp; Deployment · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/ci-pipeline.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="48-ci-cd">
+<main class="topic">
+<header>
+  <p class="kicker">Part 8, topic 48</p>
+  <h1>CI/CD &amp; Deployment</h1>
+  <p class="lede"><em>Continuous integration</em> (CI) checks every change automatically. <em>Continuous delivery</em> (CD) gets checked changes to production safely and often. For Go this is nicely simple: one set of tools does formatting, checking, testing and building. The hard parts are the same as anywhere: rollouts where a failure stays small, and database changes that don't break the version that's still running.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>A Go CI pipeline</h3>
+  <table>
+    <tr><th>Stage</th><th>Command</th><th>Catches</th></tr>
+    <tr><td>Format</td><td><code>test -z "$(gofmt -l .)"</code></td><td>Code that isn't formatted (Topic 33)</td></tr>
+    <tr><td>Vet and lint</td><td><code>go vet ./...</code>, <code>staticcheck</code> or <code>golangci-lint</code></td><td>Suspicious code, copied locks, ignored results</td></tr>
+    <tr><td>Test</td><td><code>go test -race -shuffle=on -cover ./...</code></td><td>Bugs, data races, tests that depend on running in a certain order (Topic 31)</td></tr>
+    <tr><td>Vulnerabilities</td><td><code>govulncheck ./...</code></td><td>Known security holes in dependencies <em>that your code reaches</em></td></tr>
+    <tr><td>Module tidiness</td><td><code>go mod tidy -diff</code></td><td>go.mod/go.sum not matching the imports</td></tr>
+    <tr><td>Build</td><td><code>CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=…"</code>, then the image</td><td>Broken builds; it also produces the versioned program (Topic 46)</td></tr>
+  </table>
+  <aside class="hook"><p>CI is a strict ticket inspector at every station. Each push gets checked the same way: formatted, vetted, tested with the race detector. "It works on my machine" isn't a ticket.</p><p><b>Remember:</b> Every push: gofmt, vet, <code>go test -race</code>, on a clean machine.</p></aside>
+  <p>Speed matters, because people skip a slow CI. Cache the module and build caches (<code>setup-go</code> does this), run jobs that don't depend on each other in parallel, and run integration tests against real services in containers, not fakes of them.</p>
+
+  <h3>Builds you can repeat and trace</h3>
+  <ul>
+    <li><code>go.mod</code> fixes the versions and <code>go.sum</code> fixes the exact contents, so the same commit builds with the same dependencies everywhere. The <code>toolchain</code> line fixes the Go version.</li>
+    <li>Tag releases with semantic versions (<code>v1.4.0</code>). Stamp the version into the program, and Go records the git commit by itself (<code>debug.ReadBuildInfo</code>, Topic 46).</li>
+    <li>Build once, then move the same image through staging and production. Never rebuild for each environment: configuration comes from the environment (Topic 39).</li>
+  </ul>
+
+  <h3>Deployment strategies</h3>
+  <table>
+    <tr><th>Strategy</th><th>How</th><th>Trade-off</th></tr>
+    <tr><td>Rolling</td><td>Replace pods a few at a time (the Kubernetes default)</td><td>No extra servers needed, but old and new versions run side by side for a while</td></tr>
+    <tr><td>Blue-green</td><td>Start a full new copy, switch all traffic at once, and keep the old one for an instant rollback</td><td>Double the servers during the switch, and everyone is hit at once if it's broken</td></tr>
+    <tr><td>Canary</td><td>Send 1–5% of traffic to the new version, compare metrics, then increase</td><td>Needs good metrics and traffic splitting, but failures stay small</td></tr>
+    <tr><td>Feature flags</td><td>Deploy code switched off, then turn it on per user or per percentage while running</td><td>Separates deploying from releasing. Flags must be cleaned up later.</td></tr>
+  </table>
+
+  <h3>Database migrations during a deploy</h3>
+  <p>During any rollout, old and new code run against the same database. So every schema change must work with both. The pattern is <strong>expand → migrate → contract</strong>:</p>
+  <ul>
+    <li>Add the new things (nullable columns, new tables).</li>
+    <li>Deploy code that writes both, and reads the new one with a fallback to the old.</li>
+    <li>Fill in the old rows in batches (<em>backfill</em>).</li>
+    <li>Once only new code is running, backfill one more time, then remove the old.</li>
+  </ul>
+  <aside class="hook"><p>Changing a database during a deploy is moving house with people still living in it. Move the new furniture in first, let everyone start using it, and only then take the old furniture out.</p><p><b>Remember:</b> Expand, migrate, contract: never rename or drop in one step.</p></aside>
+  <p>Run migrations as a separate step or job, not from every pod at startup.</p>
+
+  <aside class="js-note"><b>In JS →</b> A Node pipeline juggles npm or pnpm, eslint, prettier, tsc, jest and a bundler, each with its own config. Go's one tool covers formatting, checking, testing (with race detection and fuzzing) and cross-compiling, so a Go CI file is usually shorter. The deployment ideas (canaries, flags, expand/contract) are identical.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: from push to production</h2>
+  <div class="anim" data-anim="ci-pipeline" aria-label="Animation of a CI pipeline with checks, a failing race test, an image build, a canary deploy, promotion and rollback"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>From "deploy from a laptop" to safe automatic releases</h3>
+    <p>A five-person team deployed by running <code>go build</code> and <code>scp</code> from whichever laptop had the right SSH key. Releases happened once a month because each one was scary. Two outages came from untested code, and one came from a column rename that broke the old program still serving traffic during the deploy.</p>
+    <ul>
+      <li>CI on every pull request (format, vet, staticcheck, <code>go test -race</code> with Postgres, govulncheck) took about 4 minutes with caching. Merging needs all checks to pass.</li>
+      <li>Tags build one image for both processor types, and that same image moves from staging to production unchanged.</li>
+      <li>Production deploys are canaries: 5% for 10 minutes, with an automatic rollback if the error rate or p99 gets worse.</li>
+      <li>Risky features ship behind percentage flags. The new checkout went 1% → 10% → 50% → 100% over a week.</li>
+      <li>Schema changes follow expand/contract, reviewed with a checklist. Deploys went from monthly to several a day, and incidents caused by changes dropped sharply.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>The CI workflow</h3>
+  <figure class="code" data-src="48-ci-cd/ci.yml"><pre><code class="language-yaml"># .github/workflows/ci.yml: the CI pipeline for a Go service.
+# Every push and pull request runs the checks; tags build and publish an image.
+name: ci
+on:
+  push:
+    branches: [main]
+    tags: [&#34;v*&#34;]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:                       # real database for integration tests (Topic 37)
+        image: postgres:17-alpine
+        env: { POSTGRES_PASSWORD: ci }
+        ports: [&#34;5432:5432&#34;]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod     # one source of truth for the Go version
+          cache: true                 # caches the module and build caches
+
+      - name: Formatting
+        run: test -z &#34;$(gofmt -l .)&#34; || { gofmt -l .; exit 1; }
+      - name: Vet
+        run: go vet ./...
+      - name: Static analysis
+        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+      - name: Known vulnerabilities in reachable code
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - name: Tests (race detector, coverage)
+        env:
+          DATABASE_URL: postgres://postgres:ci@localhost:5432/postgres?sslmode=disable
+        run: go test -race -shuffle=on -coverprofile=cover.out ./...
+      - name: Module files are tidy
+        run: go mod tidy -diff
+
+  image:
+    needs: test
+    if: startsWith(github.ref, &#39;refs/tags/v&#39;)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and push a multi-arch image (Topic 46)
+        run: |
+          echo &#34;${{ secrets.GITHUB_TOKEN }}&#34; | docker login ghcr.io -u &#34;${{ github.actor }}&#34; --password-stdin
+          docker buildx create --use
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --build-arg VERSION=${{ github.ref_name }} \
+            -t ghcr.io/${{ github.repository }}:${{ github.ref_name }} --push .
+</code></pre></figure>
+  <p>This is a GitHub Actions workflow, shown for reference. The guide doesn't run it (it needs GitHub). Every command in it is a standard Go command you can run on your own machine, and the Makefile below does exactly that.</p>
+  <figure class="code" data-src="48-ci-cd/Makefile"><pre><code class="language-sh"># The same checks, runnable locally before pushing: make check
+VERSION ?= $(shell git describe --tags --always --dirty)
+
+.PHONY: check test lint build
+
+check: lint test
+
+lint:
+	test -z &#34;$$(gofmt -l .)&#34;
+	go vet ./...
+	go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+
+test:
+	go test -race -shuffle=on ./...
+
+build:
+	CGO_ENABLED=0 go build -trimpath -ldflags=&#34;-s -w -X main.version=$(VERSION)&#34; -o bin/shortener ./cmd/shortener
+</code></pre></figure>
+
+  <h3>Percentage rollouts and feature flags</h3>
+  <figure class="code" data-src="48-ci-cd/canary/canary.go"><pre><code class="language-go">// Package canary decides who gets a new feature or release: a stable,
+// deterministic percentage rollout. The same user always lands in the same
+// bucket, so their experience doesn&#39;t flip between requests, and raising
+// the percentage only ever adds users.
+package canary
+
+import (
+	&#34;hash/fnv&#34;
+	&#34;slices&#34;
+)
+
+// Flag is a feature rolled out to a percentage of users, plus explicit
+// allow and deny lists (staff first, a broken tenant out).
+type Flag struct {
+	Name    string
+	Percent int // 0–100
+	Allow   []string
+	Deny    []string
+}
+
+// bucket maps a user to 0–99, mixing in the flag name so different flags
+// pick different users.
+func bucket(flag, user string) int {
+	h := fnv.New32a()
+	h.Write([]byte(flag))
+	h.Write([]byte{0})
+	h.Write([]byte(user))
+	return int(h.Sum32() % 100)
+}
+
+// Enabled reports whether user gets the flag.
+func (f Flag) Enabled(user string) bool {
+	switch {
+	case slices.Contains(f.Deny, user):
+		return false
+	case slices.Contains(f.Allow, user):
+		return true
+	}
+	return bucket(f.Name, user) &lt; f.Percent
+}
+</code></pre></figure>
+  <figure class="code" data-src="48-ci-cd/canary/canary_test.go"><pre><code class="language-go">package canary
+
+import (
+	&#34;fmt&#34;
+	&#34;testing&#34;
+)
+
+func users(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf(&#34;user-%d&#34;, i)
+	}
+	return out
+}
+
+func TestRolloutIsCloseToPercent(t *testing.T) {
+	for _, pct := range []int{0, 5, 25, 50, 100} {
+		t.Run(fmt.Sprintf(&#34;%d%%&#34;, pct), func(t *testing.T) {
+			f := Flag{Name: &#34;new-checkout&#34;, Percent: pct}
+			on := 0
+			for _, u := range users(10000) {
+				if f.Enabled(u) {
+					on++
+				}
+			}
+			got := on * 100 / 10000
+			if got &lt; pct-2 || got &gt; pct+2 {
+				t.Fatalf(&#34;%d%% enabled, want about %d%%&#34;, got, pct)
+			}
+		})
+	}
+}
+
+func TestSameUserSameAnswer(t *testing.T) {
+	f := Flag{Name: &#34;new-checkout&#34;, Percent: 30}
+	for _, u := range users(500) {
+		first := f.Enabled(u)
+		for range 3 {
+			if f.Enabled(u) != first {
+				t.Fatalf(&#34;%s flipped&#34;, u)
+			}
+		}
+	}
+}
+
+func TestRaisingPercentOnlyAddsUsers(t *testing.T) {
+	low := Flag{Name: &#34;new-checkout&#34;, Percent: 10}
+	high := Flag{Name: &#34;new-checkout&#34;, Percent: 50}
+	for _, u := range users(5000) {
+		if low.Enabled(u) &amp;&amp; !high.Enabled(u) {
+			t.Fatalf(&#34;%s lost the feature when the rollout grew&#34;, u)
+		}
+	}
+}
+
+func TestAllowAndDenyLists(t *testing.T) {
+	f := Flag{Name: &#34;new-checkout&#34;, Percent: 0, Allow: []string{&#34;staff-1&#34;}, Deny: []string{&#34;tenant-broken&#34;}}
+	if !f.Enabled(&#34;staff-1&#34;) {
+		t.Error(&#34;allow-listed user should be enabled at 0%&#34;)
+	}
+	f.Percent = 100
+	if f.Enabled(&#34;tenant-broken&#34;) {
+		t.Error(&#34;deny-listed user should be disabled at 100%&#34;)
+	}
+}
+
+func TestFlagsPickDifferentUsers(t *testing.T) {
+	a := Flag{Name: &#34;new-checkout&#34;, Percent: 50}
+	b := Flag{Name: &#34;dark-mode&#34;, Percent: 50}
+	same := 0
+	for _, u := range users(2000) {
+		if a.Enabled(u) == b.Enabled(u) {
+			same++
+		}
+	}
+	if same &gt; 1200 { // independent flags agree about half the time
+		t.Fatalf(&#34;flags agree for %d of 2000 users: not independent&#34;, same)
+	}
+}
+</code></pre><pre class="output" data-test="48-ci-cd/canary">=== RUN   TestRolloutIsCloseToPercent
+=== RUN   TestRolloutIsCloseToPercent/0%
+=== RUN   TestRolloutIsCloseToPercent/5%
+=== RUN   TestRolloutIsCloseToPercent/25%
+=== RUN   TestRolloutIsCloseToPercent/50%
+=== RUN   TestRolloutIsCloseToPercent/100%
+--- PASS: TestRolloutIsCloseToPercent
+    --- PASS: TestRolloutIsCloseToPercent/0%
+    --- PASS: TestRolloutIsCloseToPercent/5%
+    --- PASS: TestRolloutIsCloseToPercent/25%
+    --- PASS: TestRolloutIsCloseToPercent/50%
+    --- PASS: TestRolloutIsCloseToPercent/100%
+=== RUN   TestSameUserSameAnswer
+--- PASS: TestSameUserSameAnswer
+=== RUN   TestRaisingPercentOnlyAddsUsers
+--- PASS: TestRaisingPercentOnlyAddsUsers
+=== RUN   TestAllowAndDenyLists
+--- PASS: TestAllowAndDenyLists
+=== RUN   TestFlagsPickDifferentUsers
+--- PASS: TestFlagsPickDifferentUsers
+PASS
+ok  	goguide/48-ci-cd/canary</pre></figure>
+  <p>The tests lock in what a rollout needs: close to the requested percentage, the same answer every time for a given user, users only ever added as the percentage grows, overrides for staff and for problem customers, and flags that don't affect each other. Removing the flag name from the hash makes the last test fail: every flag would then pick the same users.</p>
+
+  <h3>Expand → migrate → contract</h3>
+  <figure class="code" data-src="48-ci-cd/expandcontract/main.go"><pre><code class="language-go">// Renaming a column without downtime: expand → migrate → contract.
+// During a rolling deploy, old (v1) and new (v2) pods run at the same time
+// against the same database, so every schema step must work for both.
+// The &#34;table&#34; is a slice of maps standing in for SQL.
+package main
+
+import (
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;maps&#34;
+	&#34;slices&#34;
+	&#34;strings&#34;
+)
+
+type Row map[string]string
+
+type Table struct {
+	cols []string
+	rows []Row
+}
+
+func (t *Table) has(col string) bool { return slices.Contains(t.cols, col) }
+
+func (t *Table) insert(r Row) error {
+	for k := range r {
+		if !t.has(k) {
+			return fmt.Errorf(&#34;column %q does not exist&#34;, k)
+		}
+	}
+	t.rows = append(t.rows, r)
+	return nil
+}
+
+// v1 is the old code: knows only &#34;name&#34;.
+type v1 struct{ t *Table }
+
+func (a v1) create(n string) error { return a.t.insert(Row{&#34;name&#34;: n}) }
+func (a v1) read(i int) (string, error) {
+	if !a.t.has(&#34;name&#34;) {
+		return &#34;&#34;, errors.New(`column &#34;name&#34; does not exist`)
+	}
+	return a.t.rows[i][&#34;name&#34;], nil
+}
+
+// v2 is the new code, written for the transition: writes both columns,
+// reads full_name and falls back to name for rows not yet backfilled.
+type v2 struct{ t *Table }
+
+func (a v2) create(n string) error {
+	r := Row{&#34;full_name&#34;: n}
+	if a.t.has(&#34;name&#34;) {
+		r[&#34;name&#34;] = n
+	}
+	return a.t.insert(r)
+}
+func (a v2) read(i int) (string, error) {
+	if v := a.t.rows[i][&#34;full_name&#34;]; v != &#34;&#34; {
+		return v, nil
+	}
+	return a.t.rows[i][&#34;name&#34;], nil
+}
+
+type app interface {
+	create(string) error
+	read(int) (string, error)
+}
+
+func check(stage string, t *Table, apps ...app) {
+	fmt.Printf(&#34;%-44s&#34;, stage)
+	var res []string
+	for _, a := range apps {
+		name := map[bool]string{true: &#34;v1&#34;, false: &#34;v2&#34;}[isV1(a)]
+		err := a.create(fmt.Sprintf(&#34;user-%d&#34;, len(t.rows)))
+		got, rerr := a.read(0)
+		switch {
+		case err != nil:
+			res = append(res, fmt.Sprintf(&#34;%s write FAILS (%v)&#34;, name, err))
+		case rerr != nil:
+			res = append(res, fmt.Sprintf(&#34;%s read FAILS (%v)&#34;, name, rerr))
+		default:
+			res = append(res, fmt.Sprintf(&#34;%s ok (row 0 = %s)&#34;, name, got))
+		}
+	}
+	fmt.Println(strings.Join(res, &#34;, &#34;))
+}
+
+func isV1(a app) bool { _, ok := a.(v1); return ok }
+
+func backfill(t *Table) {
+	for _, r := range t.rows {
+		if r[&#34;full_name&#34;] == &#34;&#34; {
+			r[&#34;full_name&#34;] = r[&#34;name&#34;]
+		}
+	}
+}
+
+func missing(t *Table) int {
+	n := 0
+	for _, r := range t.rows {
+		if r[&#34;full_name&#34;] == &#34;&#34; {
+			n++
+		}
+	}
+	return n
+}
+
+func main() {
+	fmt.Println(&#34;Unsafe: rename in one step while v1 pods are still running&#34;)
+	bad := &amp;Table{cols: []string{&#34;name&#34;}, rows: []Row{{&#34;name&#34;: &#34;asha&#34;}}}
+	bad.cols = []string{&#34;full_name&#34;} // ALTER TABLE users RENAME name TO full_name
+	for _, r := range bad.rows {
+		r[&#34;full_name&#34;] = r[&#34;name&#34;]
+		delete(r, &#34;name&#34;)
+	}
+	check(&#34;after RENAME, v1 and v2 running:&#34;, bad, v1{bad}, v2{bad})
+
+	fmt.Println(&#34;\nSafe: expand → migrate → contract&#34;)
+	t := &amp;Table{cols: []string{&#34;name&#34;}, rows: []Row{{&#34;name&#34;: &#34;asha&#34;}}}
+	check(&#34;0. start (v1 only):&#34;, t, v1{t})
+
+	t.cols = append(t.cols, &#34;full_name&#34;) // 1. expand: ADD COLUMN full_name (nullable)
+	check(&#34;1. ADD COLUMN full_name; deploy v2:&#34;, t, v1{t}, v2{t})
+
+	backfill(t) // 2. backfill in batches
+	check(&#34;2. backfill full_name from name:&#34;, t, v1{t}, v2{t})
+	fmt.Println(&#34;   rows v1 wrote since the backfill, still missing full_name:&#34;, missing(t))
+
+	// 3. rollout finished: only v2 runs. Backfill once more for rows v1
+	// wrote during the rollout, and verify before dropping anything.
+	backfill(t)
+	fmt.Println(&#34;3. v1 gone; final backfill; rows missing full_name:&#34;, missing(t))
+	t.cols = []string{&#34;full_name&#34;} // 4. contract: DROP COLUMN name
+	for _, r := range t.rows {
+		delete(r, &#34;name&#34;)
+	}
+	check(&#34;4. DROP COLUMN name (v2 only):&#34;, t, v2{t})
+	fmt.Println(&#34;final columns:&#34;, t.cols, &#34;rows:&#34;, len(t.rows), &#34;first row:&#34;, slices.Sorted(maps.Keys(t.rows[0])))
+}
+</code></pre><pre class="output" data-run="48-ci-cd/expandcontract">Unsafe: rename in one step while v1 pods are still running
+after RENAME, v1 and v2 running:            v1 write FAILS (column &#34;name&#34; does not exist), v2 ok (row 0 = asha)
+
+Safe: expand → migrate → contract
+0. start (v1 only):                         v1 ok (row 0 = asha)
+1. ADD COLUMN full_name; deploy v2:         v1 ok (row 0 = asha), v2 ok (row 0 = asha)
+2. backfill full_name from name:            v1 ok (row 0 = asha), v2 ok (row 0 = asha)
+   rows v1 wrote since the backfill, still missing full_name: 1
+3. v1 gone; final backfill; rows missing full_name: 0
+4. DROP COLUMN name (v2 only):              v2 ok (row 0 = asha)
+final columns: [full_name] rows: 7 first row: [full_name]</pre></figure>
+  <p>The line "rows v1 wrote since the backfill, still missing full_name: 1" is the trap: old pods keep writing the old column until the rollout ends. Skipping the final backfill and check would have quietly lost that row's data when the column was dropped.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Tests that pass alone and fail in CI</strong><p>The cause is usually a hidden dependence on test order, shared global state, or the real clock. Use <code>-shuffle=on</code>, <code>t.Parallel</code>, fake clocks or <code>testing/synctest</code> (Topic 31), and fix flaky tests right away. Re-running them until they pass trains everyone to ignore failures.</p></div>
+  <div class="gotcha"><strong>Rebuilding for each environment</strong><p>"It worked in staging" means nothing if production runs a different build. Build one artifact, tag it, move it along, and pass in the configuration.</p></div>
+  <div class="gotcha"><strong>Breaking schema changes in one step</strong><p>Renames, drops, and <code>NOT NULL</code> without a default break the old version that's still serving during a rolling deploy. Always expand/contract.</p></div>
+  <div class="gotcha"><strong>Feature flags that live forever</strong><p>Every flag doubles a code path. Give each flag an owner and an end date, and delete it once it's fully rolled out.</p></div>
+  <div class="gotcha"><strong>Secrets in CI logs</strong><p>Printing environment variables, or detailed curl output, can show tokens. Use the CI system's secret masking, short-lived credentials (OIDC), and tokens with only the permissions they need.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p><code>make check</code> already runs every check. CI runs the same checks on every push and pull request, on a clean machine, with a real Postgres and Redis, so the database tests that skip on your laptop run every time.</p>
+  <ol class="build-files">
+    <li>Add <code>.github/workflows/ci.yml</code>. The services start Postgres and Redis containers for the job, and the <code>DUKAAN_TEST_*</code> variables switch the database tests on. A skipped test passes, so the last step fails if any were skipped. The image is only built for <code>main</code>, after the tests pass:
+      <figure class="code" data-src="shop/part-08/.github/workflows/ci.yml"><pre><code class="language-yaml"># Runs on every push and pull request. A red check blocks the merge
+# (turn on branch protection for main in the repository&#39;s settings).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch cancels the run that&#39;s still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read # the least the jobs need
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Throwaway Postgres and Redis for the database tests, like Topic 37&#39;s
+    # docker run, but started and removed by GitHub.
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ci
+        ports: [&#34;5432:5432&#34;]
+        options: &gt;-
+          --health-cmd &#34;pg_isready -U postgres&#34;
+          --health-interval 5s --health-timeout 3s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: [&#34;6379:6379&#34;]
+        options: &gt;-
+          --health-cmd &#34;redis-cli ping&#34;
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DUKAAN_TEST_POSTGRES: postgres://postgres:ci@localhost:5432/postgres?sslmode=disable
+      DUKAAN_TEST_REDIS: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod # the go line in go.mod picks the version
+          cache: true # module and build caches, keyed on go.sum
+      - name: gofmt
+        run: test -z &#34;$(gofmt -l .)&#34; || { gofmt -l .; exit 1; }
+      - name: vet
+        run: go vet ./...
+      - name: test
+        # -race: the race detector (Topic 27). The database tests run for
+        # real here because the DUKAAN_TEST_* variables are set.
+        run: go test -race -count=1 ./...
+      - name: database tests really ran
+        # A skipped test passes, so make sure these didn&#39;t skip.
+        run: |
+          out=$(go test -count=1 -v ./pgstore ./cache 2&gt;&amp;1)
+          echo &#34;$out&#34; | tail -5
+          if echo &#34;$out&#34; | grep -q -- &#39;--- SKIP&#39;; then echo &#34;database tests were skipped&#34;; exit 1; fi
+
+  image:
+    # Only after the tests pass, and only for main.
+    needs: test
+    if: github.ref == &#39;refs/heads/main&#39;
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: build the image
+        run: docker build --build-arg VERSION=${{ github.sha }} -t dukaan:${{ github.sha }} .
+      # Pushing to a registry needs credentials, stored as repository
+      # secrets and passed to docker login. It&#39;s left out here.
+</code></pre></figure></li>
+    <li>Push it to a GitHub repository and open the Actions tab. I checked that the file parses as YAML; it can't run from inside this guide. <code>actions/checkout@v4</code> and <code>actions/setup-go@v5</code> were the current major versions when this was written; check for newer ones.</li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-08</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What's the difference between CI and CD?</summary><div class="answer">
+    <p><b>Short answer:</b> CI automatically checks and tests every change; CD automatically gets checked changes ready for, or out to, production.</p>
+    <p>Continuous integration means every change is merged often and automatically built and tested, so problems surface within minutes. Continuous delivery means every passing change is deployable at any time with an automated process. Continuous deployment goes further and deploys every passing change to production automatically. CI protects the main branch, CD makes releases routine and low-risk.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What checks would you put in a Go CI pipeline?</summary><div class="answer">
+    <p><b>Short answer:</b> formatting, <code>go vet</code>, a linter, <code>go test -race</code>, <code>govulncheck</code>, a <code>go mod tidy</code> check, and a build.</p>
+    <p>gofmt (fail if any file is unformatted), <code>go vet</code>, a linter (staticcheck or golangci-lint), <code>go test -race</code> with coverage and ideally <code>-shuffle=on</code>, integration tests against real dependencies in service containers, <code>govulncheck</code>, <code>go mod tidy -diff</code> for module hygiene, and a build of the binary and image. Run fast checks first and cache modules and the build cache.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What is a canary deployment?</summary><div class="answer">
+    <p><b>Short answer:</b> sending a small share of traffic to the new version first, comparing its metrics with the old one, then increasing or rolling back.</p>
+    <p>Releasing a new version to a small fraction of traffic or users first, comparing its error rate and latency with the current version, then gradually increasing traffic if it's healthy or rolling back automatically if not. It limits the blast radius of a bad release to a few percent of users for a short time.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Rolling, blue-green or canary: when would you use each?</summary><div class="answer">
+    <p><b>Short answer:</b> rolling for everyday deploys, blue-green when you need an instant full switch and rollback, and canary when you want to limit the damage of risky changes.</p>
+    <p>Rolling is the cheap default for stateless services when old and new versions are compatible. Blue-green gives instant switch-over and rollback, suits releases that can't run side by side, but needs double capacity and switches everyone at once. Canary is best for high-traffic services with good metrics, catching problems on a small slice first. Often you combine them: a rolling update gated by canary analysis, plus feature flags for risky features.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you change a database schema without downtime?</summary><div class="answer">
+    <p><b>Short answer:</b> expand, migrate, contract: add the new parts, deploy code that works with both, backfill, then remove the old parts once nothing uses them.</p>
+    <p>Expand/contract, because old and new code run simultaneously during a deploy. Expand: add new nullable columns or tables, never rename or drop in place. Deploy code that writes both old and new and reads new with a fallback. Backfill in batches to avoid long locks. After all instances run the new code, backfill once more and verify. Contract: stop writing the old column, then drop it in a later release. Add constraints as <code>NOT VALID</code> and then validate, and build indexes concurrently on Postgres.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do feature flags differ from deployments, and how would you implement percentage rollout?</summary><div class="answer">
+    <p><b>Short answer:</b> deploying puts code on servers; a flag decides who sees it; for a percentage rollout, hash the user and flag name into a stable bucket from 0 to 99.</p>
+    <p>Deploying puts code on servers. A flag controls whether users see it, so you can deploy dark, release gradually, target segments, and turn features off instantly without a redeploy. For a percentage rollout, hash a stable user ID with the flag name into 0–99 and enable when it's below the percentage. That's deterministic per user, monotonic as the percentage rises, and independent across flags. Add allow and deny lists, store flags in a config service, and remove them after rollout.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why build an artifact once and promote it, instead of building per environment?</summary><div class="answer">
+    <p><b>Short answer:</b> so what you tested is exactly what runs in production; only the configuration changes between environments.</p>
+    <p>So what you tested is exactly what you run. Rebuilding can pick up different dependency or toolchain versions, build flags or code. Build an immutable, versioned image once (tagged with the semver and commit), deploy that same digest to staging and then production, and vary only configuration and secrets through the environment.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you make releases safe enough to deploy many times a day?</summary><div class="answer">
+    <p><b>Short answer:</b> fast CI, small changes, canary rollouts with automatic rollback, feature flags, backward-compatible migrations, and good metrics.</p>
+    <p>Small changes behind trunk-based development, fast and reliable CI (flaky tests fixed immediately), immutable versioned artifacts, automated canary analysis on SLO metrics with automatic rollback, feature flags to decouple release from deploy, backward-compatible APIs and expand/contract migrations, graceful shutdown and readiness so rollouts drop nothing, good observability with deploy markers on dashboards, and a culture where rollback is the first response, not a last resort.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>A deploy went out and the error rate rose. What do you do?</summary><div class="answer">
+    <p><b>Short answer:</b> roll back first, check the metrics recover, then find the cause from the diff, traces and logs, and fix it forward.</p>
+    <p>Mitigate first: roll back (or turn off the flag) without waiting for root cause, if the timing correlates with the deploy. Confirm recovery on metrics. Then investigate: diff the releases, check traces and logs for the new errors, and see whether a migration or config change went with it, since schema changes may make rollback unsafe, which is exactly why expand/contract matters. Write a blameless postmortem with follow-ups, such as the canary check that should have caught it.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you secure a CI/CD pipeline?</summary><div class="answer">
+    <p><b>Short answer:</b> protect branches and require reviews, use short-lived credentials with only the needed permissions, pin action versions, scan dependencies, and sign images.</p>
+    <p>Least-privilege tokens with read-only defaults, short-lived cloud credentials via OIDC instead of long-lived secrets, and secrets kept away from untrusted PR builds (forks). Pin third-party actions by commit SHA. Protect branches and require reviews. Sign images and generate SBOMs, and scan dependencies and images. Keep <code>go.sum</code> verification on (GOFLAGS should not disable it) and use <code>GONOSUMDB</code> and <code>GOPRIVATE</code> only for private modules. Restrict who can trigger production deploys, and audit the pipeline's config changes.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>CI on every change: gofmt, vet, lint, <code>test -race</code>, govulncheck, a tidy check, build. Fast and cached.</li>
+    <li>Repeatable builds through go.mod/go.sum. Build once, stamp the version, and move the same artifact along.</li>
+    <li>Rolling, blue-green, canary and feature flags all limit how many users a bad change hits. Automate rollback.</li>
+    <li>Percentage rollouts hash the user and flag into stable buckets.</li>
+    <li>Schema changes go expand → migrate → contract, with a final backfill before dropping anything.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

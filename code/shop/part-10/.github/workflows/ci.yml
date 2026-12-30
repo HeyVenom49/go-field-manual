@@ -1,0 +1,74 @@
+# Runs on every push and pull request. A red check blocks the merge
+# (turn on branch protection for main in the repository's settings).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch cancels the run that's still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read # the least the jobs need
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Throwaway Postgres and Redis for the database tests, like Topic 37's
+    # docker run, but started and removed by GitHub.
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DUKAAN_TEST_POSTGRES: postgres://postgres:ci@localhost:5432/postgres?sslmode=disable
+      DUKAAN_TEST_REDIS: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod # the go line in go.mod picks the version
+          cache: true # module and build caches, keyed on go.sum
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: vet
+        run: go vet ./...
+      - name: test
+        # -race: the race detector (Topic 27). The database tests run for
+        # real here because the DUKAAN_TEST_* variables are set.
+        run: go test -race -count=1 ./...
+      - name: database tests really ran
+        # A skipped test passes, so make sure these didn't skip.
+        run: |
+          out=$(go test -count=1 -v ./pgstore ./cache 2>&1)
+          echo "$out" | tail -5
+          if echo "$out" | grep -q -- '--- SKIP'; then echo "database tests were skipped"; exit 1; fi
+
+  image:
+    # Only after the tests pass, and only for main.
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: build the image
+        run: docker build --build-arg VERSION=${{ github.sha }} -t dukaan:${{ github.sha }} .
+      # Pushing to a registry needs credentials, stored as repository
+      # secrets and passed to docker login. It's left out here.

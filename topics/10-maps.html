@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maps · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/map-buckets.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="10-maps">
+<main class="topic">
+<header>
+  <p class="kicker">Part 1, topic 10</p>
+  <h1>Maps</h1>
+  <p class="lede">Go's built-in hash table: fast lookups by key, the comma-ok check, sets, why the order is random, and why two goroutines writing at once crash your server.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <p><code>map[K]V</code> links keys of type <code>K</code> to values of type <code>V</code>. Adding, finding and deleting a key takes the same short time on average, however big the map is (O(1)). Keys must be <strong>comparable</strong> with <code>==</code>: strings, numbers, booleans, pointers, channels, arrays, and structs made only of those. Slices, maps and functions can't be keys.</p>
+
+  <table>
+    <tr><th>Operation</th><th>Code</th><th>Notes</th></tr>
+    <tr><td>Create</td><td><code>m := map[string]int{}</code> or <code>make(map[string]int, n)</code></td><td><code>n</code> is how many entries you expect, so the map doesn't need to grow.</td></tr>
+    <tr><td>Add or change</td><td><code>m[k] = v</code></td><td>Panics on a nil map.</td></tr>
+    <tr><td>Read</td><td><code>v := m[k]</code></td><td>Missing key → the zero value.</td></tr>
+    <tr><td>Check if present</td><td><code>v, ok := m[k]</code></td><td>Called the <strong>comma-ok</strong> form.</td></tr>
+    <tr><td>Delete</td><td><code>delete(m, k)</code></td><td>Fine even if the key isn't there.</td></tr>
+    <tr><td>Size</td><td><code>len(m)</code></td><td>Number of entries.</td></tr>
+    <tr><td>Remove all</td><td><code>clear(m)</code></td><td>Go 1.21+.</td></tr>
+    <tr><td>Loop over</td><td><code>for k, v := range m</code></td><td>Random order.</td></tr>
+  </table>
+
+  <aside class="js-note"><b>In JS →</b> A Go map works like a JS <code>Map</code> (any comparable key type), not like a plain object. A missing key gives the zero value instead of <code>undefined</code>, so use <code>v, ok := m[k]</code> where you'd use <code>m.has(k)</code>.</aside>
+
+  <h3>Maps are shared, not copied</h3>
+  <p>A map variable holds a pointer to the actual table. Passing a map to a function, or assigning it to another variable, shares the same table, so changes show up everywhere. Use <code>maps.Clone</code> to make a copy (a shallow one: values that are pointers still point to the same things).</p>
+  <aside class="hook"><p>A map variable is a key to a shared locker, not the locker itself. Give someone a copy of the key and they see, and change, the same things you do.</p><p><b>Remember:</b> Passing a map shares it; it is never copied.</p></aside>
+
+  <h3>You can't point into a map</h3>
+  <p>Entries can move when the table grows, so <code>&amp;m[k]</code> and <code>m[k].Field = x</code> don't compile. Either read the value, change it and write it back, or store pointers: <code>map[string]*Stats</code>.</p>
+
+  <h3>Not safe for goroutines at the same time</h3>
+  <p>Maps have no lock inside. If two goroutines write at once, or one writes while another reads, the runtime notices and stops with a <strong>fatal error</strong>. <code>recover</code> can't catch it, so the whole program dies. Protect shared maps with <code>sync.Mutex</code> or <code>sync.RWMutex</code>. <code>sync.Map</code> is built for two specific cases: keys written once and read many times, or goroutines that each work on different keys.</p>
+
+  <h3>Sets</h3>
+  <p>Go has no set type. Use <code>map[T]struct{}</code>: the empty struct takes zero bytes, and it's clear you only care about the keys. <code>map[T]bool</code> also works and reads a bit nicer (<code>if seen[x]</code>).</p>
+  <aside class="hook"><p>Asking a map for a key it doesn't have is asking a shopkeeper for something they don't stock: you don't get an error, you get "zero". When the difference matters, ask <code>v, ok := m[k]</code>.</p><p><b>Remember:</b> A missing key gives the zero value; use <code>v, ok</code> to tell.</p></aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: inside a hash map</h2>
+  <div class="anim" data-anim="map-buckets" aria-label="Animation of hash map insertion, lookup, growth and concurrent write crash"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Ignoring duplicate webhooks, and counting requests per user</h3>
+    <p>Payment providers like Stripe or Razorpay resend webhooks when unsure, so the same event can arrive twice. A handler keeps a set of event IDs it processed recently (<code>map[string]struct{}</code>, behind a mutex, with old entries expiring). A repeat is answered with 200 and skipped. Handling repeats safely like this is called <em>idempotency</em> (Topic 42).</p>
+    <p>The same service counts requests per API key per minute in a <code>map[string]int</code>, to enforce rate limits. Under real traffic, hundreds of goroutines touch the map at once, so it's wrapped in a struct with an <code>RWMutex</code>. Before someone added the lock, the service crashed every few hours with <code>fatal error: concurrent map writes</code>. The race detector (<code>go test -race</code>) would have caught it in CI.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>Basics, comma-ok and the nil map</h3>
+  <figure class="code" data-src="10-maps/basics/main.go"><pre><code class="language-go">// Map basics: create, read, the comma-ok idiom, delete, and the nil-map trap.
+package main
+
+import &#34;fmt&#34;
+
+func main() {
+	prices := map[string]int{ // map literal: key type string, value type int
+		&#34;latte&#34;: 250,
+		&#34;mocha&#34;: 280,
+	}
+	stock := make(map[string]int, 100) // make with a size hint (pre-sizes the table)
+
+	prices[&#34;chai&#34;] = 120         // insert
+	prices[&#34;latte&#34;] = 260        // update
+	fmt.Println(prices[&#34;latte&#34;]) // read
+
+	// Reading a missing key returns the zero value, not an error
+	fmt.Println(&#34;espresso:&#34;, prices[&#34;espresso&#34;])
+
+	// comma-ok tells &#34;missing&#34; apart from &#34;present with zero value&#34;
+	stock[&#34;chai&#34;] = 0
+	if qty, ok := stock[&#34;chai&#34;]; ok {
+		fmt.Println(&#34;chai is tracked, qty&#34;, qty)
+	}
+	if _, ok := stock[&#34;mocha&#34;]; !ok {
+		fmt.Println(&#34;mocha is not tracked at all&#34;)
+	}
+
+	delete(prices, &#34;mocha&#34;)          // no-op if the key is missing
+	fmt.Println(len(prices), prices) // fmt prints maps with sorted keys
+
+	var cache map[string]string // nil map: reads work, writes panic
+	fmt.Println(&#34;read from nil map:&#34;, cache[&#34;x&#34;] == &#34;&#34;)
+	defer func() { fmt.Println(&#34;recovered:&#34;, recover()) }()
+	cache[&#34;x&#34;] = &#34;boom&#34;
+}
+</code></pre><pre class="output" data-run="10-maps/basics">260
+espresso: 0
+chai is tracked, qty 0
+mocha is not tracked at all
+2 map[chai:120 latte:260]
+read from nil map: true
+recovered: assignment to entry in nil map</pre></figure>
+
+  <h3>Counting, grouping and sorted output</h3>
+  <figure class="code" data-src="10-maps/counting/main.go"><pre><code class="language-go">// Counting and grouping: the bread and butter of maps in backends.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;maps&#34;
+	&#34;slices&#34;
+)
+
+type Request struct {
+	UserID string
+	Path   string
+}
+
+type Stats struct{ Hits, Errors int }
+
+func main() {
+	log := []Request{
+		{&#34;u1&#34;, &#34;/orders&#34;}, {&#34;u2&#34;, &#34;/login&#34;}, {&#34;u1&#34;, &#34;/orders&#34;},
+		{&#34;u3&#34;, &#34;/orders&#34;}, {&#34;u1&#34;, &#34;/cart&#34;},
+	}
+
+	hits := map[string]int{}
+	for _, r := range log {
+		hits[r.UserID]++ // missing keys start at 0, so ++ just works
+	}
+
+	// Map iteration order is random: sort keys for stable output
+	for _, user := range slices.Sorted(maps.Keys(hits)) {
+		fmt.Printf(&#34;%s: %d requests\n&#34;, user, hits[user])
+	}
+
+	// Grouping: map of slices
+	byPath := map[string][]string{}
+	for _, r := range log {
+		byPath[r.Path] = append(byPath[r.Path], r.UserID)
+	}
+	fmt.Println(&#34;users on /orders:&#34;, byPath[&#34;/orders&#34;])
+
+	// Struct values in a map are not addressable:
+	stats := map[string]Stats{&#34;api&#34;: {}}
+	// stats[&#34;api&#34;].Hits++ // compile error: cannot assign to struct field in map
+	s := stats[&#34;api&#34;]
+	s.Hits++
+	stats[&#34;api&#34;] = s // read, modify, write back
+	fmt.Printf(&#34;stats: %+v\n&#34;, stats[&#34;api&#34;])
+}
+</code></pre><pre class="output" data-run="10-maps/counting">u1: 3 requests
+u2: 1 requests
+u3: 1 requests
+users on /orders: [u1 u1 u3]
+stats: {Hits:1 Errors:0}</pre></figure>
+
+  <h3>Sets with <code>map[T]struct{}</code></h3>
+  <figure class="code" data-src="10-maps/sets/main.go"><pre><code class="language-go">// Go has no set type: use map[T]struct{} (the empty struct takes zero bytes).
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;maps&#34;
+	&#34;slices&#34;
+)
+
+func main() {
+	seen := map[string]struct{}{}
+	events := []string{&#34;evt_1&#34;, &#34;evt_2&#34;, &#34;evt_1&#34;, &#34;evt_3&#34;, &#34;evt_2&#34;}
+
+	for _, id := range events {
+		if _, dup := seen[id]; dup {
+			fmt.Println(&#34;skip duplicate webhook&#34;, id)
+			continue
+		}
+		seen[id] = struct{}{}
+		fmt.Println(&#34;process&#34;, id)
+	}
+
+	fmt.Println(&#34;unique:&#34;, slices.Sorted(maps.Keys(seen)))
+
+	backup := maps.Clone(seen) // shallow copy
+	clear(seen)                // remove every entry (Go 1.21+)
+	fmt.Println(&#34;after clear:&#34;, len(seen), &#34;backup:&#34;, len(backup))
+}
+</code></pre><pre class="output" data-run="10-maps/sets">process evt_1
+process evt_2
+skip duplicate webhook evt_1
+process evt_3
+skip duplicate webhook evt_2
+unique: [evt_1 evt_2 evt_3]
+after clear: 0 backup: 3</pre></figure>
+
+  <h3>A cache that's safe for goroutines</h3>
+  <p>Goroutines and <code>sync.WaitGroup</code> are covered properly in Part 4. Here, just notice that the mutex makes the result reliably 1000.</p>
+  <figure class="code" data-src="10-maps/safecache/main.go"><pre><code class="language-go">// Maps are not safe for concurrent writes. Protect them with a mutex.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+)
+
+type Cache struct {
+	mu   sync.RWMutex
+	data map[string]int
+}
+
+func NewCache() *Cache { return &amp;Cache{data: make(map[string]int)} }
+
+func (c *Cache) Incr(key string) {
+	c.mu.Lock() // exclusive lock for writers
+	defer c.mu.Unlock()
+	c.data[key]++
+}
+
+func (c *Cache) Get(key string) int {
+	c.mu.RLock() // many readers may hold RLock at once
+	defer c.mu.RUnlock()
+	return c.data[key]
+}
+
+func main() {
+	c := NewCache()
+	var wg sync.WaitGroup
+	for range 100 { // 100 goroutines, like 100 concurrent HTTP requests
+		wg.Go(func() { // Go 1.25+: Add(1) + go + Done in one call
+			for range 10 {
+				c.Incr(&#34;page_views&#34;)
+			}
+		})
+	}
+	wg.Wait()
+	fmt.Println(&#34;page_views:&#34;, c.Get(&#34;page_views&#34;)) // always 1000
+
+	// Without the mutex the runtime would detect it and crash the whole process:
+	// &#34;fatal error: concurrent map writes&#34; (this cannot be recovered).
+}
+</code></pre><pre class="output" data-run="10-maps/safecache">page_views: 1000</pre></figure>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Writing to a nil map panics</strong><p><code>var m map[string]int; m["a"] = 1</code> panics. This often happens with a map field in a struct that was never set up. Create it in a constructor, or on first use: <code>if c.data == nil { c.data = map[string]int{} }</code>.</p></div>
+  <div class="gotcha"><strong>Writing from two goroutines kills the program</strong><p>It isn't a quiet bug that gives slightly wrong numbers: the program exits. Always run tests with <code>-race</code>.</p></div>
+  <div class="gotcha"><strong>Maps never shrink</strong><p>Deleting entries doesn't give back the table's memory. A cache that once held 10 million keys keeps that memory after you delete them. Every so often, copy the live entries into a new map, or use a size-limited LRU cache (which drops the least recently used entries).</p></div>
+  <div class="gotcha"><strong>Float keys and NaN</strong><p><code>NaN != NaN</code>, so every <code>m[math.NaN()] = 1</code> adds a new entry that you can never look up. Avoid float keys.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Keep stock levels in a map from SKU to quantity, and find which cart lines can't be filled. A SKU the map doesn't know reads as 0, so unknown products count as out of stock with no extra code.</p>
+  <ol class="build-files">
+    <li>Create <code>cmd/dukaan/stock.go</code>:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/stock.go"><pre><code class="language-go">package main
+
+import &#34;slices&#34;
+
+// missing lists the SKUs (sorted) that don&#39;t have enough stock for the cart.
+// A SKU that isn&#39;t in the map reads as 0: the zero value of int.
+func missing(stock map[string]int, items []lineItem) []string {
+	var out []string
+	for _, it := range items {
+		if stock[it.sku] &lt; it.qty {
+			out = append(out, it.sku)
+		}
+	}
+	slices.Sort(out) // map and cart order mean nothing; sorted is easy to read and test
+	return out
+}
+</code></pre></figure></li>
+    <li>Add <code>cmd/dukaan/stock_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-01/cmd/dukaan/stock_test.go"><pre><code class="language-go">package main
+
+import (
+	&#34;slices&#34;
+	&#34;testing&#34;
+)
+
+func TestMissing(t *testing.T) {
+	stock := map[string]int{&#34;TEA-01&#34;: 5, &#34;MUG-02&#34;: 0, &#34;JAR-03&#34;: 2}
+	items := []lineItem{{&#34;TEA-01&#34;, 5}, {&#34;MUG-02&#34;, 1}, {&#34;JAR-03&#34;, 3}, {&#34;PAN-04&#34;, 1}}
+	got := missing(stock, items)
+	want := []string{&#34;JAR-03&#34;, &#34;MUG-02&#34;, &#34;PAN-04&#34;} // sorted; PAN-04 isn&#39;t in the map, so it has 0
+	if !slices.Equal(got, want) {
+		t.Fatalf(&#34;missing = %v, want %v&#34;, got, want)
+	}
+	if got := missing(stock, []lineItem{{&#34;TEA-01&#34;, 1}}); len(got) != 0 {
+		t.Fatalf(&#34;missing = %v, want none&#34;, got)
+	}
+}
+</code></pre>
+<pre class="output" data-test="shop/part-01/cmd/dukaan" data-test-run="TestMissing">=== RUN   TestMissing
+--- PASS: TestMissing
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-01</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What happens when you read a key that doesn't exist in a map?</summary><div class="answer">
+    <p><b>Short answer:</b> you get the zero value of the value type (0, "", nil…); no panic and no error.</p>
+    <p>To find out whether the key was there, use the comma-ok form: <code>v, ok := m[k]</code>. <code>ok</code> is false when the key is missing.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What happens if you write to a nil map?</summary><div class="answer">
+    <p><b>Short answer:</b> it panics with "assignment to entry in nil map".</p>
+    <p>Reading, <code>len</code>, <code>delete</code> and looping all work on a nil map, and act like an empty map. Create the map with <code>make</code> or a literal before writing to it.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How do you implement a set in Go?</summary><div class="answer">
+    <p><b>Short answer:</b> with a map where only the keys matter: <code>map[string]struct{}</code> or <code>map[string]bool</code>.</p>
+    <p><code>struct{}</code> values take zero bytes. Add with <code>s[x] = struct{}{}</code>, check with <code>_, ok := s[x]</code>, remove with <code>delete(s, x)</code>. For union and intersection, you write a loop. There's no standard set type, though libraries with generic sets exist.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why is the iteration order of a map random?</summary><div class="answer">
+    <p><b>Short answer:</b> Go shuffles the starting point on purpose, so nobody writes code that depends on an order.</p>
+    <p>The language rules don't promise any order. The layout inside changes as the map grows, and between Go versions, so any order you relied on could break. If you need an order, collect the keys and sort them, for example <code>slices.Sorted(maps.Keys(m))</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Are maps safe for concurrent use? What are your options?</summary><div class="answer">
+    <p><b>Short answer:</b> no; writes at the same time crash the program. Protect the map with a mutex, split it into locked shards, use <code>sync.Map</code> for special cases, or give it to one goroutine.</p>
+    <p>Two writes at once, or a write while others read, cause a fatal runtime error. Reads alone at the same time are fine. Options: a struct with a <code>sync.RWMutex</code> guarding the map (the usual choice); sharding, which means N maps each with its own lock, picked by hashing the key, so goroutines wait for each other less; <code>sync.Map</code>, which is tuned for write-once/read-many or separate key sets and is otherwise often slower than a mutex; or keeping the map inside one goroutine that gets requests over a channel.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Which types can be map keys? Can a struct be a key?</summary><div class="answer">
+    <p><b>Short answer:</b> any type you can compare with <code>==</code>; yes, a struct can be a key if all its fields are comparable.</p>
+    <p>That's booleans, numbers, strings, pointers, channels, interfaces, and arrays or structs made of comparable parts. Be careful with interfaces: if the value inside isn't comparable, it panics while running. Struct keys are great when the key has several parts: <code>map[struct{UserID, Day string}]int</code>. Slices, maps and functions can't be keys.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why can't you write <code>m["a"].Count++</code> for a <code>map[string]Stats</code>?</summary><div class="answer">
+    <p><b>Short answer:</b> you can't change a value in place inside a map, because entries can move when the map grows.</p>
+    <p>Go won't let you hold or write through a reference into the table (map elements aren't <em>addressable</em>). Read the struct, change the copy and store it back. Or use <code>map[string]*Stats</code>, so the map holds pointers to objects that don't move. Note that <code>m["a"]++</code> on a <code>map[string]int</code> is allowed, because it's short for <code>m["a"] = m["a"] + 1</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Does deleting keys free a map's memory?</summary><div class="answer">
+    <p><b>Short answer:</b> no, the table itself never shrinks; only the objects the deleted values pointed to can be freed.</p>
+    <p>Deleted slots can be reused, but the map keeps all the space it ever grew to. For maps that grow big and then empty out, rebuild them (copy the live entries into a new map), or use a cache with a size limit.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How are Go maps implemented internally (as of Go 1.24+)?</summary><div class="answer">
+    <p><b>Short answer:</b> as a "Swiss table": slots in groups of 8, with a small tag per slot so most lookups check tags instead of full keys.</p>
+    <p>Each group of 8 slots has a control word that holds a 7-bit tag (a piece of the key's hash) for each slot, or a marker for empty or deleted. A lookup hashes the key with a random seed for that map. The upper bits of the hash pick the starting group, and the lower 7 bits are the tag. All 8 tags in the group are compared at once with bit tricks, and the full key is only compared when a tag matches. If not found, it moves on to the next groups until it hits an empty slot. Big maps are split into several separate tables, found through a directory (extendible hashing). So growing doubles one table at a time instead of the whole map, which keeps pauses short. Before 1.24, maps used buckets of 8 with overflow chains, and moved entries over gradually when growing. Both designs are O(1) on average with the same API.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How would you build a concurrent cache that scales across many CPU cores?</summary><div class="answer">
+    <p><b>Short answer:</b> split it into many shards, each with its own lock, add size limits and eviction, and stop duplicate fetches with singleflight.</p>
+    <p>With one mutex, goroutines spend their time waiting for each other. So make N (say 64) shards, each with its own map and <code>RWMutex</code>, and pick the shard with <code>hash(key) % N</code>. Add size limits and eviction: LRU per shard, or an expiry time (TTL) with a background cleanup goroutine. Add singleflight (<code>golang.org/x/sync/singleflight</code>): when many requests miss the same key at once, only one fetches it from the backend, instead of all of them stampeding it. For data that's read a lot and rarely changed, keep an immutable map and swap in a new copy through <code>atomic.Pointer</code> (copy-on-write). Reads then need no lock at all. Libraries like ristretto do this at scale.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li><code>map[K]V</code> is a hash table, fast on average for every operation. Keys must be comparable.</li>
+    <li>Missing keys give the zero value. Use <code>v, ok := m[k]</code> to check if a key is there.</li>
+    <li>Writing to a nil map panics. Create it with <code>make</code> or a literal.</li>
+    <li>The order is random. Sort the keys for a fixed order.</li>
+    <li>Maps aren't safe for writes from several goroutines, and the crash kills the program. Guard them with a mutex.</li>
+    <li>Sets are <code>map[T]struct{}</code>. Handy helpers: <code>maps.Clone</code>, <code>maps.Keys</code> and <code>clear</code>.</li>
+  </ul>
+  <p class="practice-link">Practise: <a href="../practice.html#ex10">Word count</a>, <a href="../practice.html#ex11">Group anagrams</a></p>
+</section>
+</main>
+</body>
+</html>

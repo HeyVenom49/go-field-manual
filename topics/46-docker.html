@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Docker for Go · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/docker-layers.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="46-docker">
+<main class="topic">
+<header>
+  <p class="kicker">Part 8, topic 46</p>
+  <h1>Docker for Go</h1>
+  <p class="lede">Go compiles to one self-contained program, so it's the easiest language to put in a container well: the final image can be the program and almost nothing else. This topic builds the capstone into a real 9 MB image, explains each line of the Dockerfile, and covers the container details that trip Go services up in production: signals, users, certificates and CPU limits.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Multi-stage builds</h3>
+  <p>A Dockerfile can have several <code>FROM</code> stages. The first stage has the Go tools and compiles the program. The last stage starts from a tiny base, and <code>COPY --from=build</code> brings in only the compiled program. The compiler, the downloaded modules and your source code never reach the image you ship.</p>
+  <aside class="hook"><p>A multi-stage build is a kitchen and a lunchbox. You cook in the kitchen (the Go tools, the source, every module), then pack only the finished meal into the lunchbox. Nobody carries the kitchen to work.</p><p><b>Remember:</b> Build in <code>golang</code>, ship only the binary on <code>distroless</code> or <code>scratch</code>.</p></aside>
+
+  <h3>Choosing the base for the final image</h3>
+  <table>
+    <tr><th>Base</th><th>Contains</th><th>Use when</th></tr>
+    <tr><td><code>scratch</code></td><td>Nothing at all</td><td>A fully self-contained program that needs no CA certificates, time zones or users (or carries them inside)</td></tr>
+    <tr><td><code>gcr.io/distroless/static</code></td><td>CA certificates, time-zone data, an <code>/etc/passwd</code> with a <code>nonroot</code> user, no shell</td><td>The usual best default for Go services</td></tr>
+    <tr><td><code>alpine</code></td><td>The musl C library, a shell, a package manager</td><td>You need a shell for debugging, or extra tools. More for attackers to work with.</td></tr>
+    <tr><td><code>golang</code></td><td>All the Go tools</td><td>Only as a build stage. Never ship it.</td></tr>
+  </table>
+
+  <h3>Building the program for a container</h3>
+  <ul>
+    <li><code>CGO_ENABLED=0</code>: no C code, so the program runs on <code>scratch</code> without a C library. Most pure-Go services need nothing else.</li>
+    <li><code>GOOS=linux GOARCH=amd64|arm64</code>: <em>cross-compile</em> (build for another system) from any machine. No emulation needed.</li>
+    <li><code>-trimpath</code> removes your local folder paths from the program. <code>-ldflags="-s -w"</code> strips the symbol table and debug info (smaller, but panics show a little less detail). <code>-X main.version=$(git describe)</code> stamps in the version.</li>
+  </ul>
+
+  <h3>Layer caching</h3>
+  <p>Each instruction creates a saved <em>layer</em>. A change throws away that layer and every layer after it. So order things from least to most often changed: the base image, then <code>go.mod</code>/<code>go.sum</code> with <code>go mod download</code>, then the source, then the build. BuildKit cache mounts (<code>RUN --mount=type=cache,target=/root/.cache/go-build</code>) also keep Go's own build cache between builds. A <code>.dockerignore</code> keeps the files sent to Docker small, and keeps <code>.git</code> and <code>.env</code> out.</p>
+  <aside class="hook"><p>Docker layers are a stack of plates. Change one plate and every plate above it has to be washed again. Put the plates that rarely change (base image, <code>go.mod</code>, downloads) at the bottom and your code on top.</p><p><b>Remember:</b> Copy <code>go.mod</code>/<code>go.sum</code> and download before copying the source.</p></aside>
+
+  <h3>Running correctly in a container</h3>
+  <ul>
+    <li><strong>PID 1 and signals:</strong> with the exec form, <code>ENTRYPOINT ["/shortener"]</code>, your program is PID 1 (the first process) and gets SIGTERM directly, so graceful shutdown (Topic 39) works. The shell form (<code>ENTRYPOINT /shortener</code>) wraps it in <code>/bin/sh</code>, which may not pass signals on.</li>
+    <li><strong>Not root:</strong> <code>USER nonroot</code> (distroless) or a numeric user ID such as <code>65534</code> on <code>scratch</code>. Listen on a port above 1024.</li>
+    <li><strong>Config through environment variables</strong> (Topic 39). Never bake secrets into images: anyone who can pull the image can read its layers.</li>
+    <li><strong>CPU limits:</strong> since Go 1.25, the runtime reads the container's CPU limit (from cgroups) and lowers <code>GOMAXPROCS</code> to match, rounded up and <strong>never below 2</strong>. It also checks again from time to time in case the limit changes. Before 1.25, people used <code>uber-go/automaxprocs</code>. For memory limits, set <code>GOMEMLIMIT</code> (Topic 49).</li>
+    <li><strong>Health:</strong> Docker's <code>HEALTHCHECK</code> needs a program inside the image to run (scratch has none). On Kubernetes, use HTTP liveness and readiness probes on <code>/healthz</code> and <code>/readyz</code> instead (Topic 52).</li>
+  </ul>
+
+  <aside class="js-note"><b>In JS →</b> A Node image has to ship the runtime plus <code>node_modules</code>, usually hundreds of MB even with multi-stage builds and <code>npm ci --omit=dev</code>. A Go image ships one self-contained program. The same layer-order trick applies: copy <code>package.json</code> and the lockfile before the source in Node, and <code>go.mod</code>/<code>go.sum</code> in Go.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: a multi-stage build and the layer cache</h2>
+  <div class="anim" data-anim="docker-layers" aria-label="Animation of a multi-stage Docker build copying only the Go binary into a small runtime image, then a rebuild reusing cached layers"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Shrinking the capstone's image and making rebuilds fast</h3>
+    <p>A team's first Dockerfile was <code>FROM golang</code>, <code>COPY . .</code>, <code>RUN go build</code>, <code>CMD go run .</code>. The image held all the Go tools and the source code. Every code change downloaded all the modules again. The app ran as root. And <code>docker stop</code> waited 10 seconds before killing it, because the shell didn't pass SIGTERM on.</p>
+    <ul>
+      <li>A multi-stage build, copying <code>go.mod</code> first, took rebuilds after a code change from minutes to seconds.</li>
+      <li>A distroless <code>nonroot</code> final stage shrank the image from hundreds of MB to about 10 MB. It also cut the security scanner's findings to almost zero, since there are no OS packages to patch.</li>
+      <li>The exec form of <code>ENTRYPOINT</code> made graceful shutdown work, and deploys stopped dropping requests.</li>
+      <li>The version is stamped in with <code>-X main.version</code> and logged at startup, so on-call engineers can see exactly what's running.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>The production Dockerfile (multi-stage)</h3>
+  <figure class="code" data-src="46-docker/Dockerfile"><pre><code class="language-docker"># syntax=docker/dockerfile:1
+# Multi-stage build for the capstone (run from the code/ directory):
+#   docker build -f 46-docker/Dockerfile -t shortener:v1.4.0 --build-arg VERSION=v1.4.0 .
+
+# ---- build stage: full Go toolchain, never shipped ----
+FROM golang:1.27 AS build
+WORKDIR /src
+
+# 1. Dependencies first: this layer is reused until go.mod/go.sum change.
+COPY go.mod ./
+RUN go mod download
+
+# 2. Then the source. Editing main.go only invalidates layers from here down.
+COPY . .
+ARG VERSION=dev
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath \
+      -ldflags=&#34;-s -w -X main.version=${VERSION}&#34; \
+      -o /out/shortener ./45-capstone/cmd/shortener
+
+# ---- runtime stage: just the binary ----
+# distroless/static has CA certificates, tzdata and a nonroot user, no shell.
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/shortener /shortener
+USER nonroot:nonroot
+EXPOSE 8080
+ENV ADDR=0.0.0.0:8080
+ENTRYPOINT [&#34;/shortener&#34;]
+</code></pre></figure>
+  <p>This one wasn't built for this guide. It needs the <code>golang</code> and <code>distroless</code> base images, which weren't available locally, and the guide downloads nothing from registries. The next one was built for real.</p>
+
+  <h3>The smallest image: <code>FROM scratch</code></h3>
+  <figure class="code" data-src="46-docker/Dockerfile.scratch"><pre><code class="language-docker"># The smallest possible image: an empty filesystem plus one static binary.
+# The binary is built on the host first (no Go toolchain in any image):
+#   CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
+#     -ldflags=&#34;-s -w -X main.version=v1.4.0&#34; -o shortener ./45-capstone/cmd/shortener
+#   docker build -f Dockerfile.scratch -t guide-shortener .
+FROM scratch
+COPY shortener /shortener
+# scratch has no /etc/passwd, so use a numeric unprivileged user.
+USER 65534:65534
+EXPOSE 8080
+ENV ADDR=0.0.0.0:8080
+ENTRYPOINT [&#34;/shortener&#34;]
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
+    -ldflags="-s -w -X main.version=v1.4.0" -o shortener ./45-capstone/cmd/shortener
+$ ls -l shortener            # 6553760 bytes
+$ file shortener
+shortener: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, … stripped
+$ docker build -f Dockerfile.scratch -t guide-shortener .
+$ docker images guide-shortener
+guide-shortener:latest 9.32MB
+$ docker run --rm --cpus=1 -p 127.0.0.1:…:8080 -e API_KEY=k guide-shortener
+{"level":"INFO","msg":"listening","addr":"0.0.0.0:8080","version":"v1.4.0","gomaxprocs":2}
+{"level":"INFO","msg":"request","method":"GET","path":"/healthz","status":200,"request_id":"GBHUDSDQNMOI74PSEEHFWSOWQA"}
+{"level":"INFO","msg":"request","method":"GET","path":"/nope","status":404,"request_id":"JS4XO7ESUAFFRW4EYEY7KPIW5I"}
+$ docker exec guide-shortener /bin/sh
+exec: "/bin/sh": stat /bin/sh: no such file or directory
+$ docker stop guide-shortener       # sends SIGTERM to PID 1
+{"level":"INFO","msg":"shutting down"}
+{"level":"INFO","msg":"stopped cleanly"}</code></pre></figure>
+  <p>This is output from two real runs of this image in Docker, on an arm64 machine (the second run captured the logs), with timestamps and the host port removed. The image was deleted afterwards. Notice three things:</p>
+  <ul>
+    <li>The version came from <code>-X</code>.</li>
+    <li><code>gomaxprocs</code> is 2, not the machine's number of cores. The container was limited to 1 CPU, and Go 1.25+ rounds the limit up to at least 2 (<code>runtime/cgroup_linux.go</code>).</li>
+    <li>There's no shell to get into. That's good for security, but it means debugging uses <code>docker debug</code>, temporary debug containers, or logs and metrics instead.</li>
+  </ul>
+
+  <h3>.dockerignore</h3>
+  <figure class="code" data-src="46-docker/.dockerignore"><pre><code class="language-sh"># Keep the build context small and free of secrets.
+.git
+**/*_test.go
+**/testdata
+*.env
+.env*
+Dockerfile*
+docs/
+</code></pre></figure>
+
+  <h3>What a program knows about its own build</h3>
+  <figure class="code" data-src="46-docker/buildinfo/main.go"><pre><code class="language-go">// What a binary knows about how it was built. Print this at startup or
+// behind a /version endpoint so you always know what&#39;s running.
+//
+//	go build -ldflags &#34;-X main.version=v1.4.0&#34; ./46-docker/buildinfo
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;runtime&#34;
+	&#34;runtime/debug&#34;
+	&#34;slices&#34;
+	&#34;strings&#34;
+)
+
+var version = &#34;dev&#34; // overwritten by -ldflags &#34;-X main.version=...&#34;
+
+func main() {
+	fmt.Println(&#34;version:&#34;, version)
+	fmt.Println(&#34;go:     &#34;, runtime.Version())
+
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		fmt.Println(&#34;no build info (built without module support)&#34;)
+		return
+	}
+	fmt.Println(&#34;module: &#34;, bi.Main.Path)
+	// Settings record how it was built: CGO, target OS/arch, flags, and the
+	// VCS revision when built from a git checkout.
+	for _, s := range bi.Settings {
+		if slices.Contains([]string{&#34;CGO_ENABLED&#34;, &#34;GOOS&#34;, &#34;GOARCH&#34;, &#34;-trimpath&#34;}, s.Key) || strings.HasPrefix(s.Key, &#34;vcs.&#34;) {
+			fmt.Printf(&#34;  %s=%s\n&#34;, s.Key, s.Value)
+		}
+	}
+	// In a container with a CPU limit, Go 1.25+ lowers this automatically.
+	fmt.Println(&#34;GOMAXPROCS matches CPU count:&#34;, runtime.GOMAXPROCS(0) == runtime.NumCPU())
+}
+</code></pre><pre class="output" data-run="46-docker/buildinfo">version: dev
+go:      go1.27.5
+module:  goguide
+  CGO_ENABLED=1
+  GOARCH=arm64
+  GOOS=darwin
+GOMAXPROCS matches CPU count: true</pre></figure>
+  <p>Built with <code>go build -trimpath -ldflags "-X main.version=v1.4.0"</code>, the same program prints <code>version: v1.4.0</code> and adds <code>-trimpath=true</code> to its settings. Built from a git checkout, it also lists <code>vcs.revision</code>, <code>vcs.time</code> and <code>vcs.modified</code>. So you can trace any running program back to a commit without stamping anything by hand.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>"exec format error"</strong><p>The program was built for the wrong kind of processor (an amd64 image on an arm64 machine, or the other way round). Set <code>GOARCH</code>, or build images for both with <code>docker buildx build --platform linux/amd64,linux/arm64</code>, using Go's cross-compiling rather than slow QEMU emulation.</p></div>
+  <div class="gotcha"><strong>"x509: certificate signed by unknown authority" on scratch</strong><p>Outgoing HTTPS needs CA certificates, and <code>scratch</code> has none. Use distroless/static, copy <code>/etc/ssl/certs/ca-certificates.crt</code> from the build stage, or build them into the program (the <code>golang.org/x/crypto/x509roots/fallback</code> package).</p></div>
+  <div class="gotcha"><strong>Time zones on scratch</strong><p><code>time.LoadLocation("Asia/Kolkata")</code> fails without time-zone data. Import <code>time/tzdata</code> to build the data into the program (about 450 KB), or use distroless.</p></div>
+  <div class="gotcha"><strong>cgo sneaking in</strong><p>Some packages (<code>net</code> on some systems, <code>os/user</code>, SQLite drivers) use C code when cgo is on. That produces a program that needs shared libraries, and fails on scratch with "no such file or directory". Build with <code>CGO_ENABLED=0</code>, and check with <code>file</code> or <code>ldd</code>.</p></div>
+  <div class="gotcha"><strong>Secrets in layers</strong><p><code>COPY .env</code>, or using an <code>ARG TOKEN</code>, leaves the secret in the image history, even if a later layer deletes it. Use BuildKit secrets (<code>RUN --mount=type=secret</code>) and environment variables at run time.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Part 8 ships the shop. First, a container image: one small, non-root image that runs anywhere Docker does, plus a <code>compose.yaml</code> that starts the shop with its Postgres and Redis in one command. Part 8's checkpoint is <code>part-08</code>; start from your Part 7 code.</p>
+  <ol class="build-files">
+    <li>A release build stamps its version in with <code>-ldflags "-X main.version=…"</code>. That only works on a variable, so in <code>cmd/dukaan/version.go</code> change <code>const</code> to <code>var</code>. (With a <code>const</code>, <code>-X</code> is silently ignored: I checked, and the binary still said 0.1.0.)
+      <figure class="code" data-in="shop/part-08/cmd/dukaan/version.go"><pre><code class="language-go">// version is the shop&#x27;s version. It&#x27;s a var, not a const, so a release
+// build can set it: go build -ldflags &quot;-X main.version=1.2.0&quot;.
+var version = &quot;0.1.0&quot;
+</code></pre></figure></li>
+    <li>Add the <code>Dockerfile</code> in the shop's folder. The cache mounts keep Go's module and build caches between builds:
+      <figure class="code" data-src="shop/part-08/Dockerfile"><pre><code class="language-text"># syntax=docker/dockerfile:1
+
+# ---- build stage: the Go tools, used here and thrown away ----
+FROM golang:1.27-alpine AS build
+WORKDIR /src
+
+# go.mod and go.sum change less often than the code, so this layer (the
+# module download) is reused until they change.
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+
+COPY . .
+# VERSION is set by the release: docker build --build-arg VERSION=1.2.0 .
+ARG VERSION=dev
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath \
+      -ldflags &#34;-s -w -X main.version=${VERSION}&#34; \
+      -o /out/dukaan ./cmd/dukaan
+
+# ---- run stage: CA certificates, time zones, a nonroot user; no shell ----
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/dukaan /dukaan
+USER nonroot:nonroot
+# 8080: the API (DUKAAN_ADDR). 9090: Prometheus metrics (DUKAAN_METRICS_ADDR, Topic 47).
+EXPOSE 8080 9090
+# The exec form: dukaan is PID 1 and gets SIGTERM itself, so the graceful
+# shutdown from Topic 39 runs.
+ENTRYPOINT [&#34;/dukaan&#34;]
+</code></pre></figure></li>
+    <li>Add <code>.dockerignore</code>, so <code>.git</code>, local builds and env files never reach the build:
+      <figure class="code" data-src="shop/part-08/.dockerignore"><pre><code class="language-text"># Only what the build needs goes to Docker. Smaller context, faster builds,
+# and no secrets or history in the image by accident.
+.git
+.github
+.env
+*.env
+dukaan
+*.test
+*.out
+*.prof
+docs
+deploy
+compose.yaml
+Dockerfile
+</code></pre></figure></li>
+    <li>Add <code>compose.yaml</code>. The shop starts only after Postgres and Redis report healthy, and its ports are bound to <code>127.0.0.1</code>, so other machines on your network can't reach it:
+      <figure class="code" data-src="shop/part-08/compose.yaml"><pre><code class="language-yaml"># The whole shop on one machine: docker compose up --build
+# Then: curl localhost:8080/v1/products   and   curl localhost:9090/metrics
+services:
+  app:
+    build: .
+    ports:
+      - &#34;127.0.0.1:8080:8080&#34;
+      - &#34;127.0.0.1:9090:9090&#34;
+    environment:
+      DUKAAN_DATABASE_URL: postgres://dukaan:dukaan@postgres:5432/dukaan?sslmode=disable
+      DUKAAN_REDIS_URL: redis://redis:6379/0
+      DUKAAN_MEMORY_LIMIT: 200MiB
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Docker sends SIGTERM, waits this long, then kills. The shop&#39;s own
+    # shutdown timeout (20s) must fit inside it.
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: &#34;2&#34;
+          memory: 256M
+    restart: unless-stopped
+    # No healthcheck here: the distroless image has no shell or curl to run
+    # one. Kubernetes probes /healthz and /readyz over HTTP instead (Topic 52).
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: dukaan
+      POSTGRES_PASSWORD: dukaan # fine for a laptop; real passwords come from a secret store
+      POSTGRES_DB: dukaan
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: [&#34;CMD-SHELL&#34;, &#34;pg_isready -U dukaan -d dukaan&#34;]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: [&#34;CMD&#34;, &#34;redis-cli&#34;, &#34;ping&#34;]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
+</code></pre></figure></li>
+    <li>Build and run it yourself; the guide doesn't build images for you. <code>docker compose config</code> checks the file without building anything:
+      <figure class="code"><pre><code class="language-sh">$ docker compose config --quiet &amp;&amp; echo ok
+$ docker build --build-arg VERSION=0.2.0 -t dukaan:0.2.0 .
+$ docker image ls dukaan
+$ docker compose up --build
+$ curl localhost:8080/v1/products</code></pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-08</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is a multi-stage Docker build, and why is it useful for Go?</summary><div class="answer">
+    <p><b>Short answer:</b> a Dockerfile with a build stage that compiles and a small final stage that copies in only the program, so the shipped image is tiny.</p>
+    <p>A Dockerfile with several <code>FROM</code> stages, where later stages copy artifacts from earlier ones. For Go, a build stage with the toolchain compiles a static binary, and a final stage from a minimal base (distroless or scratch) copies only that binary. The result is images of a few MB instead of hundreds, with no compiler or source code inside, so they pull faster and have a smaller attack surface.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>What does <code>CGO_ENABLED=0</code> do?</summary><div class="answer">
+    <p><b>Short answer:</b> it turns off C code, so Go builds a fully self-contained program that runs on <code>scratch</code> or distroless.</p>
+    <p>It disables cgo, so the binary has no dependency on the system C library and is fully statically linked. Packages with pure-Go fallbacks (like the DNS resolver) use them. That lets the binary run on <code>scratch</code> or any Linux distro. You need cgo only for C libraries such as some SQLite drivers or specialized system bindings.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why copy <code>go.mod</code> and <code>go.sum</code> before the rest of the source?</summary><div class="answer">
+    <p><b>Short answer:</b> so Docker can reuse the saved module-download layer, and only rebuilds it when your dependencies change.</p>
+    <p>Docker caches layers and invalidates everything after a changed layer. Copying only the module files and running <code>go mod download</code> creates a dependency layer that stays cached until dependencies change. Then copying the source and building reruns only those cheap steps on code changes. Copying everything first would redownload all modules on every edit.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>scratch vs distroless vs alpine for a Go service?</summary><div class="answer">
+    <p><b>Short answer:</b> scratch is empty and smallest; distroless adds certificates, time zones and a non-root user (the usual default); alpine adds a shell and packages.</p>
+    <p><code>scratch</code> is empty: the smallest, but it has no CA certificates, tzdata or users, so you must add what you need. <code>distroless/static</code> adds exactly those (certs, tzdata, a nonroot user) with no shell or package manager, which is usually the best default. <code>alpine</code> adds a shell and apk, handy for debugging, but brings more CVEs to patch, and musl can matter for cgo binaries. Pick the smallest base that has what the binary needs.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Why does it matter whether your Go binary is PID 1?</summary><div class="answer">
+    <p><b>Short answer:</b> PID 1 gets SIGTERM directly; if a shell is PID 1 instead, it may not pass the signal on, so graceful shutdown never runs.</p>
+    <p>The orchestrator sends SIGTERM to PID 1 on stop. With exec-form <code>ENTRYPOINT ["/app"]</code> your binary is PID 1 and its signal handling runs graceful shutdown. With shell form, <code>/bin/sh</code> is PID 1 and may not forward signals, so the app is killed with SIGKILL after the grace period and drops in-flight requests. PID 1 also has special signal semantics: signals without a handler are ignored. That's fine for Go servers using <code>signal.NotifyContext</code>.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you put the version and commit into a Go binary?</summary><div class="answer">
+    <p><b>Short answer:</b> stamp it with <code>-ldflags "-X main.version=…"</code>, or read <code>debug.ReadBuildInfo()</code>, which records the commit automatically.</p>
+    <p>Use <code>-ldflags "-X main.version=v1.4.0"</code> to set a string variable at link time, typically fed from <code>git describe</code> in CI. Go also records build info automatically: <code>debug.ReadBuildInfo()</code> exposes the module version, build settings, and, when built inside a git checkout, <code>vcs.revision</code>, <code>vcs.time</code> and <code>vcs.modified</code>. Log it at startup and expose it on a <code>/version</code> endpoint or a metric label.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>How do you build images for both amd64 and arm64?</summary><div class="answer">
+    <p><b>Short answer:</b> use <code>docker buildx</code> with <code>--platform linux/amd64,linux/arm64</code>, and let Go cross-compile with <code>GOARCH</code>.</p>
+    <p>Use <code>docker buildx build --platform linux/amd64,linux/arm64</code> to produce a multi-arch manifest. For Go, avoid QEMU emulation in the build stage by running it on the build platform (<code>FROM --platform=$BUILDPLATFORM golang</code>) and cross-compiling with <code>GOOS=$TARGETOS GOARCH=$TARGETARCH</code>, which is fast because Go cross-compiles natively.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How does Go behave under container CPU and memory limits?</summary><div class="answer">
+    <p><b>Short answer:</b> Go 1.25+ matches GOMAXPROCS to the CPU limit (at least 2); for memory, set <code>GOMEMLIMIT</code> a bit below the container's limit.</p>
+    <p>CPU: since Go 1.25 the runtime reads the cgroup CPU quota, sets <code>GOMAXPROCS</code> to the limit rounded up (minimum 2), and updates it if the limit changes. Before that, GOMAXPROCS equaled the node's cores, causing CFS throttling and latency spikes, and teams used automaxprocs. An explicit <code>GOMAXPROCS</code> env var still wins. Memory: the GC doesn't know the container limit, so heap growth can hit the OOM killer. Set <code>GOMEMLIMIT</code> to about 80–90% of the limit so the GC works harder before that point (Topic 49).</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you debug a container that has no shell?</summary><div class="answer">
+    <p><b>Short answer:</b> read logs and metrics, or attach a temporary debug container (<code>kubectl debug</code>, <code>docker debug</code>) that brings its own tools.</p>
+    <p>First, good observability: structured logs, metrics, <code>pprof</code> on an internal port, and version info. For live inspection, use <code>kubectl debug</code> with an ephemeral container sharing the process namespace, <code>docker debug</code>, or a <code>:debug</code> distroless variant in non-production environments. Don't add a shell to the production image just in case: it brings packages that need patching and gives attackers tools.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>What would you check in a security review of a Go service's Dockerfile?</summary><div class="answer">
+    <p><b>Short answer:</b> multi-stage, a small base, a non-root user, no secrets in layers, pinned base image versions, exec-form ENTRYPOINT, and a vulnerability scan.</p>
+    <p>A pinned base image (by digest), multi-stage with a minimal runtime, a non-root <code>USER</code>, no secrets in <code>ARG</code>/<code>ENV</code>/<code>COPY</code> (BuildKit secrets instead), a <code>.dockerignore</code> excluding <code>.git</code> and <code>.env</code>, exec-form <code>ENTRYPOINT</code>, a read-only root filesystem at runtime, no unnecessary packages, and an image scanner (Trivy or Grype) plus <code>govulncheck</code> in CI. Images should be signed and include an SBOM for supply-chain tracking.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Multi-stage: compile in <code>golang</code>, and ship only the program on distroless or scratch. This guide's real build came to 9.32 MB.</li>
+    <li><code>CGO_ENABLED=0</code>, <code>-trimpath</code>, <code>-ldflags "-s -w -X main.version=…"</code>, and cross-compile with <code>GOOS</code>/<code>GOARCH</code>.</li>
+    <li>Order the layers (<code>go.mod</code> first), and use cache mounts and <code>.dockerignore</code>.</li>
+    <li>Exec-form <code>ENTRYPOINT</code> for SIGTERM, a non-root user, and no secrets in layers.</li>
+    <li>Go 1.25+ matches GOMAXPROCS to CPU limits (at least 2). Set <code>GOMEMLIMIT</code> for memory limits.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

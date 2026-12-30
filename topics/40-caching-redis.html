@@ -1,0 +1,906 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Caching with Redis · Go Field Manual</title>
+<link rel="stylesheet" href="../assets/css/guide.css">
+<script>try{var t=localStorage.getItem("goguide:theme");document.documentElement.dataset.theme=(t==="dark"||t==="light")?t:(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<script defer src="../assets/js/nav-data.js"></script>
+<script defer src="../assets/js/search-index.js"></script>
+<script defer src="../assets/js/highlight.js"></script>
+<script defer src="../assets/js/stepper.js"></script>
+<script defer src="../assets/js/search.js"></script>
+<script defer src="../assets/js/anim/cache-aside.js"></script>
+<script defer src="../assets/js/core.js"></script>
+</head>
+<body data-slug="40-caching-redis">
+<main class="topic">
+<header>
+  <p class="kicker">Part 7, topic 40</p>
+  <h1>Caching with Redis</h1>
+  <p class="lede">A <em>cache</em> keeps recent answers in memory, so the database doesn't have to work them out again. It trades freshness for speed. Done well, it cuts response times and database load a lot. Done carelessly, it serves old prices, or swamps the database the moment a popular key expires.</p>
+</header>
+
+<section id="concept">
+  <h2>Concept</h2>
+  <h3>Caching patterns</h3>
+  <table>
+    <tr><th>Pattern</th><th>How it works</th><th>Trade-off</th></tr>
+    <tr><td><strong>Cache-aside</strong> (lazy loading)</td><td>Read: try the cache; on a <em>miss</em> (not there), read the database and store the result. Write: update the database, then delete the key.</td><td>Simple, and the most common. The first read is slow, and data can be out of date until it expires or is deleted.</td></tr>
+    <tr><td>Read-through</td><td>The cache library itself loads from the database on a miss.</td><td>Like cache-aside, but hidden behind one API.</td></tr>
+    <tr><td>Write-through</td><td>Every write goes to both the cache and the database, before returning.</td><td>The cache is always filled and fresh. Writes are slower, and data nobody reads gets cached too.</td></tr>
+    <tr><td>Write-behind</td><td>Writes go to the cache, and a background job copies them to the database later.</td><td>Very fast writes, but data is lost if the cache dies before the copy. Rarely right for money.</td></tr>
+  </table>
+
+  <h3>Expiry, invalidation and consistency</h3>
+  <ul>
+    <li>Every key gets a <strong>TTL</strong> (time to live: when it expires). It's the longest your data can be out of date, and your safety net when a delete is missed.</li>
+    <li>On a write, <strong>delete</strong> the key instead of updating it. Two updates at the same time can write the cache in the wrong order, and leave old data cached for good.</li>
+    <li>Add <strong>jitter</strong> (a little randomness) to TTLs, so keys written together don't all expire together.</li>
+    <li>Prevent <strong>stampedes</strong> (many requests rebuilding the same expired key at once) with <code>singleflight</code> in each server, plus refreshing a bit early at random, or a short lock shared across servers.</li>
+    <li>Cache <strong>"not found" results</strong> briefly too, or attackers can hammer the database with random IDs.</li>
+    <li>Treat Redis as <strong>optional</strong>: if it's down, fall back to the database (with rate limits) instead of failing every request.</li>
+  </ul>
+  <aside class="hook"><p>A cache is the price list stuck on the shop window. It saves everyone walking in to ask, but it goes stale. Every list gets an expiry date (TTL), and when the price changes you tear the old list down (delete the key) instead of scribbling on it.</p><p><b>Remember:</b> TTL on every key; on writes, delete, don't update.</p></aside>
+
+  <h3>In-process or shared?</h3>
+  <p>An in-process cache (a map with a mutex, Topic 24) takes nanoseconds, but each server has its own copy, and a delete on one server can't reach the others. <strong>Redis</strong> is shared by all servers, survives deploys, and adds about one network trip (around 0.2–1ms). Many systems use both: a tiny in-process cache for very popular data that rarely changes, and Redis for the rest. Redis is also the usual home for sessions, rate-limit counters, locks shared across servers, leaderboards and simple queues (Topic 42).</p>
+  <aside class="hook"><p>Redis is the shared notice board in the staff room; an in-process cache is a sticky note on your own desk. The note is faster, but every copy of the shop has its own, and they disagree.</p><p><b>Remember:</b> Shared cache (Redis) when several copies run; treat it as optional.</p></aside>
+
+  <h3>go-redis v9 essentials</h3>
+  <ul>
+    <li><code>rdb := redis.NewClient(&amp;redis.Options{Addr: …})</code> is a client with its own connection pool, safe to share between goroutines. Create it once.</li>
+    <li><code>rdb.Get(ctx, key).Result()</code> returns <code>redis.Nil</code> when the key doesn't exist. That's a normal miss, not a failure.</li>
+    <li><code>rdb.Set(ctx, key, value, ttl)</code>, <code>Del</code>, <code>Incr</code>, <code>Expire</code>, and <code>SetNX</code> (set only if missing) for locks and idempotency keys.</li>
+    <li>Pipelines (<code>rdb.Pipeline()</code>/<code>TxPipeline()</code>) send many commands in one network trip.</li>
+  </ul>
+
+  <aside class="js-note"><b>In JS →</b> In <code>ioredis</code>/<code>node-redis</code>, <code>await redis.get(k)</code> returns <code>null</code> on a miss. In go-redis, <code>Get(ctx, k)</code> returns <code>redis.Nil</code>. Node's single thread hides some problems of things happening at once. In Go, many goroutines miss at the same moment, so stampede protection (<code>singleflight</code>) matters even inside one program.</aside>
+</section>
+
+<section id="animation">
+  <h2>Animation: cache-aside and the stampede</h2>
+  <div class="anim" data-anim="cache-aside" aria-label="Animation of cache-aside hits and misses, invalidation on write, and a stampede collapsed by singleflight"></div>
+</section>
+
+<section id="use-case">
+  <h2>Real-world use case</h2>
+  <div class="usecase">
+    <h3>Product pages hammering Postgres</h3>
+    <p>During a sale, an online shop's product page ran a 40ms query (joining products, prices and stock) 3,000 times a second, for the same 200 products. Database CPU hit 95%.</p>
+    <ul>
+      <li>Product details went into Redis with cache-aside, with a 10-minute TTL ± 60 seconds of jitter. The admin "update price" handler deletes the key after the database commit.</li>
+      <li>Stock levels change all the time and must be exact at checkout. So they got a 5-second TTL, and checkout always reads the database (Topic 37).</li>
+      <li><code>singleflight</code> in each server means a popular product expiring causes one query per server, not hundreds.</li>
+      <li>If Redis times out (500ms read timeout), the service logs it and reads from Postgres behind a rate limiter. It gets slower instead of failing.</li>
+    </ul>
+    <p>Database CPU dropped to 20%, and p95 page time (the time 95% of requests beat) went from 180ms to 12ms.</p>
+  </div>
+</section>
+
+<section id="code">
+  <h2>Code</h2>
+  <h3>An in-process cache with expiry (cache-aside)</h3>
+  <figure class="code" data-src="40-caching-redis/ttlcache/main.go"><pre><code class="language-go">// An in-process cache-aside TTL cache, generic over value type. The clock is
+// injectable so expiry can be shown (and tested) without sleeping.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+type entry[V any] struct {
+	val     V
+	expires time.Time
+}
+
+type Cache[K comparable, V any] struct {
+	mu   sync.RWMutex
+	data map[K]entry[V]
+	ttl  time.Duration
+	now  func() time.Time
+
+	hits, misses int
+}
+
+func New[K comparable, V any](ttl time.Duration, now func() time.Time) *Cache[K, V] {
+	return &amp;Cache[K, V]{data: map[K]entry[V]{}, ttl: ttl, now: now}
+}
+
+// GetOrLoad is cache-aside: look in the cache, otherwise load from the source
+// of truth and remember the result for ttl.
+func (c *Cache[K, V]) GetOrLoad(key K, load func(K) (V, error)) (V, error) {
+	c.mu.RLock()
+	e, ok := c.data[key]
+	c.mu.RUnlock()
+	if ok &amp;&amp; c.now().Before(e.expires) {
+		c.mu.Lock()
+		c.hits++
+		c.mu.Unlock()
+		return e.val, nil
+	}
+	v, err := load(key)
+	if err != nil {
+		var zero V
+		return zero, err // don&#39;t cache errors (or cache them briefly, on purpose)
+	}
+	c.mu.Lock()
+	c.misses++
+	c.data[key] = entry[V]{val: v, expires: c.now().Add(c.ttl)}
+	c.mu.Unlock()
+	return v, nil
+}
+
+// Invalidate drops a key after the source of truth changes.
+func (c *Cache[K, V]) Invalidate(key K) {
+	c.mu.Lock()
+	delete(c.data, key)
+	c.mu.Unlock()
+}
+
+func main() {
+	clock := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	cache := New[int, string](time.Minute, func() time.Time { return clock })
+
+	db := map[int]string{42: &#34;Kettle ₹1499&#34;}
+	dbCalls := 0
+	load := func(id int) (string, error) {
+		dbCalls++
+		return db[id], nil
+	}
+
+	get := func(label string) {
+		v, _ := cache.GetOrLoad(42, load)
+		fmt.Printf(&#34;%-28s → %-14q db calls so far: %d\n&#34;, label, v, dbCalls)
+	}
+	get(&#34;first request (miss)&#34;)
+	get(&#34;second request (hit)&#34;)
+	clock = clock.Add(30 * time.Second)
+	get(&#34;30s later (still fresh)&#34;)
+
+	db[42] = &#34;Kettle ₹1299&#34; // price drop in the database…
+	get(&#34;after DB update (stale!)&#34;)
+	cache.Invalidate(42) // …so writes must invalidate
+	get(&#34;after invalidation&#34;)
+
+	clock = clock.Add(2 * time.Minute)
+	get(&#34;2 min later (expired)&#34;)
+	fmt.Printf(&#34;hits=%d misses=%d\n&#34;, cache.hits, cache.misses)
+}
+</code></pre><pre class="output" data-run="40-caching-redis/ttlcache">first request (miss)         → &#34;Kettle ₹1499&#34; db calls so far: 1
+second request (hit)         → &#34;Kettle ₹1499&#34; db calls so far: 1
+30s later (still fresh)      → &#34;Kettle ₹1499&#34; db calls so far: 1
+after DB update (stale!)     → &#34;Kettle ₹1499&#34; db calls so far: 1
+after invalidation           → &#34;Kettle ₹1299&#34; db calls so far: 2
+2 min later (expired)        → &#34;Kettle ₹1299&#34; db calls so far: 3
+hits=3 misses=3</pre></figure>
+  <p>Notice the out-of-date read after the database update: without deleting the key, the cache serves the old price until the TTL runs out.</p>
+
+  <h3>Stampede protection with <code>singleflight</code></h3>
+  <p>This uses <code>golang.org/x/sync</code>, so it lives in <code>code/ext</code>. The output below is from a real run made when the guide is built.</p>
+  <figure class="code" data-src="ext/40-caching-redis/singleflight/main.go"><pre><code class="language-go">// Cache stampede: a hot key expires and 100 requests miss at the same moment.
+// Without protection, all 100 hit the database; with singleflight, one does
+// and the other 99 share its result.
+package main
+
+import (
+	&#34;fmt&#34;
+	&#34;sync&#34;
+	&#34;sync/atomic&#34;
+	&#34;time&#34;
+
+	&#34;golang.org/x/sync/singleflight&#34;
+)
+
+var dbQueries atomic.Int32
+
+func loadProduct(id string) (string, error) {
+	dbQueries.Add(1)
+	time.Sleep(200 * time.Millisecond) // an expensive query
+	return &#34;product &#34; + id, nil
+}
+
+func stampede(get func(string) (string, error)) int32 {
+	dbQueries.Store(0)
+	var wg sync.WaitGroup
+	for range 100 {
+		wg.Go(func() { get(&#34;42&#34;) })
+	}
+	wg.Wait()
+	return dbQueries.Load()
+}
+
+func main() {
+	fmt.Println(&#34;without singleflight, DB queries:&#34;, stampede(loadProduct))
+
+	var group singleflight.Group
+	withSF := func(id string) (string, error) {
+		v, err, _ := group.Do(&#34;product:&#34;+id, func() (any, error) { // same key → one call in flight
+			return loadProduct(id)
+		})
+		if err != nil {
+			return &#34;&#34;, err
+		}
+		return v.(string), nil
+	}
+	fmt.Println(&#34;with singleflight,    DB queries:&#34;, stampede(withSF))
+}
+</code></pre><pre class="output" data-run="ext/40-caching-redis/singleflight">without singleflight, DB queries: 100
+with singleflight,    DB queries: 1</pre></figure>
+
+  <h3>Redis with go-redis v9</h3>
+  <figure class="code" data-src="ext/40-caching-redis/redisaside/main.go"><pre><code class="language-go">// Redis with go-redis v9: cache-aside with JSON values and jittered TTLs,
+// invalidation on write, pipelines, and a fixed-window rate limiter.
+package main
+
+import (
+	&#34;context&#34;
+	&#34;encoding/json&#34;
+	&#34;errors&#34;
+	&#34;fmt&#34;
+	&#34;log&#34;
+	&#34;math/rand/v2&#34;
+	&#34;os&#34;
+	&#34;time&#34;
+
+	&#34;github.com/redis/go-redis/v9&#34;
+)
+
+type Product struct {
+	ID    int    `json:&#34;id&#34;`
+	Name  string `json:&#34;name&#34;`
+	Price int    `json:&#34;price&#34;`
+}
+
+var dbCalls int
+
+func loadFromDB(_ context.Context, id int) (Product, error) {
+	dbCalls++
+	return Product{ID: id, Name: &#34;Kettle&#34;, Price: 149900}, nil
+}
+
+// getProduct is cache-aside: Redis first, the database on a miss.
+func getProduct(ctx context.Context, rdb *redis.Client, id int) (Product, string, error) {
+	key := fmt.Sprintf(&#34;product:%d&#34;, id)
+	raw, err := rdb.Get(ctx, key).Bytes()
+	switch {
+	case err == nil:
+		var p Product
+		if err := json.Unmarshal(raw, &amp;p); err == nil {
+			return p, &#34;hit&#34;, nil
+		}
+		// a corrupt entry falls through to the DB
+	case !errors.Is(err, redis.Nil): // redis.Nil = key not found; anything else is a Redis error
+		log.Println(&#34;redis unavailable, serving from DB:&#34;, err) // degrade, don&#39;t fail
+	}
+	p, err := loadFromDB(ctx, id)
+	if err != nil {
+		return Product{}, &#34;&#34;, err
+	}
+	b, _ := json.Marshal(p)
+	ttl := 10*time.Minute + time.Duration(rand.IntN(60))*time.Second // jitter: keys don&#39;t all expire together
+	rdb.Set(ctx, key, b, ttl)
+	return p, &#34;miss&#34;, nil
+}
+
+func allow(ctx context.Context, rdb *redis.Client, client string, limit int64) (bool, error) {
+	key := fmt.Sprintf(&#34;ratelimit:%s:%d&#34;, client, time.Now().Unix()/60) // one key per minute
+	pipe := rdb.TxPipeline()
+	incr := pipe.Incr(ctx, key)
+	pipe.Expire(ctx, key, 2*time.Minute)
+	if _, err := pipe.Exec(ctx); err != nil { // one round trip for both commands
+		return false, err
+	}
+	return incr.Val() &lt;= limit, nil
+}
+
+func main() {
+	ctx := context.Background()
+	addr := os.Getenv(&#34;REDIS_ADDR&#34;)
+	if addr == &#34;&#34; {
+		addr = &#34;127.0.0.1:56379&#34; // the guide&#39;s throwaway redis:7-alpine container
+	}
+	rdb := redis.NewClient(&amp;redis.Options{Addr: addr, DialTimeout: time.Second, ReadTimeout: 500 * time.Millisecond})
+	defer rdb.Close()
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		log.Fatal(err)
+	}
+	rdb.FlushDB(ctx) // demo only: start empty
+
+	for range 3 {
+		p, how, _ := getProduct(ctx, rdb, 42)
+		fmt.Printf(&#34;GET product 42 → %-4s %+v (db calls: %d)\n&#34;, how, p, dbCalls)
+	}
+	ttl := rdb.TTL(ctx, &#34;product:42&#34;).Val()
+	fmt.Println(&#34;TTL between 10m and 11m:&#34;, ttl &gt; 9*time.Minute &amp;&amp; ttl &lt;= 11*time.Minute)
+
+	// On update: write the database, then delete the cache key.
+	rdb.Del(ctx, &#34;product:42&#34;)
+	_, how, _ := getProduct(ctx, rdb, 42)
+	fmt.Println(&#34;after update + DEL →&#34;, how)
+
+	_, err := rdb.Get(ctx, &#34;product:999&#34;).Result()
+	fmt.Println(&#34;missing key error is redis.Nil:&#34;, errors.Is(err, redis.Nil))
+
+	fmt.Print(&#34;rate limit 3/min for client-a: &#34;)
+	for range 5 {
+		ok, _ := allow(ctx, rdb, &#34;client-a&#34;, 3)
+		fmt.Print(ok, &#34; &#34;)
+	}
+	fmt.Println()
+}
+</code></pre></figure>
+  <figure class="code"><pre><code class="language-sh">$ docker run --rm -d --name guide-redis -p 127.0.0.1:56379:6379 redis:7-alpine
+$ go run ./40-caching-redis/redisaside      # output from a real run against redis:7-alpine in Docker
+GET product 42 → miss {ID:42 Name:Kettle Price:149900} (db calls: 1)
+GET product 42 → hit  {ID:42 Name:Kettle Price:149900} (db calls: 1)
+GET product 42 → hit  {ID:42 Name:Kettle Price:149900} (db calls: 1)
+TTL between 10m and 11m: true
+after update + DEL → miss
+missing key error is redis.Nil: true
+rate limit 3/min for client-a: true true true false false
+$ docker stop guide-redis</code></pre></figure>
+  <p>The rate limiter is a "fixed window": one counter per client per minute, with <code>INCR</code> plus <code>EXPIRE</code> sent together in one trip. It allows bursts at the edges of each minute. Sliding windows, or token buckets in a Lua script, are smoother.</p>
+</section>
+
+<section id="gotchas">
+  <h2>Gotchas</h2>
+  <div class="gotcha"><strong>Treating <code>redis.Nil</code> as an error</strong><p>A missing key is a normal miss. Logging it as an error (or returning 500) floods the logs and breaks the fallback path. Check for it with <code>errors.Is(err, redis.Nil)</code>.</p></div>
+  <div class="gotcha"><strong>Updating instead of deleting on write</strong><p>Two writers at once can set the cache in the opposite order to their database commits, leaving the old value cached until the TTL. Delete after the commit.</p></div>
+  <div class="gotcha"><strong>No TTL</strong><p>Keys without an expiry live forever. One missed delete means wrong data for good, and memory grows until Redis starts throwing keys out (or refusing writes).</p></div>
+  <div class="gotcha"><strong>Caching per-user data under shared keys</strong><p>A key like <code>cart</code> instead of <code>cart:{userID}</code> shows one user's data to another. Put every input that changes the result into the key.</p></div>
+  <div class="gotcha"><strong>A Redis outage taking down the API</strong><p>Without timeouts and a fallback, a slow Redis makes every request slow. Set short connect and read timeouts, and fall back to the database.</p></div>
+</section>
+
+<section id="build">
+  <h2>Build the shop</h2>
+  <p>Product pages are read far more than they change, so cache them. The cache sits in front of the store for product reads only. Checkout always reads the store, because a stale stock number in a cache must never decide whether a sale goes through.</p>
+  <ol class="build-files">
+    <li>Add go-redis, and <code>x/sync</code> for <code>singleflight</code>:
+      <figure class="code"><pre><code class="language-sh">$ go get github.com/redis/go-redis/v9@v9.14.1 golang.org/x/sync@v0.24.0</code></pre></figure>
+      <figure class="code" data-file="shop/part-07/go.mod"><pre><code class="language-text">module github.com/you/dukaan
+
+go 1.27
+
+require (
+	github.com/jackc/pgx/v5 v5.11.0
+	github.com/redis/go-redis/v9 v9.14.1
+	golang.org/x/crypto v0.58.0
+	golang.org/x/sync v0.24.0
+)
+
+require (
+	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/puddle/v2 v2.2.2 // indirect
+	golang.org/x/text v0.43.0 // indirect
+)
+</code></pre></figure></li>
+    <li>Add <code>cache/products.go</code>. A miss reads the store and saves the answer with a TTL that varies by ±10%, so keys written together don't all expire together. <code>singleflight</code> makes 100 requests for the same missing product cost one store read. If the cache is down, every read is just a miss:
+      <figure class="code" data-src="shop/part-07/cache/products.go"><pre><code class="language-go">// Package cache keeps product reads in a fast shared cache (Redis), so
+// the busiest page (a product) rarely touches the database.
+package cache
+
+import (
+	&#34;context&#34;
+	&#34;encoding/json&#34;
+	&#34;math/rand/v2&#34;
+	&#34;time&#34;
+
+	&#34;golang.org/x/sync/singleflight&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+)
+
+// Backend is where cached bytes live: Redis in production, a map in tests.
+type Backend interface {
+	Get(ctx context.Context, key string) (v []byte, ok bool, err error)
+	Set(ctx context.Context, key string, v []byte, ttl time.Duration) error
+	Del(ctx context.Context, keys ...string) error
+}
+
+// Store is what Products wraps: a checkout.Store that admins can update.
+type Store interface {
+	checkout.Store
+	UpsertProduct(ctx context.Context, p catalog.Product) error
+}
+
+// TTL is how long a cached product lives. Updates through UpsertProduct
+// clear it at once; the TTL limits how stale anything else can get.
+const TTL = 5 * time.Minute
+
+// Products is a Store whose GetProduct goes through the cache
+// (&#34;cache-aside&#34;: look in the cache; on a miss, read the store and fill
+// the cache). Every other method goes straight to the store.
+type Products struct {
+	Store
+	b     Backend
+	group singleflight.Group
+}
+
+func NewProducts(store Store, b Backend) *Products {
+	return &amp;Products{Store: store, b: b}
+}
+
+func key(sku string) string { return &#34;product:&#34; + sku }
+
+func (p *Products) GetProduct(ctx context.Context, sku string) (catalog.Product, error) {
+	var prod catalog.Product
+	// A broken cache must never break the shop: any cache error is
+	// treated as a miss, and the store answers.
+	if v, ok, err := p.b.Get(ctx, key(sku)); err == nil &amp;&amp; ok &amp;&amp; json.Unmarshal(v, &amp;prod) == nil {
+		return prod, nil
+	}
+	// singleflight: if 50 requests miss at once, one reads the store and
+	// the other 49 wait for its answer. Without it, a popular product
+	// expiring sends a burst of identical queries to the database.
+	v, err, _ := p.group.Do(sku, func() (any, error) {
+		prod, err := p.Store.GetProduct(ctx, sku)
+		if err != nil {
+			return nil, err // not-found isn&#39;t cached: a product added a second later shows up
+		}
+		if b, err := json.Marshal(prod); err == nil {
+			p.b.Set(ctx, key(sku), b, jitter(TTL))
+		}
+		return prod, nil
+	})
+	if err != nil {
+		return catalog.Product{}, err
+	}
+	return v.(catalog.Product), nil
+}
+
+// UpsertProduct writes to the store first, then deletes the cached copy,
+// so the next read fetches the new one. (Deleting is safer than writing
+// the new value: two updates racing can&#39;t leave the older one cached.)
+func (p *Products) UpsertProduct(ctx context.Context, prod catalog.Product) error {
+	if err := p.Store.UpsertProduct(ctx, prod); err != nil {
+		return err
+	}
+	return p.b.Del(ctx, key(prod.SKU))
+}
+
+// jitter returns d ± 10%, so products cached together don&#39;t all expire
+// in the same second.
+func jitter(d time.Duration) time.Duration {
+	return d - d/10 + rand.N(d/5+1)
+}
+</code></pre></figure></li>
+    <li>The cache talks to a <code>Backend</code>, so tests can use a map. Add <code>cache/memory.go</code> and <code>cache/redis.go</code>. The Redis client has short timeouts: a slow cache must not make the shop slow:
+      <figure class="code" data-src="shop/part-07/cache/memory.go"><pre><code class="language-go">package cache
+
+import (
+	&#34;context&#34;
+	&#34;sync&#34;
+	&#34;time&#34;
+)
+
+// Memory is a Backend in a map, for tests and for running without Redis.
+// It&#39;s per process: two copies of the shop don&#39;t share it.
+type Memory struct {
+	mu sync.Mutex
+	m  map[string]entry
+}
+
+type entry struct {
+	v       []byte
+	expires time.Time
+}
+
+func NewMemory() *Memory { return &amp;Memory{m: map[string]entry{}} }
+
+func (c *Memory) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.m[key]
+	if !ok || time.Now().After(e.expires) {
+		return nil, false, nil
+	}
+	return e.v, true, nil
+}
+
+func (c *Memory) Set(ctx context.Context, key string, v []byte, ttl time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.m[key] = entry{v: v, expires: time.Now().Add(ttl)}
+	return nil
+}
+
+func (c *Memory) Del(ctx context.Context, keys ...string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, k := range keys {
+		delete(c.m, k)
+	}
+	return nil
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/cache/redis.go"><pre><code class="language-go">package cache
+
+import (
+	&#34;context&#34;
+	&#34;errors&#34;
+	&#34;time&#34;
+
+	&#34;github.com/redis/go-redis/v9&#34;
+)
+
+// Redis is a Backend on a Redis server, shared by every copy of the shop.
+type Redis struct {
+	c      *redis.Client
+	prefix string
+}
+
+// NewRedis connects to a URL like redis://localhost:6379/0. prefix goes
+// in front of every key, so several apps can share one Redis.
+func NewRedis(url, prefix string) (*Redis, error) {
+	opt, err := redis.ParseURL(url)
+	if err != nil {
+		return nil, err
+	}
+	// Short timeouts: a slow cache is worse than no cache, because the
+	// shop falls back to the store on any error.
+	opt.DialTimeout = time.Second
+	opt.ReadTimeout = 200 * time.Millisecond
+	opt.WriteTimeout = 200 * time.Millisecond
+	return &amp;Redis{c: redis.NewClient(opt), prefix: prefix}, nil
+}
+
+func (r *Redis) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	v, err := r.c.Get(ctx, r.prefix+key).Bytes()
+	if errors.Is(err, redis.Nil) { // redis.Nil means &#34;no such key&#34;
+		return nil, false, nil
+	}
+	return v, err == nil, err
+}
+
+func (r *Redis) Set(ctx context.Context, key string, v []byte, ttl time.Duration) error {
+	return r.c.Set(ctx, r.prefix+key, v, ttl).Err()
+}
+
+func (r *Redis) Del(ctx context.Context, keys ...string) error {
+	full := make([]string, len(keys))
+	for i, k := range keys {
+		full[i] = r.prefix + k
+	}
+	return r.c.Del(ctx, full...).Err()
+}
+
+func (r *Redis) Ping(ctx context.Context) error { return r.c.Ping(ctx).Err() }
+
+func (r *Redis) Close() error { return r.c.Close() }
+</code></pre></figure></li>
+    <li>Add <code>cache/products_test.go</code> and run it:
+      <figure class="code" data-src="shop/part-07/cache/products_test.go"><pre><code class="language-go">package cache
+
+import (
+	&#34;context&#34;
+	&#34;sync&#34;
+	&#34;sync/atomic&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/memstore&#34;
+)
+
+// countingStore counts GetProduct calls that reach the real store.
+type countingStore struct {
+	*memstore.Store
+	calls atomic.Int32
+	delay time.Duration
+}
+
+func (c *countingStore) GetProduct(ctx context.Context, sku string) (catalog.Product, error) {
+	c.calls.Add(1)
+	time.Sleep(c.delay)
+	return c.Store.GetProduct(ctx, sku)
+}
+
+func newCounting() *countingStore {
+	return &amp;countingStore{Store: memstore.New(catalog.Product{SKU: &#34;TEA-01&#34;, Name: &#34;Assam tea&#34;, Price: 25000, Stock: 5})}
+}
+
+func TestCacheHitSkipsStore(t *testing.T) {
+	ctx := context.Background()
+	store := newCounting()
+	p := NewProducts(store, NewMemory())
+	for range 3 {
+		got, err := p.GetProduct(ctx, &#34;TEA-01&#34;)
+		if err != nil || got.Price != 25000 {
+			t.Fatalf(&#34;GetProduct = %+v, %v&#34;, got, err)
+		}
+	}
+	if n := store.calls.Load(); n != 1 {
+		t.Errorf(&#34;store calls = %d, want 1 (then cache hits)&#34;, n)
+	}
+	if _, err := p.GetProduct(ctx, &#34;NOPE-1&#34;); err == nil {
+		t.Error(&#34;missing product: want an error&#34;)
+	}
+}
+
+func TestCacheSingleflight(t *testing.T) {
+	store := newCounting()
+	store.delay = 50 * time.Millisecond
+	p := NewProducts(store, NewMemory())
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Go(func() {
+			if _, err := p.GetProduct(context.Background(), &#34;TEA-01&#34;); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	// 50 requests missed the cache at the same moment; one went to the store.
+	if n := store.calls.Load(); n != 1 {
+		t.Errorf(&#34;store calls = %d, want 1&#34;, n)
+	}
+}
+
+func TestCacheInvalidatedOnAdminUpdate(t *testing.T) {
+	ctx := context.Background()
+	p := NewProducts(newCounting(), NewMemory())
+	p.GetProduct(ctx, &#34;TEA-01&#34;) // now cached at ₹250
+	if err := p.UpsertProduct(ctx, catalog.Product{SKU: &#34;TEA-01&#34;, Name: &#34;Assam tea&#34;, Price: 26000, Stock: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := p.GetProduct(ctx, &#34;TEA-01&#34;); got.Price != 26000 {
+		t.Errorf(&#34;price after update = %d, want 26000 (the old price was still cached)&#34;, got.Price)
+	}
+}
+
+func TestCacheBackendDownStillServes(t *testing.T) {
+	p := NewProducts(newCounting(), brokenBackend{})
+	if got, err := p.GetProduct(context.Background(), &#34;TEA-01&#34;); err != nil || got.Price != 25000 {
+		t.Errorf(&#34;with the cache down: %+v, %v; want the product from the store&#34;, got, err)
+	}
+}
+
+func TestTTLJitter(t *testing.T) {
+	seen := map[time.Duration]bool{}
+	for range 50 {
+		d := jitter(5 * time.Minute)
+		if d &lt; 270*time.Second || d &gt; 330*time.Second {
+			t.Fatalf(&#34;jitter = %v, want 5m ±10%%&#34;, d)
+		}
+		seen[d] = true
+	}
+	if len(seen) &lt; 10 {
+		t.Error(&#34;jitter should spread expiry times out&#34;)
+	}
+}
+
+type brokenBackend struct{}
+
+func (brokenBackend) Get(context.Context, string) ([]byte, bool, error) {
+	return nil, false, context.DeadlineExceeded
+}
+func (brokenBackend) Set(context.Context, string, []byte, time.Duration) error {
+	return context.DeadlineExceeded
+}
+func (brokenBackend) Del(context.Context, ...string) error { return context.DeadlineExceeded }
+</code></pre>
+<pre class="output" data-test="shop/part-07/cache" data-test-run="TestCacheHitSkipsStore|TestCacheSingleflight|TestCacheInvalidatedOnAdminUpdate|TestCacheBackendDownStillServes|TestTTLJitter">=== RUN   TestCacheHitSkipsStore
+--- PASS: TestCacheHitSkipsStore
+=== RUN   TestCacheSingleflight
+--- PASS: TestCacheSingleflight
+=== RUN   TestCacheInvalidatedOnAdminUpdate
+--- PASS: TestCacheInvalidatedOnAdminUpdate
+=== RUN   TestCacheBackendDownStillServes
+--- PASS: TestCacheBackendDownStillServes
+=== RUN   TestTTLJitter
+--- PASS: TestTTLJitter
+PASS
+ok  	github.com/you/dukaan/cache</pre></figure></li>
+    <li>Add <code>cache/redis_test.go</code>, which runs the same checks against a real Redis when <code>DUKAAN_TEST_REDIS</code> is set:
+      <figure class="code" data-src="shop/part-07/cache/redis_test.go"><pre><code class="language-go">package cache
+
+import (
+	&#34;context&#34;
+	&#34;crypto/rand&#34;
+	&#34;encoding/hex&#34;
+	&#34;os&#34;
+	&#34;testing&#34;
+	&#34;time&#34;
+)
+
+// Runs against a real Redis with ./check.sh --db; skipped otherwise.
+func TestRedisBackend(t *testing.T) {
+	url := os.Getenv(&#34;DUKAAN_TEST_REDIS&#34;)
+	if url == &#34;&#34; {
+		t.Skip(&#34;DUKAAN_TEST_REDIS not set&#34;)
+	}
+	b := make([]byte, 4)
+	rand.Read(b)
+	r, err := NewRedis(url, &#34;test-&#34;+hex.EncodeToString(b)+&#34;:&#34;) // own key prefix: tests don&#39;t collide
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ctx := context.Background()
+	if err := r.Ping(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := r.Get(ctx, &#34;k&#34;); ok || err != nil {
+		t.Fatalf(&#34;empty: ok=%v err=%v&#34;, ok, err)
+	}
+	if err := r.Set(ctx, &#34;k&#34;, []byte(&#34;v1&#34;), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok, err := r.Get(ctx, &#34;k&#34;); !ok || err != nil || string(v) != &#34;v1&#34; {
+		t.Errorf(&#34;Get = %q %v %v&#34;, v, ok, err)
+	}
+	if err := r.Del(ctx, &#34;k&#34;); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := r.Get(ctx, &#34;k&#34;); ok {
+		t.Error(&#34;still there after Del&#34;)
+	}
+	r.Set(ctx, &#34;short&#34;, []byte(&#34;x&#34;), 100*time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
+	if _, ok, _ := r.Get(ctx, &#34;short&#34;); ok {
+		t.Error(&#34;still there after its TTL&#34;)
+	}
+}
+</code></pre></figure>
+      <figure class="code"><pre><code class="language-sh">$ docker run -d --rm --name shop-redis -p 127.0.0.1:6379:6379 redis:7-alpine
+$ DUKAAN_TEST_REDIS=redis://127.0.0.1:6379/0 go test -count=1 -run TestRedisBackend ./cache
+ok  	github.com/you/dukaan/cache	…
+$ docker stop shop-redis</code></pre></figure></li>
+    <li>In <code>cmd/dukaan</code>, <code>withCache</code> wraps the store so product reads go through the cache and everything else goes straight to the store. Add <code>cmd/dukaan/store.go</code> and a test that proves checkout never sees a cached (stale) stock number. Topic 45 switches it on in <code>main</code>:
+      <figure class="code" data-src="shop/part-07/cmd/dukaan/store.go"><pre><code class="language-go">package main
+
+import (
+	&#34;context&#34;
+
+	&#34;github.com/you/dukaan/cache&#34;
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/httpapi&#34;
+)
+
+// cachedStore is the store the API sees: product reads and admin
+// updates go through the cache, everything else straight to the store.
+// The checkout service is given the plain store, never this one.
+type cachedStore struct {
+	httpapi.Store
+	products *cache.Products
+}
+
+func withCache(s httpapi.Store, b cache.Backend) httpapi.Store {
+	return cachedStore{Store: s, products: cache.NewProducts(s, b)}
+}
+
+// These two methods replace the embedded store&#39;s: a method on the outer
+// type wins over a promoted one with the same name.
+func (c cachedStore) GetProduct(ctx context.Context, sku string) (catalog.Product, error) {
+	return c.products.GetProduct(ctx, sku)
+}
+
+func (c cachedStore) UpsertProduct(ctx context.Context, p catalog.Product) error {
+	return c.products.UpsertProduct(ctx, p)
+}
+</code></pre></figure>
+      <figure class="code" data-src="shop/part-07/cmd/dukaan/cache_test.go"><pre><code class="language-go">package main
+
+import (
+	&#34;context&#34;
+	&#34;log/slog&#34;
+	&#34;net/http&#34;
+	&#34;net/http/httptest&#34;
+	&#34;strings&#34;
+	&#34;testing&#34;
+
+	&#34;github.com/you/dukaan/cache&#34;
+	&#34;github.com/you/dukaan/catalog&#34;
+	&#34;github.com/you/dukaan/checkout&#34;
+	&#34;github.com/you/dukaan/httpapi&#34;
+	&#34;github.com/you/dukaan/memstore&#34;
+	&#34;github.com/you/dukaan/order&#34;
+	&#34;github.com/you/dukaan/payment&#34;
+)
+
+// The cache may be a few minutes stale; money must never be. Checkout
+// reads prices and stock from the store, so a stale cached price is
+// never what the customer pays.
+func TestCheckoutReadsStoreNotCache(t *testing.T) {
+	ctx := context.Background()
+	raw := memstore.New(catalog.Product{SKU: &#34;TEA-01&#34;, Name: &#34;Assam tea&#34;, Price: 25000, Stock: 5})
+	api := withCache(raw, cache.NewMemory())
+	h := newHandlerForTest(raw, api)
+
+	get := func() string {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(&#34;GET&#34;, &#34;/v1/products/TEA-01&#34;, nil))
+		return w.Body.String()
+	}
+	get() // cached at ₹250
+	// Another copy of the shop changes the price straight in the database,
+	// so this copy&#39;s cache isn&#39;t told.
+	raw.UpsertProduct(ctx, catalog.Product{SKU: &#34;TEA-01&#34;, Name: &#34;Assam tea&#34;, Price: 30000, Stock: 5})
+	if !strings.Contains(get(), `&#34;price&#34;:25000`) {
+		t.Fatal(&#34;test setup: the product page should still show the cached price&#34;)
+	}
+	svc := &amp;checkout.Service{Store: raw, Payments: &amp;payment.Fake{}}
+	o, err := svc.Checkout(ctx, &#34;cust_1&#34;, []order.Line{{SKU: &#34;TEA-01&#34;, Qty: 1}}, &#34;k1&#34;)
+	if err != nil || o.Total != 30000 {
+		t.Errorf(&#34;charged %d (%v), want 30000: checkout must use the store&#39;s price&#34;, o.Total, err)
+	}
+}
+
+func newHandlerForTest(raw *memstore.Store, api httpapi.Store) http.Handler {
+	svc := &amp;checkout.Service{Store: raw, Payments: &amp;payment.Fake{}}
+	return httpapi.New(svc, api, slog.New(slog.DiscardHandler))
+}
+</code></pre>
+<pre class="output" data-test="shop/part-07/cmd/dukaan" data-test-run="TestCheckoutReadsStoreNotCache">=== RUN   TestCheckoutReadsStoreNotCache
+--- PASS: TestCheckoutReadsStoreNotCache
+PASS
+ok  	github.com/you/dukaan/cmd/dukaan</pre></figure></li>
+  </ol>
+  <p class="build-stuck">Stuck? Compare with <code>code/shop/part-07</code> in the guide's folder.</p>
+</section>
+
+<section id="interview">
+  <h2>Interview questions</h2>
+  <details class="qa" data-level="fresher"><summary>What is cache-aside?</summary><div class="answer">
+    <p><b>Short answer:</b> check the cache first; on a miss, read the database and store the result; on a write, update the database and delete the cached key.</p>
+    <p>The application manages the cache explicitly. On read, check the cache. On a miss, load from the database, store it in the cache with a TTL, and return it. On write, update the database and invalidate (delete) the cache key. It's the most common pattern because it's simple and the cache only holds data that's actually read.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>Why do cached entries need a TTL?</summary><div class="answer">
+    <p><b>Short answer:</b> so out-of-date data expires by itself, a missed delete can't last forever, and memory doesn't grow without limit.</p>
+    <p>A TTL bounds how stale data can get, cleans up keys nobody reads anymore, and recovers automatically from missed invalidations (a bug, a crash between DB write and cache delete). Choose it per data type: seconds for stock levels, minutes for product details, hours for rarely-changing reference data.</p>
+  </div></details>
+  <details class="qa" data-level="fresher"><summary>How does go-redis report a missing key?</summary><div class="answer">
+    <p><b>Short answer:</b> it returns the error <code>redis.Nil</code>, which means a normal miss, not a failure.</p>
+    <p><code>rdb.Get(ctx, key).Result()</code> returns the error <code>redis.Nil</code> when the key doesn't exist. Check it with <code>errors.Is(err, redis.Nil)</code> and treat it as a cache miss. Any other error means Redis itself had a problem (timeout, connection refused), and you should usually fall back to the source of truth.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What is a cache stampede, and how do you prevent it?</summary><div class="answer">
+    <p><b>Short answer:</b> many requests miss the same expired key at once and all hit the database; prevent it with <code>singleflight</code>, early refresh, or a lock.</p>
+    <p>When a hot key expires (or the cache restarts), many concurrent requests miss simultaneously and all run the same expensive query, which can overload the database. Prevention: <code>singleflight</code> to deduplicate concurrent loads per key in each process, jittered TTLs so keys don't expire together, early or background refresh before expiry, serving slightly stale data while one request refreshes, and a short distributed lock (<code>SET key NX PX</code>) so only one instance recomputes.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>Should you update or delete the cache when data changes?</summary><div class="answer">
+    <p><b>Short answer:</b> delete it after the database commit; updating it can leave old data cached when writes race.</p>
+    <p>Usually delete. Updating risks races: writer A updates the DB, writer B updates the DB, B sets the cache, then A sets the cache, so the cache holds A's older value until the TTL. Deleting after the DB commit means the next read loads the current value. A small window for stale reads remains (a reader loading old data just before the delete), which the TTL bounds. Stricter setups use versioned keys or change-data-capture driven invalidation.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>In-process cache vs Redis: when do you use each?</summary><div class="answer">
+    <p><b>Short answer:</b> in-process for tiny, very popular data where each server having its own copy is fine; Redis when all servers must share the data.</p>
+    <p>In-process: fastest (no network), no extra infrastructure, but per instance (duplicated memory, inconsistent across pods, lost on restart, hard to invalidate everywhere). Good for small, hot, rarely-changing data like config or feature flags. Redis: shared across instances, survives deploys, supports TTLs and atomic operations, and adds a network hop and a dependency. Good for most application caching, sessions and counters. Combining both (L1 in-process, L2 Redis) is common for very hot keys.</p>
+  </div></details>
+  <details class="qa" data-level="mid"><summary>What happens to your service if Redis goes down?</summary><div class="answer">
+    <p><b>Short answer:</b> with short timeouts and a fallback, requests read from the database (rate limited) and get slower; without them, everything fails.</p>
+    <p>Design it so caching is an optimization. Set short timeouts on the client, treat Redis errors as misses, read from the database, and protect the database with rate limits or circuit breakers (Topic 43), since it suddenly takes the full load. For features where Redis <em>is</em> the store (sessions, rate limits), decide explicitly whether to fail open or closed. Alert on Redis errors and use a replicated or managed deployment.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you implement a distributed lock with Redis, and what are its limits?</summary><div class="answer">
+    <p><b>Short answer:</b> <code>SET key token NX PX ttl</code>, and release only if the token still matches; it's not safe for correctness, because pauses and failover can break it.</p>
+    <p><code>SET lock:key &lt;random-token&gt; NX PX 30000</code> acquires it if absent, with an expiry so a crashed holder doesn't block forever. Release only if you still own it, by comparing the token and deleting atomically in a Lua script. Limits: if the holder pauses (GC, network) past the TTL, two holders can overlap, and failover can lose the lock. Use it for efficiency (avoid duplicate work), not correctness. For correctness, use database constraints or row locks, or fencing tokens checked by the resource.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you choose what to cache and how to measure it?</summary><div class="answer">
+    <p><b>Short answer:</b> cache data that's read often, slow to build and fine to be slightly old; measure hit rate, latency and database load before and after.</p>
+    <p>Cache data that's read far more often than written, is expensive to compute, and can tolerate some staleness. Profile first: find the hot, slow queries (Topic 32/37). Track hit ratio, latency for hits and misses, evictions, memory, and DB load before and after. A low hit ratio means bad keys or TTLs. Watch for large values (serialization cost, network) and cardinality explosions (keys per user per page). Don't cache what must be exactly current, like balances or stock at checkout.</p>
+  </div></details>
+  <details class="qa" data-level="experienced"><summary>How do you serialize cached values in Go, and what can go wrong?</summary><div class="answer">
+    <p><b>Short answer:</b> usually JSON or a compact binary format; watch for format changes after a deploy (put a version in the key), and for empty or nil values.</p>
+    <p>JSON is readable and debuggable, but slower and larger. Protobuf or msgpack are compact and fast. Problems: schema changes, since deployed old and new versions read each other's entries during a rollout. Handle that by versioning keys (<code>product:v2:42</code>), using backward-compatible formats, or treating decode failures as misses. Also watch large objects (compress or split them), and never cache pointers or types with unexported state expecting them to round-trip.</p>
+  </div></details>
+</section>
+
+<section id="recap">
+  <h2>Recap</h2>
+  <ul>
+    <li>Cache-aside: read the cache, then the database on a miss, then store with a TTL. On a write, update the database, then delete the key.</li>
+    <li>Every key gets a TTL with jitter. Cache "not found" briefly. Keys include every input.</li>
+    <li>Stampedes: <code>singleflight</code> in each program, plus early refresh or locks across servers.</li>
+    <li><code>redis.Nil</code> is a miss, not a failure. Use short timeouts, and fall back to the database.</li>
+    <li>Redis also powers sessions, rate limits, locks (for efficiency only) and queues.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

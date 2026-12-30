@@ -35,7 +35,7 @@
 ## File Structure
 
 ```
-quick_guide/
+go-field-manual/
 ├── index.html                       # home: hero, roadmap of all 55 topics, progress, search
 ├── topics/01-setup.html … 12-pointers.html
 ├── assets/css/guide.css             # design system: tokens, layout, components, print

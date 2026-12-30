@@ -52,7 +52,7 @@ The reader is a **fresher aiming for a Go backend developer job**. They know a l
 ## 7. Site structure
 
 ```
-quick_guide/
+go-field-manual/
 ├── index.html                 # Home: roadmap, progress, search, "start here"
 ├── topics/
 │   ├── 01-setup.html ... NN-*.html
